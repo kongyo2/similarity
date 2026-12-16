@@ -42,6 +42,13 @@ const EXACT_ALIGNMENT_CELLS: usize = 1 << 20;
 /// with this number; lists further apart than this are not alike.
 const MAX_LIST_EDITS: usize = 2000;
 
+/// Longest pair of statement lists for which wrapped runs are looked for
+/// (see [`Alignment::align_with_wrappers`]), and the most statement pairs
+/// one such search may compare. Function bodies stay well below both;
+/// generated code that does not is aligned statement by statement.
+const WRAP_LIST_LIMIT: usize = 48;
+const WRAP_PAIR_LIMIT: usize = 2_000;
+
 /// How far the lower bound on a distance may exceed a budget before the
 /// distance is taken to exceed it too.
 const LOWER_BOUND_SLACK: f64 = 1e-9;
@@ -495,6 +502,27 @@ struct Alignment<'t> {
     subtree_hashes: Option<(Vec<u64>, Vec<u64>)>,
     /// Largest cost matrix aligned exactly, in cells.
     exact_cells: usize,
+    /// The kinds of the statements that hold a list of statements another
+    /// function may have without them, each with the position of the child
+    /// that is the list: `if (…) { … }` and `try { … }`.
+    wrapper_kinds: [(Option<u32>, usize); 2],
+    block_kind: Option<u32>,
+    /// Distances of the statement pairs compared while looking for wrapped
+    /// runs: such a pair can be reached once through the statements around
+    /// it and once through a wrapper.
+    wrapped_distances: HashMap<(u32, u32), f64>,
+}
+
+/// A statement that wraps a list of statements, as one child of a list
+/// being aligned.
+struct Wrapper {
+    /// Position of the statement in its list.
+    position: usize,
+    /// The statements it wraps.
+    wrapped: Vec<u32>,
+    /// What the statement is besides them: itself, its test or handlers,
+    /// the block node.
+    shell: f64,
 }
 
 /// A run of one node's children on the child stack: `start..end`.
@@ -516,7 +544,58 @@ impl<'t> Alignment<'t> {
             children: Vec::new(),
             subtree_hashes: None,
             exact_cells: EXACT_ALIGNMENT_CELLS,
+            wrapper_kinds: [
+                (table.kinds.get("IfStatement").copied(), 1),
+                (table.kinds.get("TryStatement").copied(), 0),
+            ],
+            block_kind: table.kinds.get("BlockStatement").copied(),
+            wrapped_distances: HashMap::new(),
         }
+    }
+
+    /// The statements `node` of `tree` wraps, when it is an `if` or a
+    /// `try` around a non-empty block.
+    fn wrapped_statements(&self, tree: &PreparedTree, node: usize) -> Option<Vec<u32>> {
+        let kind = self.table.traits[tree.symbols[node] as usize].kind;
+        let &(_, block_position) =
+            self.wrapper_kinds.iter().find(|(wrapper, _)| *wrapper == Some(kind))?;
+        let mut children = Vec::new();
+        tree.push_children(node, &mut children);
+        let block = *children.get(block_position)? as usize;
+        if Some(self.table.traits[tree.symbols[block] as usize].kind) != self.block_kind {
+            return None;
+        }
+        let mut wrapped = Vec::new();
+        tree.push_children(block, &mut wrapped);
+        (!wrapped.is_empty()).then_some(wrapped)
+    }
+
+    /// The wrappers among the children in `range` of `tree`.
+    fn wrappers_in(&self, tree: &PreparedTree, range: ChildRange) -> Vec<Wrapper> {
+        (range.0..range.1)
+            .filter_map(|position| {
+                let node = self.children[position] as usize;
+                let wrapped = self.wrapped_statements(tree, node)?;
+                let inside: f64 = wrapped.iter().map(|&child| tree.size(child as usize)).sum();
+                Some(Wrapper {
+                    position: position - range.0,
+                    wrapped,
+                    shell: tree.size(node) - inside,
+                })
+            })
+            .collect()
+    }
+
+    /// [`Self::distance`], remembered.
+    fn wrapped_distance(&mut self, i: usize, j: usize) -> f64 {
+        #[allow(clippy::cast_possible_truncation)]
+        let key = (i as u32, j as u32);
+        if let Some(&distance) = self.wrapped_distances.get(&key) {
+            return distance;
+        }
+        let distance = self.distance(i, j);
+        self.wrapped_distances.insert(key, distance);
+        distance
     }
 
     /// Exact distance between subtree `i` of `tree1` and subtree `j` of
@@ -638,8 +717,143 @@ impl<'t> Alignment<'t> {
         }
 
         let cost = self.costs[row_base + n];
+
+        // Statement by statement is as good as it gets unless a run of
+        // statements sits inside an `if` or a `try` on the other side —
+        // and looking there pays only when the wrapper alone costs less
+        // than what was found.
+        let mut wrapped_cost = cost;
+        if m <= WRAP_LIST_LIMIT && n <= WRAP_LIST_LIMIT {
+            let left_wrappers = self.wrappers_in(self.tree1, left);
+            let right_wrappers = self.wrappers_in(self.tree2, right);
+            let cheapest_shell = left_wrappers
+                .iter()
+                .map(|wrapper| delete_unit * wrapper.shell)
+                .chain(right_wrappers.iter().map(|wrapper| insert_unit * wrapper.shell))
+                .fold(f64::INFINITY, f64::min);
+            let pairs: usize = left_wrappers.iter().map(|w| w.wrapped.len() * n).sum::<usize>()
+                + right_wrappers.iter().map(|w| w.wrapped.len() * m).sum::<usize>();
+            if cheapest_shell < cost && pairs <= WRAP_PAIR_LIMIT {
+                let pair: Vec<f64> = self.costs[pair_base..row_base].to_vec();
+                wrapped_cost =
+                    self.align_with_wrappers(left, right, &left_wrappers, &right_wrappers, &pair);
+            }
+        }
         self.costs.truncate(pair_base);
-        cost
+        wrapped_cost.min(cost)
+    }
+
+    /// The alignment of two statement lists of which at least one holds an
+    /// `if` or a `try`, given the distance `pair[a * n + b]` of every
+    /// statement pair: besides deleting, inserting and matching whole
+    /// statements, a run of statements on one side may be matched with the
+    /// statements such a statement *wraps* on the other, at the price of
+    /// the wrapper alone.
+    ///
+    /// That is the edit a tree edit distance has and a level-by-level
+    /// alignment lacks: inserting a node *above* existing ones. Without
+    /// it, a body and the same body inside a condition or a `try` share
+    /// nothing — every statement is deleted here and inserted there — and
+    /// the commonest way a copy grows (a guard, an error handler, a
+    /// feature flag around it) scores as unrelated code.
+    fn align_with_wrappers(
+        &mut self,
+        left: ChildRange,
+        right: ChildRange,
+        left_wrappers: &[Wrapper],
+        right_wrappers: &[Wrapper],
+        pair: &[f64],
+    ) -> f64 {
+        let (m, n) = (left.1 - left.0, right.1 - right.0);
+        let left_nodes: Vec<u32> = self.children[left.0..left.1].to_vec();
+        let right_nodes: Vec<u32> = self.children[right.0..right.1].to_vec();
+        let (delete_unit, insert_unit) = (self.options.delete_cost, self.options.insert_cost);
+        let deletions: Vec<f64> =
+            left_nodes.iter().map(|&node| delete_unit * self.tree1.size(node as usize)).collect();
+        let insertions: Vec<f64> =
+            right_nodes.iter().map(|&node| insert_unit * self.tree2.size(node as usize)).collect();
+
+        // What it costs to turn each run of left statements into the
+        // statements a right wrapper holds, and each run of right
+        // statements into what a left wrapper holds: `runs[start][end]`.
+        let mut right_runs: Vec<Vec<Vec<f64>>> = Vec::with_capacity(right_wrappers.len());
+        for wrapper in right_wrappers {
+            let costs: Vec<Vec<f64>> = left_nodes
+                .iter()
+                .map(|&node| {
+                    wrapper
+                        .wrapped
+                        .iter()
+                        .map(|&inner| self.wrapped_distance(node as usize, inner as usize))
+                        .collect()
+                })
+                .collect();
+            let inner_insertions: Vec<f64> = wrapper
+                .wrapped
+                .iter()
+                .map(|&inner| insert_unit * self.tree2.size(inner as usize))
+                .collect();
+            right_runs.push(run_alignments(&costs, &deletions, &inner_insertions));
+        }
+        let mut left_runs: Vec<Vec<Vec<f64>>> = Vec::with_capacity(left_wrappers.len());
+        for wrapper in left_wrappers {
+            let costs: Vec<Vec<f64>> = right_nodes
+                .iter()
+                .map(|&node| {
+                    wrapper
+                        .wrapped
+                        .iter()
+                        .map(|&inner| self.wrapped_distance(inner as usize, node as usize))
+                        .collect()
+                })
+                .collect();
+            let inner_deletions: Vec<f64> = wrapper
+                .wrapped
+                .iter()
+                .map(|&inner| delete_unit * self.tree1.size(inner as usize))
+                .collect();
+            left_runs.push(run_alignments(&costs, &insertions, &inner_deletions));
+        }
+
+        // `table[a][b]`: the first `a` left statements against the first
+        // `b` right ones.
+        let width = n + 1;
+        let mut table = vec![0.0; (m + 1) * width];
+        for b in 1..=n {
+            table[b] = table[b - 1] + insertions[b - 1];
+        }
+        for a in 1..=m {
+            table[a * width] = table[(a - 1) * width] + deletions[a - 1];
+            for b in 1..=n {
+                let mut best = (table[(a - 1) * width + b] + deletions[a - 1])
+                    .min(table[a * width + b - 1] + insertions[b - 1])
+                    .min(table[(a - 1) * width + b - 1] + pair[(a - 1) * n + b - 1]);
+                // The right statement `b - 1` wraps the left run
+                // `start..a`.
+                for (wrapper, runs) in right_wrappers.iter().zip(&right_runs) {
+                    if wrapper.position != b - 1 {
+                        continue;
+                    }
+                    let shell = insert_unit * wrapper.shell;
+                    for start in 0..a {
+                        best = best.min(table[start * width + b - 1] + shell + runs[start][a]);
+                    }
+                }
+                // The left statement `a - 1` wraps the right run
+                // `start..b`.
+                for (wrapper, runs) in left_wrappers.iter().zip(&left_runs) {
+                    if wrapper.position != a - 1 {
+                        continue;
+                    }
+                    let shell = delete_unit * wrapper.shell;
+                    for start in 0..b {
+                        best = best.min(table[(a - 1) * width + start] + shell + runs[start][b]);
+                    }
+                }
+                table[a * width + b] = best;
+            }
+        }
+        table[m * width + n]
     }
 
     /// Alignment of two child lists too long to align exactly (see
@@ -755,6 +969,41 @@ impl<'t> Alignment<'t> {
         };
         (0..pieces).map(|index| self.align(piece(left, m, index), piece(right, n, index))).sum()
     }
+}
+
+/// The cost of aligning every run `start..end` of a statement list with
+/// the whole list a wrapper holds: `result[start][end]`.
+///
+/// `costs[statement][inner]` is the distance between a statement of the
+/// list and one the wrapper holds, `skipped[statement]` the cost of leaving
+/// a statement of the list unmatched and `unmatched[inner]` that of leaving
+/// one of the wrapper's unmatched — whichever of the two is the deletion.
+fn run_alignments(costs: &[Vec<f64>], skipped: &[f64], unmatched: &[f64]) -> Vec<Vec<f64>> {
+    let (length, inner) = (costs.len(), unmatched.len());
+    let mut result = vec![vec![0.0; length + 1]; length + 1];
+    let mut row = vec![0.0; inner + 1];
+    for (start, from_start) in result.iter_mut().enumerate().take(length) {
+        // The empty run against the first `y` wrapped statements.
+        row[0] = 0.0;
+        for y in 1..=inner {
+            row[y] = row[y - 1] + unmatched[y - 1];
+        }
+        from_start[start] = row[inner];
+        for (statement, to_end) in
+            from_start.iter_mut().enumerate().skip(start + 1).map(|(end, cell)| (end - 1, cell))
+        {
+            let mut diagonal = row[0];
+            row[0] += skipped[statement];
+            for y in 1..=inner {
+                let matched = diagonal + costs[statement][y - 1];
+                diagonal = row[y];
+                row[y] =
+                    (row[y] + skipped[statement]).min(row[y - 1] + unmatched[y - 1]).min(matched);
+            }
+            *to_end = row[inner];
+        }
+    }
+    result
 }
 
 /// A longest common subsequence of `left` and `right`, as pairs of
@@ -1260,6 +1509,67 @@ mod tests {
         assert_eq!(compute_edit_distance(&table(&[]), &table(&[]), &options), 0.0);
     }
 
+    fn call(name: &str) -> Rc<TreeNode> {
+        node(
+            "ExpressionStatement",
+            "ExpressionStatement",
+            vec![node(
+                "CallExpression",
+                "CallExpression",
+                vec![leaf(name, "Identifier"), leaf("x", "Identifier")],
+            )],
+        )
+    }
+
+    fn if_around(test: &str, statements: Vec<Rc<TreeNode>>) -> Rc<TreeNode> {
+        node("IfStatement", "IfStatement", vec![leaf(test, "Identifier"), block(statements)])
+    }
+
+    #[test]
+    fn statements_match_the_same_statements_inside_a_wrapper() {
+        let options = APTEDOptions { rename_cost: 0.3, compare_values: false, ..unit_options() };
+        let body = || vec![call("load"), call("check"), call("store"), call("notify")];
+        let flat = block(body());
+        // The whole body inside a condition: the `if`, its test and its
+        // block are the difference.
+        let wrapped = block(vec![if_around("enabled", body())]);
+        let distance = compute_edit_distance(&flat, &wrapped, &options);
+        assert!((distance - 3.0).abs() < 1e-9, "{distance}");
+        assert!((compute_edit_distance(&wrapped, &flat, &options) - 3.0).abs() < 1e-9);
+
+        // Part of the body inside a `try`, with a handler.
+        let mut guarded = vec![call("load")];
+        guarded.push(node(
+            "TryStatement",
+            "TryStatement",
+            vec![
+                block(vec![call("check"), call("store")]),
+                node("CatchClause", "CatchClause", vec![block(vec![call("report")])]),
+            ],
+        ));
+        guarded.push(call("notify"));
+        // The `try`, its block, and the handler of six nodes.
+        let distance = compute_edit_distance(&flat, &block(guarded), &options);
+        assert!((distance - 8.0).abs() < 1e-9, "{distance}");
+
+        // A wrapper around other statements is no match for these.
+        let other =
+            block(vec![if_around("enabled", vec![call("a"), call("b"), call("c"), call("d")])]);
+        let unrelated = compute_edit_distance(&flat, &other, &options);
+        assert!(unrelated > 3.0 + 4.0 * 0.3 - 1e-9, "{unrelated}");
+    }
+
+    #[test]
+    fn a_wrapper_is_only_taken_when_it_is_cheaper() {
+        let options = APTEDOptions { rename_cost: 0.3, compare_values: false, ..unit_options() };
+        // Two lists that differ in one statement are one rename apart,
+        // with or without an `if` among them.
+        let left = block(vec![call("a"), if_around("c", vec![call("b")]), call("d")]);
+        let right = block(vec![call("a"), if_around("c", vec![call("b")]), call("e")]);
+        assert!((compute_edit_distance(&left, &right, &options) - 0.3).abs() < 1e-9);
+        assert_eq!(compute_edit_distance(&left, &left, &options), 0.0);
+    }
+
     /// A pseudo-random tree of about `budget` nodes over a small alphabet
     /// of kinds and labels.
     fn random_tree(next: &mut impl FnMut(usize) -> usize, budget: usize) -> Rc<TreeNode> {
@@ -1271,12 +1581,13 @@ mod tests {
             ("1", "NumericLiteral"),
             ("\"x\"", "StringLiteral"),
         ];
-        const BRANCHES: [(&str, &str); 5] = [
+        const BRANCHES: [(&str, &str); 6] = [
             ("CallExpression", "CallExpression"),
             ("Addition", "BinaryExpression"),
             ("Subtraction", "BinaryExpression"),
             ("BlockStatement", "BlockStatement"),
             ("IfStatement", "IfStatement"),
+            ("TryStatement", "TryStatement"),
         ];
         if budget <= 1 || next(4) == 0 {
             let (label, kind) = LEAVES[next(LEAVES.len())];

@@ -1027,20 +1027,6 @@ pub(super) fn element_access_node(
     mem: &ComputedMemberExpression,
     cx: &ConversionContext,
 ) -> Rc<TreeNode> {
-    // `object["name"]` is `object.name` (`dot-notation`).
-    if cx.canonical {
-        if let Expression::StringLiteral(key) = strip_parentheses(&mem.expression) {
-            if is_plain_identifier(key.value.as_str()) {
-                let label = if mem.optional { "?." } else { "." };
-                let mut node = make_node(label, "StaticMemberExpression");
-                if let Some(obj_node) = expression_to_tree_node(&mem.object, cx) {
-                    node.add_child(obj_node);
-                }
-                node.add_child(leaf(key.value.as_str(), "Identifier"));
-                return Rc::new(node);
-            }
-        }
-    }
     let mut node = make_node(if mem.optional { "?.[]" } else { "[]" }, "ComputedMemberExpression");
     if let Some(obj_node) = expression_to_tree_node(&mem.object, cx) {
         node.add_child(obj_node);
@@ -1306,7 +1292,12 @@ pub(super) fn property_key_to_tree_node(
 ) -> Option<Rc<TreeNode>> {
     match key {
         PropertyKey::StaticIdentifier(ident) => Some(leaf(ident.name.as_str(), "Identifier")),
-        // `{ "name": value }` is `{ name: value }` (`quote-props`).
+        // `{ "name": value }` is `{ name: value }`: whether the key of a
+        // member is quoted is the formatter's choice (`quote-props`).
+        // (`object["name"]` stays apart from `object.name`: under
+        // `noPropertyAccessFromIndexSignature` the brackets say the key is
+        // data, and twins that differ in such a key are parameterizable
+        // duplicates like any that differ in a literal.)
         PropertyKey::StringLiteral(text)
             if cx.canonical && is_plain_identifier(text.value.as_str()) =>
         {

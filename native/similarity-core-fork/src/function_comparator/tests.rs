@@ -1849,3 +1849,104 @@ export async function startAllAsync(jobs: Job[]): Promise<Promise<void>[]> {
     );
     assert!(nested < 0.8, "got {nested}");
 }
+
+#[test]
+fn the_same_operands_the_other_way_round_are_another_operation() {
+    let options = TSEDOptions { min_lines: 1, ..Default::default() };
+    let compare = |code: &str| {
+        let functions = extract_functions("test.ts", code).unwrap();
+        compare_functions(&functions[0], &functions[1], code, code, &options).unwrap()
+    };
+    // `a - b` and `b - a` are two cheap renames apart in the tree.
+    let swapped = compare(
+        r"
+export function elapsed(start: number, end: number, scale: number): number {
+    const span = end - start;
+    const scaled = span / scale;
+    return Math.round(scaled);
+}
+export function remaining(start: number, end: number, scale: number): number {
+    const span = start - end;
+    const scaled = scale / span;
+    return Math.round(scaled);
+}
+",
+    );
+    assert!(swapped < 0.8, "got {swapped}");
+    // `<` and `>` read from the other side are the same comparison…
+    let mirrored = compare(
+        r"
+export function below(items: number[], limit: number): number[] {
+    const kept = [];
+    for (const item of items) { if (item < limit) { kept.push(item * 2); } }
+    return kept;
+}
+export function under(values: number[], max: number): number[] {
+    const out = [];
+    for (const value of values) { if (max > value) { out.push(value * 2); } }
+    return out;
+}
+",
+    );
+    assert!(mirrored > 0.99, "got {mirrored}");
+    // …and the operands swapped under one operator are the opposite one.
+    let opposite = compare(
+        r"
+export function below(items: number[], limit: number): number[] {
+    const kept = [];
+    for (const item of items) { if (item < limit) { kept.push(item * 2); } }
+    return kept;
+}
+export function above(values: number[], max: number): number[] {
+    const out = [];
+    for (const value of values) { if (value > max) { out.push(value * 2); } }
+    return out;
+}
+",
+    );
+    assert!(opposite < 0.8, "got {opposite}");
+    // A comparison that only changes its operator on the same operands is
+    // a substitution even when the function holds the other operator
+    // elsewhere.
+    let boundary = compare(
+        r"
+export function approveToZero(balance: number, amount: number): boolean {
+    if (amount <= 0) { return false; }
+    return amount <= balance;
+}
+export function approveWithBuffer(balance: number, amount: number): boolean {
+    if (amount <= 0) { return false; }
+    return amount < balance;
+}
+",
+    );
+    assert!(boundary < 0.8, "got {boundary}");
+}
+
+#[test]
+fn a_body_inside_a_condition_is_still_that_body() {
+    let options = TSEDOptions { min_lines: 1, ..Default::default() };
+    let compare = |code: &str| {
+        let functions = extract_functions("test.ts", code).unwrap();
+        compare_functions(&functions[0], &functions[1], code, code, &options).unwrap()
+    };
+    let wrapped = compare(
+        r#"
+export function flush(items: string[], sink: string[], log: (m: string) => void): void {
+    log("flush " + items.length);
+    for (const item of items) { sink.push(item.trim()); }
+    items.length = 0;
+    log("flushed");
+}
+export function flushIfEnabled(queue: string[], out: string[], trace: (m: string) => void, enabled: boolean): void {
+    if (enabled) {
+        trace("flush " + queue.length);
+        for (const entry of queue) { out.push(entry.trim()); }
+        queue.length = 0;
+        trace("flushed");
+    }
+}
+"#,
+    );
+    assert!(wrapped >= 0.8, "got {wrapped}");
+}

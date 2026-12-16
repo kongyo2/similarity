@@ -171,39 +171,31 @@ pub(super) fn rewrite_push_loop(
         Some(Rc::clone(&call.children[1]))
     };
 
-    let (method, callback_body_expr) = match body.children.as_slice() {
-        // out.push(E)
-        [statement] => {
-            let argument = push_argument_of(statement)?;
-            if tree_mentions_identifier(&argument, &accumulator) {
-                return None;
-            }
-            ("map", argument)
+    let [statement] = body.children.as_slice() else {
+        return None;
+    };
+    let (method, callback_body_expr) = if let Some(argument) = push_argument_of(statement) {
+        if tree_mentions_identifier(&argument, &accumulator) {
+            return None;
         }
-        // if (!COND) { continue; }  out.push(x)  — the element itself,
-        // pushed when the condition holds. (This is the shape a loop body
-        // `if (COND) { out.push(x) }` takes: see `normalize_control_flow`.)
-        [guard, statement] => {
-            let skips = guard.kind == "IfStatement"
-                && guard.children.len() == 2
-                && matches!(
-                    guard.children[1].children.as_slice(),
-                    [only] if is_bare_exit(only, "ContinueStatement")
-                );
-            if !skips {
-                return None;
-            }
-            let argument = push_argument_of(statement)?;
-            if argument.kind != "Identifier" || argument.label != element_binding.label {
-                return None;
-            }
-            let condition = negate_test_node(&guard.children[0]);
-            if tree_mentions_identifier(&condition, &accumulator) {
-                return None;
-            }
-            ("filter", condition)
+        ("map", argument)
+    } else if statement.kind == "IfStatement" && statement.children.len() == 2 {
+        // if (COND) { out.push(x) }  — pushing the element itself.
+        let condition = &statement.children[0];
+        let then_block = &statement.children[1];
+        if then_block.kind != "BlockStatement" || then_block.children.len() != 1 {
+            return None;
         }
-        _ => return None,
+        let argument = push_argument_of(&then_block.children[0])?;
+        if argument.kind != "Identifier" || argument.label != element_binding.label {
+            return None;
+        }
+        if tree_mentions_identifier(condition, &accumulator) {
+            return None;
+        }
+        ("filter", Rc::clone(condition))
+    } else {
+        return None;
     };
 
     // const out = xs.<method>((x) => { return E; });
@@ -403,15 +395,16 @@ pub(super) fn negation_weight(test: &TreeNode) -> usize {
     }
 }
 
-/// A block that is one jump and nothing else: `{ return x; }`,
-/// `{ throw e; }`, `{ continue; }`.
-fn is_single_jump(statements: &[Rc<TreeNode>]) -> bool {
+/// A branch that only bails out: `{ throw e; }`, `{ return; }`,
+/// `{ continue; }`, `{ break; }` — one jump that hands no value on. (A
+/// `return` of a value is a result like any other: which of two results
+/// comes first is decided by the test, not by their size, so two copies of
+/// a function do not part ways when a branch of one grows a statement.)
+fn is_bail_out(statements: &[Rc<TreeNode>]) -> bool {
     matches!(
         statements,
-        [only] if matches!(
-            only.kind,
-            "ReturnStatement" | "ThrowStatement" | "BreakStatement" | "ContinueStatement"
-        )
+        [only] if matches!(only.kind, "ThrowStatement" | "BreakStatement" | "ContinueStatement")
+            || (only.kind == "ReturnStatement" && only.children.is_empty())
     )
 }
 
@@ -467,65 +460,54 @@ fn merge_equal_guards(nodes: &mut Vec<Rc<TreeNode>>) -> bool {
 /// way its branches were spelled. `fallthrough` says what reaching the end
 /// of the list means.
 ///
-/// A branch that leaves — returns, throws, breaks, continues — needs no
-/// `else`: what follows it is the other branch. So every two-way choice
-/// with a leaving branch is a *guard* followed by the rest, and the only
-/// question is which branch is the guard:
+/// **Leaving with a value** (`return x`, `throw`, `break`). A branch that
+/// leaves needs no `else`: what follows it is the other branch. So every
+/// two-way choice with such a branch is a *guard* followed by the rest,
+/// and the only question is which branch is the guard:
 ///
-///   * the one that is a single jump, when the other is not
-///     (`if (!ok) { return; } work(); more();`, never
-///     `if (ok) { work(); more(); return; } return;`): the rest stays at
-///     the level it is at, where it lines up with the rest of a function
-///     that lacks the guard;
+///   * the one that only bails out — a `throw`, a `break` — when the
+///     other does more (`if (x === null) { throw …; } work(x); return y;`,
+///     never `if (x !== null) { work(x); return y; } throw …;`): the rest
+///     stays at the level it is at;
 ///   * otherwise the one whose test is the positive form (see
 ///     [`negation_weight`]): `if (a === b) { return X; } return Y;` for
 ///     `if (a !== b) { return Y; } return X;`.
 ///
-/// At the end of a function body or a loop body, falling through *is*
-/// leaving, so there the rule also covers the spellings without a jump:
+/// **Leaving without one.** At the end of a function body, `return;` is
+/// what happens anyway, and at the end of a loop body, `continue;` is. A
+/// jump that only says so is no statement of its own: the code it skips
+/// is code that runs when the test fails.
 ///
 /// ```text
-/// if (c) { A; B; }          ⇔    if (!c) { return; }  A; B;
-/// if (c) { A; } else { B; } ⇔    if (c) { A; return; }  B;
-/// A; return;                ⇔    A;
+/// if (!c) { return; }  A; B;     ⇔    if (c) { A; B; }
+/// if (c) { A; return; }  B;      ⇔    if (c) { A; } else { B; }
+/// A; return;                     ⇔    A;
 /// ```
 ///
-/// This is the "replace nested conditional with guard clauses" refactoring
-/// read as an equivalence. The flat side is the canonical one because the
-/// tree distance aligns statements level by level: a body wrapped in a
-/// condition shares no statement with the same body unwrapped.
+/// This is "replace nested conditional with guard clauses" read as an
+/// equivalence, shown on the nested side — the side that says what the
+/// code depends on. (Copies that differ by such a condition altogether —
+/// one has the guard, the other does not — are told apart by the
+/// distance, which can match a list of statements with the same list
+/// inside an `if`.)
 pub(super) fn normalize_control_flow(nodes: &mut Vec<Rc<TreeNode>>, fallthrough: Fallthrough) {
-    // Every rewrite below either removes a statement, removes a level of
-    // nesting, or moves a test towards its positive form, so the loop
-    // ends; the bound is a guard against a mistake in that argument.
+    // Every rewrite below either removes a statement or a jump, or moves a
+    // test towards its positive form, so the loop ends; the bound is a
+    // guard against a mistake in that argument.
     for _ in 0..64 {
-        let mut changed = strip_trailing_exits(nodes, fallthrough);
-        changed |= flatten_last_branch(nodes, fallthrough);
+        let mut changed = flatten_leaving_branches(nodes);
+        changed |= structure_bare_exits(nodes, fallthrough);
         changed |= merge_equal_guards(nodes);
-        changed |= orient_guards(nodes, fallthrough);
+        changed |= orient_guards(nodes);
         if !changed {
             break;
         }
     }
 }
 
-/// `A; return;` at the end of a function, `A; continue;` at the end of a
-/// loop body: the jump says what happens anyway.
-fn strip_trailing_exits(nodes: &mut Vec<Rc<TreeNode>>, fallthrough: Fallthrough) -> bool {
-    let Some(exit_kind) = fallthrough.exit_kind() else {
-        return false;
-    };
-    let before = nodes.len();
-    while nodes.last().is_some_and(|last| is_bare_exit(last, exit_kind)) {
-        nodes.pop();
-    }
-    nodes.len() != before
-}
-
 /// Turn an `if`/`else` one of whose branches leaves into a guard followed
-/// by the other branch. At the end of a list that falls through to an
-/// exit, both branches leave.
-fn flatten_last_branch(nodes: &mut Vec<Rc<TreeNode>>, fallthrough: Fallthrough) -> bool {
+/// by the other branch.
+fn flatten_leaving_branches(nodes: &mut Vec<Rc<TreeNode>>) -> bool {
     let mut changed = false;
     let mut index = 0;
     while index < nodes.len() {
@@ -536,8 +518,6 @@ fn flatten_last_branch(nodes: &mut Vec<Rc<TreeNode>>, fallthrough: Fallthrough) 
         }
         let (test, consequent, alternate) =
             (&node.children[0], &node.children[1], &node.children[2]);
-        let is_last = index + 1 == nodes.len();
-        let implicit_exit = if is_last { fallthrough.exit_kind() } else { None };
         let replacement: Vec<Rc<TreeNode>> = if node_always_terminates(consequent) {
             let mut flat = vec![if_node(Rc::clone(test), Rc::clone(consequent), None)];
             flat.extend(branch_statements(alternate));
@@ -546,13 +526,6 @@ fn flatten_last_branch(nodes: &mut Vec<Rc<TreeNode>>, fallthrough: Fallthrough) 
             let guard = block_node(branch_statements(alternate));
             let mut flat = vec![if_node(negate_test_node(test), guard, None)];
             flat.extend(branch_statements(consequent));
-            flat
-        } else if let Some(exit_kind) = implicit_exit {
-            let mut guard = branch_statements(consequent);
-            guard.push(leaf(exit_kind, exit_kind));
-            normalize_control_flow(&mut guard, Fallthrough::Next);
-            let mut flat = vec![if_node(Rc::clone(test), block_node(guard), None)];
-            flat.extend(branch_statements(alternate));
             flat
         } else {
             index += 1;
@@ -565,54 +538,136 @@ fn flatten_last_branch(nodes: &mut Vec<Rc<TreeNode>>, fallthrough: Fallthrough) 
     changed
 }
 
-/// Decide, for each guard, which of its two branches is the guard (see
-/// [`normalize_control_flow`]). Guards are visited from the last one
-/// back, so what follows a guard has its final shape when the guard is
-/// judged. Returns after the first guard that changes.
-fn orient_guards(nodes: &mut Vec<Rc<TreeNode>>, fallthrough: Fallthrough) -> bool {
-    let exit_kind = fallthrough.exit_kind();
+/// `if (test) { consequent } else { alternate }` on the positive form of
+/// its test, an `else` that is nothing but an `if` hanging on as
+/// `else if`, and an `if` around nothing but an `if` folded into it.
+fn structured_if(
+    test: &Rc<TreeNode>,
+    consequent: Vec<Rc<TreeNode>>,
+    alternate: Vec<Rc<TreeNode>>,
+) -> Rc<TreeNode> {
+    let branch = |statements: Vec<Rc<TreeNode>>| match statements.as_slice() {
+        [only] if only.kind == "IfStatement" => Rc::clone(only),
+        _ => block_node(statements),
+    };
+    let node = if alternate.is_empty() {
+        if_node(Rc::clone(test), block_node(consequent), None)
+    } else if consequent.is_empty()
+        || negation_weight(&negate_test_node(test)) < negation_weight(test)
+    {
+        // Nothing to do when the test holds, or a test that reads better
+        // the other way round: the branches change places.
+        let consequent = (!consequent.is_empty()).then(|| branch(consequent));
+        if_node(negate_test_node(test), block_node(alternate), consequent)
+    } else {
+        if_node(Rc::clone(test), block_node(consequent), Some(branch(alternate)))
+    };
+    collapse_nested_ifs(&node).unwrap_or(node)
+}
+
+/// Remove the jumps that only say what happens anyway (see
+/// [`normalize_control_flow`]): at the end of the list, and at the end of
+/// a branch, where what follows the `if` becomes its `else`.
+fn structure_bare_exits(nodes: &mut Vec<Rc<TreeNode>>, fallthrough: Fallthrough) -> bool {
+    let Some(exit_kind) = fallthrough.exit_kind() else {
+        return false;
+    };
+    let before = nodes.len();
+    while nodes.last().is_some_and(|last| is_bare_exit(last, exit_kind)) {
+        nodes.pop();
+    }
+    let mut changed = nodes.len() != before;
+
+    // The first `if` whose branch ends by leaving this way: everything
+    // after it runs only when its test fails.
+    let leaves = |node: &TreeNode| {
+        node.kind == "IfStatement"
+            && node.children.len() == 2
+            && node.children[1].kind == "BlockStatement"
+            && node.children[1].children.last().is_some_and(|last| is_bare_exit(last, exit_kind))
+    };
+    if let Some(index) = nodes.iter().position(|node| leaves(node)) {
+        let guard = Rc::clone(&nodes[index]);
+        let mut consequent = guard.children[1].children.clone();
+        consequent.pop();
+        let mut rest: Vec<Rc<TreeNode>> = nodes.split_off(index + 1);
+        nodes.pop();
+        // Both now end where the list ends.
+        normalize_control_flow(&mut consequent, fallthrough);
+        normalize_control_flow(&mut rest, fallthrough);
+        if consequent.is_empty() && rest.is_empty() {
+            // `if (test) { return; }` as the last statement: only the
+            // test is left of it.
+            nodes.push(if_node(Rc::clone(&guard.children[0]), block_node([]), None));
+        } else {
+            nodes.push(structured_if(&guard.children[0], consequent, rest));
+        }
+        return true;
+    }
+
+    // The branches of an `if` that ends the list end where the list ends.
+    if let Some(last) = nodes.last() {
+        if let Some(restructured) = structure_tail_branches(last, fallthrough) {
+            *nodes.last_mut().expect("the list has a last statement") = restructured;
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// The `if` statement `node` with each of its branches normalized as a
+/// list that falls through the way the list around the statement does;
+/// `None` when nothing changes.
+fn structure_tail_branches(node: &Rc<TreeNode>, fallthrough: Fallthrough) -> Option<Rc<TreeNode>> {
+    if node.kind != "IfStatement" || node.children.len() < 2 {
+        return None;
+    }
+    let restructure = |branch: &Rc<TreeNode>| -> Option<Rc<TreeNode>> {
+        if branch.kind == "IfStatement" {
+            return structure_tail_branches(branch, fallthrough);
+        }
+        if branch.kind != "BlockStatement" {
+            return None;
+        }
+        let mut statements = branch.children.clone();
+        normalize_control_flow(&mut statements, fallthrough);
+        let unchanged = statements.len() == branch.children.len()
+            && statements.iter().zip(&branch.children).all(|(a, b)| Rc::ptr_eq(a, b));
+        (!unchanged).then(|| block_node(statements))
+    };
+    let consequent = restructure(&node.children[1]);
+    let alternate = node.children.get(2).and_then(restructure);
+    if consequent.is_none() && alternate.is_none() {
+        return None;
+    }
+    let rebuilt = if_node(
+        Rc::clone(&node.children[0]),
+        consequent.unwrap_or_else(|| Rc::clone(&node.children[1])),
+        alternate.or_else(|| node.children.get(2).cloned()),
+    );
+    Some(collapse_nested_ifs(&rebuilt).unwrap_or(rebuilt))
+}
+
+/// Decide, for each guard whose branch and whose rest both leave, which
+/// of the two is the guard (see [`normalize_control_flow`]). Guards are
+/// visited from the last one back, so what follows a guard has its final
+/// shape when the guard is judged. Returns after the first guard that
+/// changes.
+fn orient_guards(nodes: &mut Vec<Rc<TreeNode>>) -> bool {
     for index in (0..nodes.len()).rev() {
         let guard = &nodes[index];
         if guard.kind != "IfStatement" || guard.children.len() != 2 {
             continue;
         }
         let (test, consequent) = (&guard.children[0], &guard.children[1]);
-        if consequent.kind != "BlockStatement" {
-            continue;
-        }
         let tail = &nodes[index + 1..];
-
-        if !node_always_terminates(consequent) {
-            // A branch that falls through into a bare jump — `if (c) { A }
-            // return;`, or `if (c) { A }` at the very end of a function or
-            // loop body — skips to that jump when the test fails: the jump
-            // is the guard. (An empty branch is no branch at all.)
-            let jump = match tail {
-                [] => exit_kind.map(|kind| leaf(kind, kind)),
-                [only]
-                    if is_bare_exit(only, "ReturnStatement")
-                        || is_bare_exit(only, "ContinueStatement") =>
-                {
-                    Some(Rc::clone(only))
-                }
-                _ => None,
-            };
-            let Some(jump) = jump.filter(|_| !consequent.children.is_empty()) else {
-                continue;
-            };
-            let flipped = if_node(negate_test_node(test), block_node([jump]), None);
-            let released = consequent.children.clone();
-            nodes.splice(index..=index, std::iter::once(flipped).chain(released));
-            return true;
-        }
-
-        // Both branches leave: the tail by a jump of its own, or by
-        // reaching the end of a function or loop body.
-        if !(statements_terminate(tail) || exit_kind.is_some()) {
+        if consequent.kind != "BlockStatement"
+            || !node_always_terminates(consequent)
+            || !statements_terminate(tail)
+        {
             continue;
         }
-        let tail_is_jump = tail.is_empty() || is_single_jump(tail);
-        let flip = match (is_single_jump(&consequent.children), tail_is_jump) {
+        let flip = match (is_bail_out(&consequent.children), is_bail_out(tail)) {
             (true, false) => false,
             (false, true) => true,
             _ => negation_weight(&negate_test_node(test)) < negation_weight(test),
@@ -620,14 +675,9 @@ fn orient_guards(nodes: &mut Vec<Rc<TreeNode>>, fallthrough: Fallthrough) -> boo
         if !flip {
             continue;
         }
-        // The rest becomes the guarded branch, ending in the jump it used
-        // to reach by falling through; the old branch follows the guard.
+        // The rest becomes the guarded branch; the old branch follows the
+        // guard.
         let mut guarded: Vec<Rc<TreeNode>> = tail.to_vec();
-        if !statements_terminate(&guarded) {
-            if let Some(exit_kind) = exit_kind {
-                guarded.push(leaf(exit_kind, exit_kind));
-            }
-        }
         normalize_control_flow(&mut guarded, Fallthrough::Next);
         let flipped = if_node(negate_test_node(test), block_node(guarded), None);
         let released = consequent.children.clone();
@@ -682,19 +732,80 @@ pub(super) fn substitute_identifier(
     Rc::new(fresh)
 }
 
-/// Inline single-use pure-chain constants:
+/// Whether a computation reads nothing but what the fragment itself
+/// holds in variables: its locals and literals, combined by operators. No
+/// call elsewhere can change what it yields.
+fn node_reads_locals_only(node: &TreeNode) -> bool {
+    match node.kind {
+        "Identifier" => node.label.starts_with('§'),
+        "StringLiteral" | "NumericLiteral" | "BooleanLiteral" | "NullLiteral" | "BigIntLiteral" => {
+            true
+        }
+        "BinaryExpression" | "LogicalExpression" | "UnaryExpression" | "ConditionalExpression" => {
+            node.children.iter().all(|child| node_reads_locals_only(child))
+        }
+        _ => false,
+    }
+}
+
+/// Whether `node` assigns to — or steps — one of the variables `value`
+/// reads.
+fn node_writes_operand_of(node: &TreeNode, value: &TreeNode) -> bool {
+    let writes = matches!(node.kind, "AssignmentExpression" | "UpdateExpression")
+        && node.children.first().is_some_and(|target| {
+            target.kind == "Identifier" && tree_mentions_identifier(value, &target.label)
+        });
+    writes
+        || matches!(node.kind, "ArrayAssignmentTarget" | "ObjectAssignmentTarget")
+        || node.children.iter().any(|child| node_writes_operand_of(child, value))
+}
+
+/// Whether the one use of `label` in `node` is evaluated when `node` is,
+/// and once: not inside a function, which runs later, nor inside a loop.
+fn use_is_evaluated_in_place(node: &TreeNode, label: &str) -> bool {
+    if node.kind == "Identifier" && node.label == label {
+        return true;
+    }
+    let deferred = matches!(
+        node.kind,
+        "FunctionDeclaration"
+            | "FunctionExpression"
+            | "ArrowFunctionExpression"
+            | "MethodDefinition"
+            | "ClassDeclaration"
+            | "ForStatement"
+            | "ForOfStatement"
+            | "ForInStatement"
+            | "WhileStatement"
+            | "DoWhileStatement"
+    );
+    !deferred && node.children.iter().any(|child| use_is_evaluated_in_place(child, label))
+}
+
+/// Inline constants that are used once:
 ///
 /// ```text
 /// const id = payload.member_id;      return { id: payload.member_id };
 /// return { id };                ⇒
+///
+/// const tax = subtotal * rate;       const total = subtotal + subtotal * rate;
+/// const total = subtotal + tax; ⇒
 /// ```
 ///
-/// Only fires for canonical `§`-renamed locals whose initializer is a
-/// pure chain (identifier / literal / `this` / static member access) and
-/// that are referenced exactly once afterwards — then moving the read to
-/// the use site cannot change behavior (modulo getters, an accepted
-/// caveat shared with the destructuring lowering that feeds this pass).
+/// "Extract variable" and "inline variable" are the same code. Only fires
+/// for canonical `§`-renamed constants that are referenced exactly once
+/// afterwards, with nothing but other such constants declared in between,
+/// and whose value is the same at the use as at the declaration:
+///
+///   * a pure chain (identifier / literal / `this` / static member
+///     access) — modulo getters, an accepted caveat shared with the
+///     destructuring lowering that feeds this pass;
+///   * a computation over locals and literals (no property read, no
+///     call), used where the statement that holds it is evaluated — not
+///     in a loop or a function of that statement — and not after that
+///     statement assigns to one of the locals.
 pub(super) fn inline_single_use_constants(nodes: &mut Vec<Rc<TreeNode>>) {
+    let movable = |value: &TreeNode| node_is_pure_chain(value) || node_reads_locals_only(value);
     let mut index = 0;
     while index < nodes.len() {
         let Some((binding, Some(init))) = single_declarator(&nodes[index]) else {
@@ -703,7 +814,7 @@ pub(super) fn inline_single_use_constants(nodes: &mut Vec<Rc<TreeNode>>) {
         };
         if nodes[index].label != "ConstDeclaration"
             || !binding.label.starts_with('§')
-            || !node_is_pure_chain(init)
+            || !movable(init)
         {
             index += 1;
             continue;
@@ -721,15 +832,17 @@ pub(super) fn inline_single_use_constants(nodes: &mut Vec<Rc<TreeNode>>) {
             index += 1;
             continue;
         };
-        // Moving the read to the use site is only order-safe when nothing
-        // in between can mutate what the chain reads: every intervening
-        // statement must itself be a pure-chain const declaration (the
-        // destructuring-lowering shape this pass exists for).
+        // Moving the value to the use site is only order-safe when
+        // nothing in between can change what it reads: every intervening
+        // statement must itself be a constant of this kind.
         let gap_is_pure = nodes[index + 1..index + 1 + use_offset].iter().all(|stmt| {
             matches!(single_declarator(stmt), Some((_, Some(init)))
-                if stmt.label == "ConstDeclaration" && node_is_pure_chain(init))
+                if stmt.label == "ConstDeclaration" && movable(init))
         });
-        if !gap_is_pure {
+        let user = &nodes[index + 1 + use_offset];
+        let use_is_safe = node_is_pure_chain(init)
+            || (use_is_evaluated_in_place(user, &label) && !node_writes_operand_of(user, init));
+        if !gap_is_pure || !use_is_safe {
             index += 1;
             continue;
         }
@@ -1048,6 +1161,317 @@ fn rewrite_boolean_returns(nodes: &mut Vec<Rc<TreeNode>>) {
     }
 }
 
+/// The block `branch` with its last statement — an assignment to `label`,
+/// the only mention of it — turned into the `return` of the value.
+fn block_returning_assignment(branch: &Rc<TreeNode>, label: &str) -> Option<Rc<TreeNode>> {
+    if branch.kind != "BlockStatement" {
+        return None;
+    }
+    let (last, rest) = branch.children.split_last()?;
+    let value = plain_assignment_to(last, label)?;
+    if rest.iter().any(|statement| tree_mentions_identifier(statement, label)) {
+        return None;
+    }
+    let mut returned = make_node("ReturnStatement", "ReturnStatement");
+    returned.add_child(Rc::clone(value));
+    Some(block_node(rest.iter().cloned().chain(std::iter::once(Rc::new(returned)))))
+}
+
+/// An `if` chain each of whose branches ends by assigning `label`, with
+/// every such assignment turned into a `return`; and whether the chain
+/// ends in an `else`, so that one of its branches always runs.
+fn chain_returning_assignments(chain: &Rc<TreeNode>, label: &str) -> Option<(Rc<TreeNode>, bool)> {
+    if chain.kind != "IfStatement" || chain.children.len() < 2 {
+        return None;
+    }
+    let test = &chain.children[0];
+    if tree_mentions_identifier(test, label) {
+        return None;
+    }
+    let consequent = block_returning_assignment(&chain.children[1], label)?;
+    let (alternate, total) = match chain.children.get(2) {
+        None => (None, false),
+        Some(alternate) if alternate.kind == "IfStatement" => {
+            let (alternate, total) = chain_returning_assignments(alternate, label)?;
+            (Some(alternate), total)
+        }
+        Some(alternate) => (Some(block_returning_assignment(alternate, label)?), true),
+    };
+    Some((if_node(Rc::clone(test), consequent, alternate), total))
+}
+
+/// A result collected in a variable and returned at the end is the result
+/// returned where it is known:
+///
+/// ```text
+/// let fee;                               if (vip) { return 0; }
+/// if (vip) { fee = 0; }            ⇔     return base;
+/// else { fee = base; }
+/// return fee;
+///
+/// let label = user.name;                 if (user.nick) { return user.nick; }
+/// if (user.nick) { label = user.nick; }  ⇔     return user.name;
+/// return label;
+/// ```
+///
+/// The second form needs an initial value that can be computed after the
+/// tests as well as before them: one without calls or assignments.
+fn sink_result_returns(nodes: &mut Vec<Rc<TreeNode>>) {
+    let count = nodes.len();
+    if count < 3 {
+        return;
+    }
+    let returned = &nodes[count - 1];
+    let result = match (returned.kind, returned.children.as_slice()) {
+        ("ReturnStatement", [result])
+            if result.kind == "Identifier" && result.label.starts_with('§') =>
+        {
+            result
+        }
+        _ => return,
+    };
+    let label = result.label.as_str();
+    let Some((chain, total)) = chain_returning_assignments(&nodes[count - 2], label) else {
+        return;
+    };
+    // The declaration is the last mention of the variable before the chain.
+    let Some(declared_at) =
+        (0..count - 2).rev().find(|&index| tree_mentions_identifier(&nodes[index], label))
+    else {
+        return;
+    };
+    let Some((binding, initial)) = single_declarator(&nodes[declared_at]) else {
+        return;
+    };
+    if binding.label != label {
+        return;
+    }
+    let movable = |value: &Rc<TreeNode>| {
+        node_is_reorderable_init(value) && !tree_mentions_identifier(value, label)
+    };
+    let fallback = match initial {
+        // Overwritten on every path: only its evaluation could matter.
+        Some(initial) if total => {
+            if !movable(initial) {
+                return;
+            }
+            None
+        }
+        Some(initial) => {
+            if !movable(initial) {
+                return;
+            }
+            let mut returned = make_node("ReturnStatement", "ReturnStatement");
+            returned.add_child(Rc::clone(initial));
+            Some(Rc::new(returned))
+        }
+        None if total => None,
+        // Some path returns the variable unassigned.
+        None => return,
+    };
+    let mut rebuilt: Vec<Rc<TreeNode>> = Vec::with_capacity(count);
+    rebuilt.extend(nodes[..declared_at].iter().cloned());
+    rebuilt.extend(nodes[declared_at + 1..count - 2].iter().cloned());
+    rebuilt.push(chain);
+    rebuilt.extend(fallback);
+    *nodes = rebuilt;
+}
+
+/// Whether a loop body holds a `continue` that resumes the loop itself: an
+/// unlabeled one outside any loop nested in the body, or a labeled one
+/// anywhere (which loop a label names is not looked up).
+fn body_continues_loop(node: &TreeNode) -> bool {
+    match node.kind {
+        "ContinueStatement" => true,
+        "FunctionDeclaration"
+        | "FunctionExpression"
+        | "ArrowFunctionExpression"
+        | "MethodDefinition"
+        | "ClassDeclaration" => false,
+        "ForStatement" | "ForOfStatement" | "ForInStatement" | "WhileStatement"
+        | "DoWhileStatement" => node.children.iter().any(|child| has_labeled_continue(child)),
+        _ => node.children.iter().any(|child| body_continues_loop(child)),
+    }
+}
+
+fn has_labeled_continue(node: &TreeNode) -> bool {
+    (node.kind == "ContinueStatement" && node.label != node.kind)
+        || node.children.iter().any(|child| has_labeled_continue(child))
+}
+
+/// The variable an expression statement assigns to or steps, when the
+/// statement is nothing else: `i += 1;`, `node = node.next;`.
+fn assigned_variable(statement: &TreeNode) -> Option<&str> {
+    if statement.kind != "ExpressionStatement" || statement.children.len() != 1 {
+        return None;
+    }
+    let assignment = &statement.children[0];
+    if assignment.kind != "AssignmentExpression" {
+        return None;
+    }
+    let target = assignment.children.first()?;
+    (target.kind == "Identifier" && target.label.starts_with('§')).then_some(target.label.as_str())
+}
+
+/// A `while` loop that steps the variable its test reads as the last thing
+/// it does is the `for` loop with that step:
+///
+/// ```text
+/// let i = 0;                         for (let i = 0; i < n; i += 1) {
+/// while (i < n) {              ⇔         use(i);
+///   use(i);                          }
+///   i += 1;
+/// }
+/// ```
+///
+/// (`for`-to-`while` is the conversion every catalogue of
+/// semantics-preserving transformations lists first.) A `continue` in the
+/// body would skip the step in the `while` and not in the `for`, so such a
+/// loop stays as it is.
+fn rewrite_counting_while(nodes: &mut Vec<Rc<TreeNode>>) {
+    let mut index = 0;
+    while index < nodes.len() {
+        let node = &nodes[index];
+        let stepped = (node.kind == "WhileStatement" && node.children.len() == 2)
+            .then(|| {
+                let (test, body) = (&node.children[0], &node.children[1]);
+                let (step, rest) = body.children.split_last()?;
+                let variable = assigned_variable(step)?;
+                (body.kind == "BlockStatement"
+                    && tree_mentions_identifier(test, variable)
+                    && !rest.iter().any(|statement| body_continues_loop(statement)))
+                .then(|| {
+                    (
+                        Rc::clone(test),
+                        Rc::clone(&step.children[0]),
+                        rest.to_vec(),
+                        variable.to_string(),
+                    )
+                })
+            })
+            .flatten();
+        let Some((test, step, mut body, variable)) = stepped else {
+            index += 1;
+            continue;
+        };
+        // The body ends where the step began.
+        normalize_control_flow(&mut body, Fallthrough::Continue);
+        let mut for_node = make_node("ForStatement", "ForStatement");
+        for_node.source_span = nodes[index].source_span;
+        // `let i = 0;` right before the loop is its initializer.
+        let declares_variable = |statement: &TreeNode| matches!(single_declarator(statement), Some((binding, Some(_))) if binding.label == variable);
+        let absorbed = index > 0 && declares_variable(&nodes[index - 1]);
+        if absorbed {
+            for_node.add_child(Rc::clone(&nodes[index - 1]));
+        }
+        for_node.add_child(test);
+        for_node.add_child(step);
+        for_node.add_child(block_node(body));
+        nodes[index] = Rc::new(for_node);
+        if absorbed {
+            nodes.remove(index - 1);
+        } else {
+            index += 1;
+        }
+    }
+}
+
+/// `while (true) { …; if (!c) break; }` is `do { … } while (c);`: the body
+/// runs, then the test decides whether it runs again.
+fn rewrite_do_while(node: &Rc<TreeNode>) -> Option<Rc<TreeNode>> {
+    if node.kind != "WhileStatement" || node.children.len() != 2 {
+        return None;
+    }
+    let (test, body) = (&node.children[0], &node.children[1]);
+    if boolean_literal(test) != Some(true) || body.kind != "BlockStatement" {
+        return None;
+    }
+    let (check, rest) = body.children.split_last()?;
+    let stops = check.kind == "IfStatement"
+        && check.children.len() == 2
+        && matches!(
+            check.children[1].children.as_slice(),
+            [only] if only.kind == "BreakStatement" && only.label == only.kind
+        );
+    // A `continue` in the body would skip the check here and reach it in
+    // a `do`-`while`.
+    if !stops || rest.iter().any(|statement| body_continues_loop(statement)) {
+        return None;
+    }
+    let mut rest = rest.to_vec();
+    normalize_control_flow(&mut rest, Fallthrough::Continue);
+    let mut loop_node = make_node("DoWhileStatement", "DoWhileStatement");
+    loop_node.source_span = node.source_span;
+    loop_node.add_child(block_node(rest));
+    loop_node.add_child(negate_test_node(&check.children[0]));
+    Some(Rc::new(loop_node))
+}
+
+/// `subject === <literal>` on a side-effect-free subject: the subject and
+/// the literal.
+fn literal_equality(test: &TreeNode) -> Option<(&Rc<TreeNode>, &Rc<TreeNode>)> {
+    if test.kind != "BinaryExpression" || test.label != "StrictEquality" || test.children.len() != 2
+    {
+        return None;
+    }
+    let (subject, literal) = (&test.children[0], &test.children[1]);
+    let is_literal = matches!(
+        literal.kind,
+        "StringLiteral" | "NumericLiteral" | "BooleanLiteral" | "NullLiteral" | "BigIntLiteral"
+    );
+    (is_literal && node_is_pure_chain(subject)).then_some((subject, literal))
+}
+
+/// Guards that test one value against different literals exclude each
+/// other, so the order they are written in is the order of the cases in a
+/// `switch` — style. A run of them is put in the order of its literals:
+///
+/// ```text
+/// if (kind === "small") { return 1; }        if (kind === "large") { return 10; }
+/// if (kind === "large") { return 10; }   ⇔   if (kind === "small") { return 1; }
+/// ```
+fn sort_exclusive_guards(nodes: &mut [Rc<TreeNode>]) {
+    let guard_literal = |node: &Rc<TreeNode>| -> Option<(Rc<TreeNode>, (&'static str, String))> {
+        if node.kind != "IfStatement"
+            || node.children.len() != 2
+            || !node_always_terminates(&node.children[1])
+        {
+            return None;
+        }
+        let (subject, literal) = literal_equality(&node.children[0])?;
+        Some((Rc::clone(subject), (literal.kind, literal.label.clone())))
+    };
+    let mut start = 0;
+    while start < nodes.len() {
+        let Some((subject, first)) = guard_literal(&nodes[start]) else {
+            start += 1;
+            continue;
+        };
+        let mut literals = vec![first];
+        let mut end = start + 1;
+        while end < nodes.len() {
+            match guard_literal(&nodes[end]) {
+                Some((other, literal))
+                    if other.structurally_equals(&subject) && !literals.contains(&literal) =>
+                {
+                    literals.push(literal);
+                    end += 1;
+                }
+                _ => break,
+            }
+        }
+        if end - start >= 2 {
+            let mut run: Vec<(_, Rc<TreeNode>)> =
+                literals.into_iter().zip(nodes[start..end].iter().cloned()).collect();
+            run.sort_by(|a, b| a.0.cmp(&b.0));
+            for (slot, (_, guard)) in nodes[start..end].iter_mut().zip(run) {
+                *slot = guard;
+            }
+        }
+        start = end;
+    }
+}
+
 /// Run the statement-list peepholes over a freshly built block body, whose
 /// end `fallthrough` describes.
 pub(super) fn normalize_statement_nodes(
@@ -1058,8 +1482,12 @@ pub(super) fn normalize_statement_nodes(
     if !cx.canonical {
         return;
     }
+    rewrite_counting_while(nodes);
     for slot in nodes.iter_mut() {
         if let Some(rewritten) = rewrite_index_loop(slot) {
+            *slot = rewritten;
+        }
+        if let Some(rewritten) = rewrite_do_while(slot) {
             *slot = rewritten;
         }
         if let Some(rewritten) = collapse_nested_ifs(slot) {
@@ -1084,7 +1512,9 @@ pub(super) fn normalize_statement_nodes(
         }
     }
     sort_reorderable_declarations(nodes);
+    sink_result_returns(nodes);
     rewrite_temp_return(nodes);
     rewrite_boolean_returns(nodes);
     normalize_control_flow(nodes, fallthrough);
+    sort_exclusive_guards(nodes);
 }

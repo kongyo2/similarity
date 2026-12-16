@@ -24,7 +24,6 @@ use super::statements::{
     flatten_statement_into, loop_body_of, statement_to_block_node, statement_to_tree_nodes,
 };
 use super::{leaf, make_node, strip_parentheses, ConversionContext};
-use crate::function_extractor::is_plain_identifier;
 use crate::tree::TreeNode;
 
 pub(super) enum CallbackBody<'a, 'b> {
@@ -659,6 +658,14 @@ pub(super) fn canonical_expression_statement_nodes(
         }
     }
     match effective {
+        // `a(), b();` is `a(); b();`.
+        Expression::SequenceExpression(sequence) => {
+            return sequence
+                .expressions
+                .iter()
+                .flat_map(|expression| canonical_expression_statement_nodes(expression, cx))
+                .collect();
+        }
         Expression::LogicalExpression(logical)
             if matches!(logical.operator, LogicalOperator::And | LogicalOperator::Or) =>
         {
@@ -1043,10 +1050,6 @@ pub(super) fn lower_destructuring_declaration(
         }
         let key = match &property.key {
             PropertyKey::StaticIdentifier(ident) => KeyAccess::Static(ident.name.to_string()),
-            // `{ "name": x }` reads `source.name`.
-            PropertyKey::StringLiteral(lit) if is_plain_identifier(lit.value.as_str()) => {
-                KeyAccess::Static(lit.value.to_string())
-            }
             PropertyKey::StringLiteral(lit) => KeyAccess::Quoted(lit.value.to_string()),
             _ => return None,
         };

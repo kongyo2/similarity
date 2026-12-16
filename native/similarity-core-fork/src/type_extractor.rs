@@ -7,7 +7,7 @@ use oxc_ast::ast::{
     TSInterfaceHeritage, TSLiteral, TSMethodSignature, TSMethodSignatureKind, TSModuleDeclaration,
     TSModuleDeclarationBody, TSPropertySignature, TSSignature, TSTupleElement, TSType,
     TSTypeAliasDeclaration, TSTypeAnnotation, TSTypeName, TSTypeOperatorOperator,
-    TSTypeParameterDeclaration, VariableDeclaration, VariableDeclarator,
+    TSTypeParameterDeclaration, TSTypeReference, VariableDeclaration, VariableDeclarator,
 };
 use oxc_span::GetSpan;
 use std::collections::HashMap;
@@ -592,8 +592,9 @@ impl<'s> TypeExtractor<'s> {
         let start_line = self.line_of(type_alias.span.start);
         let end_line = self.line_of(type_alias.span.end);
 
-        let mut properties = self.extract_type_properties(&type_alias.type_annotation);
         let generics = self.extract_generics(type_alias.type_parameters.as_ref());
+        let (mut properties, extends) =
+            self.alias_shape(&type_alias.type_annotation, &generics).unwrap_or_default();
 
         // Type aliases whose body is not an object literal (string-literal
         // unions, primitive aliases, function types, Record<…>, …) extract
@@ -636,12 +637,110 @@ impl<'s> TypeExtractor<'s> {
             kind: TypeKind::TypeAlias,
             properties,
             generics,
-            extends: Vec::new(), // Type aliases don't have extends
+            extends,
             start_line,
             end_line,
             file_path: self.file_path.to_string(),
             has_ignore_directive: ignored || self.directive_above(type_alias.span.start),
         }
+    }
+
+    /// The members and bases of an alias whose body is a shape an
+    /// interface can declare as well, spelled the way the interface's are:
+    ///
+    ///   * `{ … }` — its members;
+    ///   * `(a: A) => R` — the call signature of
+    ///     `interface F { (a: A): R }`, and `new (a: A) => R` the construct
+    ///     signature (`prefer-function-type` rewrites one into the other);
+    ///   * `Record<string, V>` — the index signature of
+    ///     `{ [key: string]: V }` (`consistent-indexed-object-style`);
+    ///   * `Base & { … }` — the members, with `Base` as what
+    ///     `interface X extends Base { … }` extends.
+    ///
+    /// `None` for any other body, which is compared as text.
+    fn alias_shape(
+        &self,
+        ts_type: &TSType,
+        generics: &[String],
+    ) -> Option<(Vec<PropertyDefinition>, Vec<String>)> {
+        let signature = |name: &str, type_annotation: String| PropertyDefinition {
+            name: name.to_string(),
+            type_annotation,
+            optional: false,
+            readonly: false,
+        };
+        match ts_type {
+            TSType::TSParenthesizedType(paren) => {
+                self.alias_shape(&paren.type_annotation, generics)
+            }
+            TSType::TSTypeLiteral(literal) => {
+                Some((self.extract_interface_properties(&literal.members), Vec::new()))
+            }
+            // A signature with type parameters of its own is compared as
+            // text: the parameters are most of what two such types share.
+            TSType::TSFunctionType(function) if function.type_parameters.is_some() => None,
+            TSType::TSConstructorType(constructor) if constructor.type_parameters.is_some() => None,
+            TSType::TSFunctionType(function) => Some((
+                vec![signature(
+                    "<call>",
+                    self.function_type_string(&function.params, Some(&function.return_type)),
+                )],
+                Vec::new(),
+            )),
+            TSType::TSConstructorType(constructor) => Some((
+                vec![signature(
+                    "<new>",
+                    self.function_type_string(&constructor.params, Some(&constructor.return_type)),
+                )],
+                Vec::new(),
+            )),
+            TSType::TSTypeReference(reference) => {
+                let (key, value) = self.record_arguments(reference)?;
+                Some((vec![signature(&format!("[index: {key}]"), value)], Vec::new()))
+            }
+            TSType::TSIntersectionType(intersection) => {
+                let mut properties = Vec::new();
+                let mut bases = Vec::new();
+                for constituent in &intersection.types {
+                    match constituent {
+                        TSType::TSTypeLiteral(literal) => {
+                            properties.extend(self.extract_interface_properties(&literal.members));
+                        }
+                        TSType::TSTypeReference(_) => {
+                            let rendered = self.extract_type_string(constituent);
+                            bases.push(if generics.is_empty() {
+                                rendered
+                            } else {
+                                Self::substitute_generic_tokens(&rendered, generics)
+                            });
+                        }
+                        _ => return None,
+                    }
+                }
+                // Bases alone are a combination of other types, not a
+                // shape of its own.
+                (!properties.is_empty()).then_some((properties, bases))
+            }
+            _ => None,
+        }
+    }
+
+    /// `K` and `V` of `Record<K, V>` when `K` is `string` or `number`: the
+    /// type is `{ [key: K]: V }`.
+    fn record_arguments(&self, reference: &TSTypeReference) -> Option<(String, String)> {
+        let TSTypeName::IdentifierReference(name) = &reference.type_name else {
+            return None;
+        };
+        let arguments = reference.type_arguments.as_ref()?;
+        if name.name != "Record" || arguments.params.len() != 2 {
+            return None;
+        }
+        let key = match &arguments.params[0] {
+            TSType::TSStringKeyword(_) => "string",
+            TSType::TSNumberKeyword(_) => "number",
+            _ => return None,
+        };
+        Some((key.to_string(), self.extract_type_string(&arguments.params[1])))
     }
 
     /// A stable textual signature for the body of a non-object type alias:
@@ -788,15 +887,6 @@ impl<'s> TypeExtractor<'s> {
         format!("({}) => {return_type}", self.extract_function_params(params))
     }
 
-    fn extract_type_properties(&self, ts_type: &TSType) -> Vec<PropertyDefinition> {
-        match ts_type {
-            TSType::TSTypeLiteral(type_literal) => {
-                self.extract_interface_properties(&type_literal.members)
-            }
-            _ => Vec::new(), // For non-object types, return empty properties
-        }
-    }
-
     fn extract_property_from_signature(
         &self,
         prop_sig: &TSPropertySignature,
@@ -875,6 +965,10 @@ impl<'s> TypeExtractor<'s> {
             TSType::TSNullKeyword(_) => "null".to_string(),
             TSType::TSUndefinedKeyword(_) => "undefined".to_string(),
             TSType::TSTypeReference(type_ref) => {
+                // `Record<string, V>` is `{ [key: string]: V }`.
+                if let Some((key, value)) = self.record_arguments(type_ref) {
+                    return format!("{{ [index: {key}]: {value} }}");
+                }
                 let base = match &type_ref.type_name {
                     TSTypeName::IdentifierReference(ident) => ident.name.as_str().to_string(),
                     TSTypeName::QualifiedName(_) => {
@@ -1672,6 +1766,55 @@ interface B<U, T> extends Box<T | U> { id: number; }
                 member("format", "(...parts: string[]) => string"),
                 member("plain", "() => void"),
             ]
+        );
+    }
+
+    #[test]
+    fn an_alias_of_a_shape_an_interface_can_declare_has_its_members() {
+        // `prefer-function-type`: the alias and the interface are one type.
+        assert_eq!(
+            members("type Handler = (request: Request, context: Context) => Promise<Response>;"),
+            members(
+                "interface Handler { (request: Request, context: Context): Promise<Response> }"
+            ),
+        );
+        assert_eq!(
+            members("type Factory = new (options: Options) => Widget;"),
+            members("interface Factory { new (options: Options): Widget }"),
+        );
+        // `consistent-indexed-object-style`.
+        assert_eq!(
+            members("type Scores = Record<string, number>;"),
+            members("interface Scores { [name: string]: number }"),
+        );
+        assert_eq!(
+            members("interface Config { headers: Record<string, string> }"),
+            members("interface Config { headers: { [key: string]: string } }"),
+        );
+        // A key type other than `string` or `number` names the keys.
+        assert_eq!(
+            members("type Flags = Record<Feature, boolean>;"),
+            [member("<type-body>", "Record<Feature, boolean>")]
+        );
+
+        // An intersection with an object type is the interface that extends.
+        let types = |code: &str| extract_types_from_code(code, "test.ts").unwrap();
+        let alias = &types("type Audited = Base & Timestamps<Date> & { version: number };")[0];
+        let interface =
+            &types("interface Audited extends Base, Timestamps<Date> { version: number }")[0];
+        assert_eq!(alias.extends, interface.extends);
+        assert_eq!(alias.extends, ["Base", "Timestamps<Date>"]);
+        assert_eq!(
+            members("type Audited = Base & { version: number };"),
+            [member("version", "number")]
+        );
+        // An intersection of names alone is a combination, compared as text.
+        assert_eq!(members("type Both = Left & Right;"), [member("<type-body>", "Left & Right")]);
+
+        // A signature with type parameters of its own stays text.
+        assert_eq!(
+            members("type Pick2 = <T>(items: T[]) => T;"),
+            [member("<type-body>", "<T>(items: T[]) => T")]
         );
     }
 
