@@ -11,7 +11,7 @@ fn canonical_tree(source: &str) -> Rc<TreeNode> {
 }
 
 fn structural_options() -> APTEDOptions {
-    APTEDOptions { rename_cost: 0.3, compare_values: false, ..Default::default() }
+    APTEDOptions { rename_cost: 0.3, delete_cost: 1.0, insert_cost: 1.0 }
 }
 
 fn assert_canonically_equal(source1: &str, source2: &str) {

@@ -5,7 +5,9 @@ use std::rc::Rc;
 
 use crate::apted::{PreparedTree, SymbolTable};
 use crate::function_atoms::{dependent_statements_permuted, AtomSets, BodyStatements};
-use crate::function_extractor::{extract_functions, FunctionDefinition};
+#[cfg(test)]
+use crate::function_extractor::extract_functions;
+use crate::function_extractor::FunctionDefinition;
 use crate::function_fragment::parse_function_for_comparison;
 use crate::tree::TreeNode;
 use crate::tsed::{prepared_tsed, prepared_tsed_with_threshold, TSEDOptions};
@@ -86,6 +88,7 @@ impl<'a> ComparableFunction<'a> {
 /// # Errors
 ///
 /// Returns an error when either function cannot be parsed on its own.
+#[cfg(test)]
 pub fn compare_functions(
     func1: &FunctionDefinition,
     func2: &FunctionDefinition,
@@ -93,30 +96,10 @@ pub fn compare_functions(
     source2: &str,
     options: &TSEDOptions,
 ) -> Result<f64, String> {
-    compare_functions_with_threshold(func1, func2, source1, source2, options, 0.0)
-}
-
-/// Variant that allows callers to provide a similarity threshold so the
-/// edit-distance computation can give up early when the result is provably
-/// below `threshold`. For such pairs the returned similarity is `0.0`, so
-/// callers should still apply their own `>= threshold` check before
-/// recording the pair.
-///
-/// # Errors
-///
-/// Returns an error when either function cannot be parsed on its own.
-pub fn compare_functions_with_threshold(
-    func1: &FunctionDefinition,
-    func2: &FunctionDefinition,
-    source1: &str,
-    source2: &str,
-    options: &TSEDOptions,
-    threshold: f64,
-) -> Result<f64, String> {
     let mut symbols = SymbolTable::new();
     let left = ComparableFunction::parse("func1.ts", func1, source1, &mut symbols)?;
     let right = ComparableFunction::parse("func2.ts", func2, source2, &mut symbols)?;
-    Ok(score_pair(&left, &right, &symbols, options, threshold))
+    Ok(score_pair(&left, &right, &symbols, options, 0.0))
 }
 
 /// The similarity of two functions prepared by `symbols`.
@@ -486,11 +469,13 @@ pub fn find_similar_function_pairs(
 }
 
 /// A file that could not be analyzed, with the reason.
+#[cfg(test)]
 pub type SkippedFile = (String, String);
 
 /// [`find_similar_function_pairs`] over `(path, source text)` pairs: the
 /// functions are extracted first, and the files that cannot be analyzed
 /// are returned next to the pairs. Pairs carry their two file paths.
+#[cfg(test)]
 #[must_use]
 pub fn find_similar_functions_in_files(
     files: &[(String, String)],
@@ -532,6 +517,7 @@ pub fn find_similar_functions_in_files(
 /// # Errors
 ///
 /// Returns an error when the file cannot be analyzed.
+#[cfg(test)]
 pub fn find_similar_functions_in_file(
     filename: &str,
     source_text: &str,
@@ -550,6 +536,7 @@ pub fn find_similar_functions_in_file(
 /// Find similar functions across files (cross-file pairs only; same-file
 /// pairs are the domain of [`find_similar_functions_in_file`]). Files that
 /// cannot be analyzed are skipped.
+#[cfg(test)]
 #[must_use]
 pub fn find_similar_functions_across_files(
     files: &[(String, String)],

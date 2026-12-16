@@ -2,10 +2,12 @@
 //! and the pairwise scan.
 
 use crate::type_extractor::TypeDefinition;
+#[cfg(test)]
+use crate::type_normalizer::Computed;
 use crate::type_normalizer::{
     calculate_property_similarity, edit_distance_length, find_property_matches_with,
-    is_discriminant_mismatch, is_nominal_atom, normalize_type, Computed, NormalizationOptions,
-    NormalizedType, PropertyMatch, Remembered, Similarities,
+    is_discriminant_mismatch, is_nominal_atom, normalize_type, NormalizedType, PropertyMatch,
+    Remembered, Similarities,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -14,30 +16,6 @@ pub struct TypeComparisonResult {
     pub similarity: f64,
     pub structural_similarity: f64,
     pub naming_similarity: f64,
-    pub differences: TypeDifferences,
-    pub matched_properties: Vec<MatchedProperty>,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct TypeDifferences {
-    pub missing_properties: Vec<String>,
-    pub extra_properties: Vec<String>,
-    pub type_mismatches: Vec<TypeMismatch>,
-    pub optionality_differences: Vec<String>,
-}
-
-#[derive(Debug, Clone)]
-pub struct TypeMismatch {
-    pub property: String,
-    pub type1: String,
-    pub type2: String,
-}
-
-#[derive(Debug, Clone)]
-pub struct MatchedProperty {
-    pub prop1: String,
-    pub prop2: String,
-    pub similarity: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -48,7 +26,6 @@ pub struct TypeComparisonOptions {
     pub naming_weight: f64,
     /// Whether an `interface` may pair with a `type` alias.
     pub allow_cross_kind_comparison: bool,
-    pub normalization_options: NormalizationOptions,
 }
 
 impl Default for TypeComparisonOptions {
@@ -63,27 +40,24 @@ impl Default for TypeComparisonOptions {
             structural_weight: 0.85,
             naming_weight: 0.15,
             allow_cross_kind_comparison: true,
-            normalization_options: NormalizationOptions::default(),
         }
     }
 }
 
 /// Compare two type definitions and calculate their similarity.
+#[cfg(test)]
 #[must_use]
 pub fn compare_types(
     type1: &TypeDefinition,
     type2: &TypeDefinition,
     options: &TypeComparisonOptions,
 ) -> TypeComparisonResult {
-    compare_normalized_types(
-        &normalize_type(type1, &options.normalization_options),
-        &normalize_type(type2, &options.normalization_options),
-        options,
-    )
+    compare_normalized_types(&normalize_type(type1), &normalize_type(type2), options)
 }
 
 /// [`compare_types`] for types that are already normalized — a scan
 /// normalizes each type once, not once per pair it takes part in.
+#[cfg(test)]
 #[must_use]
 pub fn compare_normalized_types(
     normalized1: &NormalizedType,
@@ -106,8 +80,6 @@ fn compare_normalized_types_with<'a>(
             similarity: 0.0,
             structural_similarity: 0.0,
             naming_similarity: 0.0,
-            differences: TypeDifferences::default(),
-            matched_properties: Vec::new(),
         };
     }
 
@@ -150,24 +122,7 @@ fn compare_normalized_types_with<'a>(
     let similarity = (structural_similarity * options.structural_weight)
         + (naming_similarity * options.naming_weight);
 
-    let differences = identify_differences(normalized1, normalized2, &property_matches);
-
-    let matched_properties = property_matches
-        .iter()
-        .map(|m| MatchedProperty {
-            prop1: m.prop1.clone(),
-            prop2: m.prop2.clone(),
-            similarity: m.overall_similarity,
-        })
-        .collect();
-
-    TypeComparisonResult {
-        similarity,
-        structural_similarity,
-        naming_similarity,
-        differences,
-        matched_properties,
-    }
+    TypeComparisonResult { similarity, structural_similarity, naming_similarity }
 }
 
 /// What two shapes with different `extends` clauses keep of their
@@ -284,60 +239,6 @@ fn calculate_naming_similarity(
 
     // Weight property naming more heavily than type naming
     (average_naming_similarity * 0.8) + (type_name_similarity * 0.2)
-}
-
-/// Identify differences between two normalized types.
-fn identify_differences(
-    type1: &NormalizedType,
-    type2: &NormalizedType,
-    matches: &[PropertyMatch],
-) -> TypeDifferences {
-    let matched_props1: HashSet<&str> = matches.iter().map(|m| m.prop1.as_str()).collect();
-    let matched_props2: HashSet<&str> = matches.iter().map(|m| m.prop2.as_str()).collect();
-
-    // Sorted: the properties live in hash maps, whose order changes from
-    // run to run.
-    let unmatched = |normalized: &NormalizedType, matched: &HashSet<&str>| -> Vec<String> {
-        let mut names: Vec<String> = normalized
-            .properties
-            .keys()
-            .filter(|name| !matched.contains(name.as_str()))
-            .cloned()
-            .collect();
-        names.sort();
-        names
-    };
-    let missing_properties = unmatched(type1, &matched_props1);
-    let extra_properties = unmatched(type2, &matched_props2);
-
-    let mut type_mismatches = Vec::new();
-    let mut optionality_differences = Vec::new();
-
-    for property_match in matches {
-        let type1_type = &type1.properties[&property_match.prop1];
-        let type2_type = &type2.properties[&property_match.prop2];
-        if type1_type != type2_type {
-            type_mismatches.push(TypeMismatch {
-                property: format!("{} -> {}", property_match.prop1, property_match.prop2),
-                type1: type1_type.clone(),
-                type2: type2_type.clone(),
-            });
-        }
-
-        let is_optional1 = type1.optional_properties.contains(&property_match.prop1);
-        let is_optional2 = type2.optional_properties.contains(&property_match.prop2);
-        if is_optional1 != is_optional2 {
-            optionality_differences
-                .push(format!("{} -> {}", property_match.prop1, property_match.prop2));
-        }
-    }
-
-    TypeDifferences {
-        missing_properties,
-        extra_properties,
-        type_mismatches,
-        optionality_differences,
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -532,9 +433,7 @@ pub fn find_similar_types(
     let candidates: Vec<ScannedType> = types
         .iter()
         .filter(|type_def| !type_def.has_ignore_directive)
-        .map(|definition| {
-            table.scanned(definition, normalize_type(definition, &options.normalization_options))
-        })
+        .map(|definition| table.scanned(definition, normalize_type(definition)))
         .collect();
 
     let mut similarities = Remembered::default();
@@ -577,20 +476,18 @@ mod tests {
     use super::*;
     use crate::type_extractor::{PropertyDefinition, TypeDefinition, TypeKind};
 
-    fn create_test_type(name: &str, properties: Vec<(&str, &str, bool, bool)>) -> TypeDefinition {
+    fn create_test_type(name: &str, properties: Vec<(&str, &str, bool)>) -> TypeDefinition {
         TypeDefinition {
             name: name.to_string(),
             kind: TypeKind::Interface,
             properties: properties
                 .into_iter()
-                .map(|(name, type_annotation, optional, readonly)| PropertyDefinition {
+                .map(|(name, type_annotation, optional)| PropertyDefinition {
                     name: name.to_string(),
                     type_annotation: type_annotation.to_string(),
                     optional,
-                    readonly,
                 })
                 .collect(),
-            generics: Vec::new(),
             extends: Vec::new(),
             start_line: 1,
             end_line: 10,
@@ -601,31 +498,25 @@ mod tests {
 
     #[test]
     fn test_compare_identical_types() {
-        let type1 = create_test_type(
-            "User",
-            vec![("id", "string", false, false), ("name", "string", false, false)],
-        );
-        let type2 = create_test_type(
-            "Person",
-            vec![("id", "string", false, false), ("name", "string", false, false)],
-        );
+        let type1 =
+            create_test_type("User", vec![("id", "string", false), ("name", "string", false)]);
+        let type2 =
+            create_test_type("Person", vec![("id", "string", false), ("name", "string", false)]);
 
         let options = TypeComparisonOptions::default();
         let result = compare_types(&type1, &type2, &options);
 
         assert!(result.similarity > 0.9);
-        assert_eq!(result.matched_properties.len(), 2);
+        assert!((result.structural_similarity - 1.0).abs() < 1e-9);
     }
 
     #[test]
     fn test_compare_similar_types() {
-        let type1 = create_test_type(
-            "User",
-            vec![("id", "string", false, false), ("name", "string", false, false)],
-        );
+        let type1 =
+            create_test_type("User", vec![("id", "string", false), ("name", "string", false)]);
         let type2 = create_test_type(
             "Person",
-            vec![("id", "string", false, false), ("fullName", "string", false, false)],
+            vec![("id", "string", false), ("fullName", "string", false)],
         );
 
         let options = TypeComparisonOptions::default();
@@ -635,26 +526,21 @@ mod tests {
         // rename-tolerant phase pairs them — at a small discount, keeping
         // the renamed pair strictly below a byte-identical pair.
         assert!(result.similarity > 0.5);
-        assert_eq!(result.matched_properties.len(), 2);
+        // The one exact match alone would be half the shape.
+        assert!(result.structural_similarity > 0.5, "got {}", result.structural_similarity);
 
-        let identical = create_test_type(
-            "Account",
-            vec![("id", "string", false, false), ("name", "string", false, false)],
-        );
+        let identical =
+            create_test_type("Account", vec![("id", "string", false), ("name", "string", false)]);
         let identical_result = compare_types(&type1, &identical, &options);
         assert!(identical_result.similarity > result.similarity);
     }
 
     #[test]
     fn test_compare_different_types() {
-        let type1 = create_test_type(
-            "User",
-            vec![("id", "string", false, false), ("name", "string", false, false)],
-        );
-        let type2 = create_test_type(
-            "Product",
-            vec![("sku", "string", false, false), ("price", "number", false, false)],
-        );
+        let type1 =
+            create_test_type("User", vec![("id", "string", false), ("name", "string", false)]);
+        let type2 =
+            create_test_type("Product", vec![("sku", "string", false), ("price", "number", false)]);
 
         let options = TypeComparisonOptions::default();
         let result = compare_types(&type1, &type2, &options);
@@ -665,18 +551,9 @@ mod tests {
     #[test]
     fn test_find_similar_types() {
         let types = vec![
-            create_test_type(
-                "User",
-                vec![("id", "string", false, false), ("name", "string", false, false)],
-            ),
-            create_test_type(
-                "Person",
-                vec![("id", "string", false, false), ("name", "string", false, false)],
-            ),
-            create_test_type(
-                "Product",
-                vec![("sku", "string", false, false), ("price", "number", false, false)],
-            ),
+            create_test_type("User", vec![("id", "string", false), ("name", "string", false)]),
+            create_test_type("Person", vec![("id", "string", false), ("name", "string", false)]),
+            create_test_type("Product", vec![("sku", "string", false), ("price", "number", false)]),
         ];
 
         let options = TypeComparisonOptions::default();
@@ -689,13 +566,11 @@ mod tests {
 
     #[test]
     fn test_find_similar_types_skips_similarity_ignore_directives() {
-        let active = create_test_type(
-            "User",
-            vec![("id", "string", false, false), ("email", "string", false, false)],
-        );
+        let active =
+            create_test_type("User", vec![("id", "string", false), ("email", "string", false)]);
         let mut ignored = create_test_type(
             "IgnoredUser",
-            vec![("id", "string", false, false), ("email", "string", false, false)],
+            vec![("id", "string", false), ("email", "string", false)],
         );
         ignored.has_ignore_directive = true;
 
@@ -733,8 +608,8 @@ mod tests {
     fn heritage_is_part_of_the_contract() {
         // XT-N14 shape: identical own members, one side extends a base.
         let options = TypeComparisonOptions::default();
-        fn members(names: [&str; 3]) -> Vec<(&str, &str, bool, bool)> {
-            names.iter().map(|name| (*name, "string", false, false)).collect()
+        fn members(names: [&str; 3]) -> Vec<(&str, &str, bool)> {
+            names.iter().map(|name| (*name, "string", false)).collect()
         }
         let mut with_base =
             create_test_type("AuditEvent", members(["actorId", "action", "targetId"]));
@@ -764,7 +639,7 @@ mod tests {
         let options = TypeComparisonOptions::default();
         let alias = |name: &str, body: &str| TypeDefinition {
             kind: TypeKind::TypeAlias,
-            ..create_test_type(name, vec![("<type-body>", body, false, false)])
+            ..create_test_type(name, vec![("<type-body>", body, false)])
         };
         // Version singletons and primitive labels: equal bodies, distinct
         // nominal aliases.
@@ -837,11 +712,11 @@ export type UserID = "user";
             create_test_type(
                 name,
                 vec![
-                    ("kind", kind, false, false),
-                    ("awaitModifier", "AwaitKeyword", true, false),
-                    ("initializer", "ForInitializer", false, false),
-                    ("expression", "Expression", false, false),
-                    ("statement", "Statement", false, false),
+                    ("kind", kind, false),
+                    ("awaitModifier", "AwaitKeyword", true),
+                    ("initializer", "ForInitializer", false),
+                    ("expression", "Expression", false),
+                    ("statement", "Statement", false),
                 ],
             )
         };
@@ -864,19 +739,11 @@ export type UserID = "user";
         // String-literal discriminants behave the same way.
         let click = create_test_type(
             "ClickEvt",
-            vec![
-                ("kind", "\"click\"", false, false),
-                ("x", "number", false, false),
-                ("y", "number", false, false),
-            ],
+            vec![("kind", "\"click\"", false), ("x", "number", false), ("y", "number", false)],
         );
         let tap = create_test_type(
             "TapEvt",
-            vec![
-                ("kind", "\"tap\"", false, false),
-                ("x", "number", false, false),
-                ("y", "number", false, false),
-            ],
+            vec![("kind", "\"tap\"", false), ("x", "number", false), ("y", "number", false)],
         );
         let literal = compare_types(&click, &tap, &options);
         assert!(literal.similarity < 0.7, "got {}", literal.similarity);
@@ -1051,12 +918,7 @@ export interface Wider {
             let mut table = MemberTable::default();
             let scanned: Vec<ScannedType> = types
                 .iter()
-                .map(|definition| {
-                    table.scanned(
-                        definition,
-                        normalize_type(definition, &options.normalization_options),
-                    )
-                })
+                .map(|definition| table.scanned(definition, normalize_type(definition)))
                 .collect();
             let mut spare = (Vec::new(), Vec::new());
             let mut tight = 0;

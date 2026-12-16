@@ -2,7 +2,9 @@ use crate::apted::{
     prepared_edit_distance, prepared_edit_distance_with_cutoff, APTEDOptions, PreparedTree,
     SymbolTable, DISTANCE_EXCEEDED,
 };
+#[cfg(test)]
 use crate::tree::TreeNode;
+#[cfg(test)]
 use std::rc::Rc;
 
 #[derive(Debug, Clone)]
@@ -11,22 +13,15 @@ pub struct TSEDOptions {
     pub min_lines: u32, // Minimum number of lines for a function to be considered
     pub min_tokens: Option<u32>, // Minimum number of tokens (AST nodes) for a function to be considered
     pub size_penalty: bool,      // Apply penalty for short functions
-    pub skip_test: bool,         // Skip test functions (language-specific)
 }
 
 impl Default for TSEDOptions {
     fn default() -> Self {
         TSEDOptions {
-            apted_options: APTEDOptions {
-                rename_cost: 0.3, // Default from the TypeScript implementation
-                delete_cost: 1.0,
-                insert_cost: 1.0,
-                compare_values: false, // TypeScript default: structural comparison only
-            },
+            apted_options: APTEDOptions { rename_cost: 0.3, delete_cost: 1.0, insert_cost: 1.0 },
             min_lines: 5,       // Increased default to better filter trivial matches
             min_tokens: None,   // No token limit by default
             size_penalty: true, // Enable size penalty by default
-            skip_test: false,   // Don't skip test functions by default
         }
     }
 }
@@ -52,6 +47,7 @@ impl Default for TSEDOptions {
 ///   pull the score back down)
 /// * functions ≥30 nodes pay no short-function penalty — APTED's
 ///   normalized distance is already well-calibrated there.
+#[cfg(test)]
 #[must_use]
 pub fn calculate_tsed(tree1: &Rc<TreeNode>, tree2: &Rc<TreeNode>, options: &TSEDOptions) -> f64 {
     let mut table = SymbolTable::new();
@@ -73,24 +69,11 @@ pub fn prepared_tsed(
     finalize_tsed_similarity(distance, tree1.len() as f64, tree2.len() as f64, options)
 }
 
-/// Variant of [`calculate_tsed`] that aborts early when the maximum
+/// Variant of [`prepared_tsed`] that aborts early when the maximum
 /// achievable similarity is provably below `threshold`. Returns `0.0` in
 /// that case. When the budget isn't exceeded the result is the same as
-/// `calculate_tsed` to within floating-point noise — so this is purely a
-/// performance hint with no accuracy impact.
-#[must_use]
-pub fn calculate_tsed_with_threshold(
-    tree1: &Rc<TreeNode>,
-    tree2: &Rc<TreeNode>,
-    options: &TSEDOptions,
-    threshold: f64,
-) -> f64 {
-    let mut table = SymbolTable::new();
-    let (prepared1, prepared2) = (table.prepare(tree1), table.prepare(tree2));
-    prepared_tsed_with_threshold(&prepared1, &prepared2, &table, options, threshold)
-}
-
-/// [`calculate_tsed_with_threshold`] for trees prepared by `table`.
+/// that of `prepared_tsed` to within floating-point noise — so this is
+/// purely a performance hint with no accuracy impact.
 #[must_use]
 #[allow(clippy::cast_precision_loss)]
 pub fn prepared_tsed_with_threshold(
@@ -128,8 +111,8 @@ pub fn prepared_tsed_with_threshold(
     finalize_tsed_similarity(distance, size1, size2, options)
 }
 
-/// Shared core of the size/penalty layer used by both `calculate_tsed` and
-/// `calculate_tsed_with_threshold`. Keeping this single source of truth
+/// Shared core of the size/penalty layer used by both `prepared_tsed` and
+/// `prepared_tsed_with_threshold`. Keeping this single source of truth
 /// matters because the penalty profile is calibrated against the test
 /// suite and any drift between the two paths would silently corrupt the
 /// threshold-based fast path.
@@ -236,6 +219,7 @@ fn finalize_tsed_similarity(distance: f64, size1: f64, size2: f64, options: &TSE
 /// # Errors
 ///
 /// Returns an error if parsing fails for either code string
+#[cfg(test)]
 pub fn calculate_tsed_from_code(
     code1: &str,
     code2: &str,

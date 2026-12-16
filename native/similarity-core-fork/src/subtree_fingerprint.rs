@@ -53,6 +53,7 @@ pub struct SubtreeFingerprint {
 
 /// A run of subtrees that follow each other in the source, compared as one
 /// fragment.
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Window {
     /// Position of the first subtree among the function's subtrees in
@@ -235,6 +236,7 @@ impl IndexedFunction {
 
     /// Every subtree, the whole function first, then its descendants in
     /// pre-order.
+    #[cfg(test)]
     #[must_use]
     pub fn subtrees(&self) -> &[SubtreeFingerprint] {
         &self.subtrees
@@ -274,6 +276,7 @@ impl IndexedFunction {
     /// The windows of at least `window_size` nodes: for every subtree, the
     /// shortest run of subtrees starting at it — in source order — whose
     /// weights add up to `window_size`.
+    #[cfg(test)]
     #[must_use]
     pub fn sliding_windows(&self, window_size: u32) -> Vec<Window> {
         let in_source_order: Vec<&SubtreeFingerprint> = self.subtrees_in_source_order().collect();
@@ -457,6 +460,7 @@ pub(crate) fn counterparts<T>(occurrence: usize, total: usize, others: &[T]) -> 
 /// compares every window of the source with every subtree of the target;
 /// a project scan gets the same overlaps from an index (see
 /// [`crate::overlap_detector::find_overlaps`]).
+#[cfg(test)]
 #[must_use]
 pub fn detect_partial_overlaps(
     source: &IndexedFunction,

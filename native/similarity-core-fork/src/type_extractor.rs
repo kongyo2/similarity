@@ -10,11 +10,13 @@ use oxc_ast::ast::{
     TSTypeParameterDeclaration, TSTypeReference, VariableDeclaration, VariableDeclarator,
 };
 use oxc_span::GetSpan;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::ignore_directive::has_ignore_directive_above;
 use crate::module_scope::{module_qualifier, qualified_name};
-use crate::source::{slice, with_checked_program, LineIndex};
+#[cfg(test)]
+use crate::source::with_checked_program;
+use crate::source::{slice, LineIndex};
 
 /// Render a possibly-qualified type name (`React.FC`, `A.B.C`) as its
 /// full dotted path — collapsing to the rightmost segment would let
@@ -235,7 +237,6 @@ pub struct TypeDefinition {
     pub name: String,
     pub kind: TypeKind,
     pub properties: Vec<PropertyDefinition>,
-    pub generics: Vec<String>,
     pub extends: Vec<String>,
     pub start_line: usize,
     pub end_line: usize,
@@ -254,7 +255,6 @@ pub struct PropertyDefinition {
     pub name: String,
     pub type_annotation: String,
     pub optional: bool,
-    pub readonly: bool,
 }
 
 /// An anonymous object type found in a signature or a variable annotation.
@@ -263,7 +263,6 @@ pub struct TypeLiteralDefinition {
     /// Where the literal sits, spelled for the report (see
     /// [`TypeLiteralContext::display_name`]).
     pub name: String,
-    pub context: TypeLiteralContext,
     pub properties: Vec<PropertyDefinition>,
     pub start_line: usize,
     pub end_line: usize,
@@ -573,7 +572,6 @@ impl<'s> TypeExtractor<'s> {
             name,
             kind: TypeKind::Interface,
             properties,
-            generics,
             extends,
             start_line,
             end_line,
@@ -623,7 +621,6 @@ impl<'s> TypeExtractor<'s> {
                     name: "<type-body>".to_string(),
                     type_annotation: body_signature,
                     optional: false,
-                    readonly: false,
                 });
             }
         }
@@ -636,7 +633,6 @@ impl<'s> TypeExtractor<'s> {
             name,
             kind: TypeKind::TypeAlias,
             properties,
-            generics,
             extends,
             start_line,
             end_line,
@@ -667,7 +663,6 @@ impl<'s> TypeExtractor<'s> {
             name: name.to_string(),
             type_annotation,
             optional: false,
-            readonly: false,
         };
         match ts_type {
             TSType::TSParenthesizedType(paren) => {
@@ -764,15 +759,16 @@ impl<'s> TypeExtractor<'s> {
 
     /// The members of an interface or object type, in declaration order.
     ///
-    /// A `get`/`set` pair is one writable property. Overloads — a method
+    /// A `get`/`set` pair is one property. Overloads — a method
     /// declared with several signatures, or several call signatures —
     /// share a name; each keeps a member of its own, numbered in
     /// declaration order (`on`, `on#2`, …). Members are compared by name,
     /// and of several members with one name only the last used to count.
     fn extract_interface_properties(&self, signatures: &[TSSignature]) -> Vec<PropertyDefinition> {
         let mut properties: Vec<PropertyDefinition> = Vec::new();
-        // Where the property of each accessor seen so far sits.
-        let mut accessors: HashMap<String, usize> = HashMap::new();
+        // The accessors seen so far: a getter and its setter are one
+        // property.
+        let mut accessors: HashSet<String> = HashSet::new();
         let mut declarations: HashMap<String, usize> = HashMap::new();
         for signature in signatures {
             let Some(mut property) = self.extract_member(signature) else {
@@ -783,12 +779,8 @@ impl<'s> TypeExtractor<'s> {
                 TSSignature::TSMethodSignature(method)
                     if method.kind != TSMethodSignatureKind::Method
             );
-            if is_accessor {
-                if let Some(&position) = accessors.get(&property.name) {
-                    properties[position].readonly = false;
-                    continue;
-                }
-                accessors.insert(property.name.clone(), properties.len());
+            if is_accessor && !accessors.insert(property.name.clone()) {
+                continue;
             }
             let count = declarations.entry(property.name.clone()).or_insert(0);
             *count += 1;
@@ -826,7 +818,6 @@ impl<'s> TypeExtractor<'s> {
                     type_annotation: self
                         .extract_type_string(&index_sig.type_annotation.type_annotation),
                     optional: false,
-                    readonly: index_sig.readonly,
                 })
             }
             // `interface Handler { (request: Request): Response }` and
@@ -839,7 +830,6 @@ impl<'s> TypeExtractor<'s> {
                 type_annotation: self
                     .function_type_string(&call_sig.params, call_sig.return_type.as_deref()),
                 optional: false,
-                readonly: false,
             }),
             TSSignature::TSConstructSignatureDeclaration(construct_sig) => {
                 Some(PropertyDefinition {
@@ -849,7 +839,6 @@ impl<'s> TypeExtractor<'s> {
                         construct_sig.return_type.as_deref(),
                     ),
                     optional: false,
-                    readonly: false,
                 })
             }
         }
@@ -898,7 +887,6 @@ impl<'s> TypeExtractor<'s> {
                 |ta| self.extract_type_string(&ta.type_annotation),
             ),
             optional: prop_sig.optional,
-            readonly: prop_sig.readonly,
         })
     }
 
@@ -928,12 +916,7 @@ impl<'s> TypeExtractor<'s> {
                     |ta| self.extract_type_string(&ta.type_annotation),
                 ),
         };
-        Some(PropertyDefinition {
-            name,
-            type_annotation,
-            optional: method_sig.optional,
-            readonly: method_sig.kind == TSMethodSignatureKind::Get,
-        })
+        Some(PropertyDefinition { name, type_annotation, optional: method_sig.optional })
     }
 
     /// Faithful spelling for type nodes without a structural renderer
@@ -1360,7 +1343,6 @@ impl<'s> TypeExtractor<'s> {
         };
         Some(TypeLiteralDefinition {
             name: context.display_name(),
-            context,
             properties: self.extract_interface_properties(&type_literal.members),
             start_line: self.line_of(type_literal.span.start),
             end_line: self.line_of(type_literal.span.end),
@@ -1390,6 +1372,7 @@ impl<'s> TypeExtractor<'s> {
 ///
 /// Returns an error when the file cannot be analyzed: syntax errors, or
 /// nesting beyond the limits of [`crate::source`].
+#[cfg(test)]
 pub fn extract_types_from_code(
     source_text: &str,
     file_path: &str,
@@ -1397,23 +1380,6 @@ pub fn extract_types_from_code(
     let lines = LineIndex::new(source_text);
     with_checked_program(file_path, source_text, |program| {
         TypeExtractor::new(source_text, file_path, &lines).extract_types(program)
-    })
-}
-
-/// Extract the anonymous object types of a source file's signatures and
-/// variable annotations.
-///
-/// # Errors
-///
-/// Returns an error when the file cannot be analyzed (see
-/// [`extract_types_from_code`]).
-pub fn extract_type_literals_from_code(
-    source_text: &str,
-    file_path: &str,
-) -> Result<Vec<TypeLiteralDefinition>, String> {
-    let lines = LineIndex::new(source_text);
-    with_checked_program(file_path, source_text, |program| {
-        TypeExtractor::new(source_text, file_path, &lines).extract_type_literals(program)
     })
 }
 
@@ -1444,7 +1410,6 @@ interface User {
         assert_eq!(id_prop.name, "id");
         assert_eq!(id_prop.type_annotation, "string");
         assert!(!id_prop.optional);
-        assert!(!id_prop.readonly);
 
         let age_prop = &user_type.properties[2];
         assert_eq!(age_prop.name, "age");
@@ -1453,7 +1418,7 @@ interface User {
 
         let email_prop = &user_type.properties[3];
         assert_eq!(email_prop.name, "email");
-        assert!(email_prop.readonly);
+        assert_eq!(email_prop.type_annotation, "string");
     }
 
     #[test]
@@ -1493,7 +1458,8 @@ interface Container<T> {
 
         let container_type = &types[0];
         assert_eq!(container_type.name, "Container");
-        assert_eq!(container_type.generics, vec!["T"]);
+        // A type parameter is named by its position, not by its letter.
+        assert_eq!(container_type.properties[0].type_annotation, "#0");
     }
 
     #[test]
@@ -1660,24 +1626,23 @@ interface A<T, U> extends Box<T | U> { id: number; }
 interface B<U, T> extends Box<T | U> { id: number; }
 ";
         let types = extract_types_from_code(code, "test.ts").unwrap();
-        let options = crate::type_normalizer::NormalizationOptions::default();
-        let a = crate::type_normalizer::normalize_type(&types[0], &options);
-        let b = crate::type_normalizer::normalize_type(&types[1], &options);
+        let a = crate::type_normalizer::normalize_type(&types[0]);
+        let b = crate::type_normalizer::normalize_type(&types[1]);
         assert_eq!(a.extends, vec!["Box<#0 | #1>"]);
         assert_eq!(a.extends, b.extends);
     }
 
-    fn members(code: &str) -> Vec<(String, String, bool, bool)> {
+    fn members(code: &str) -> Vec<(String, String, bool)> {
         let types = extract_types_from_code(code, "test.ts").unwrap();
         types[0]
             .properties
             .iter()
-            .map(|p| (p.name.clone(), p.type_annotation.clone(), p.optional, p.readonly))
+            .map(|p| (p.name.clone(), p.type_annotation.clone(), p.optional))
             .collect()
     }
 
-    fn member(name: &str, annotation: &str) -> (String, String, bool, bool) {
-        (name.to_string(), annotation.to_string(), false, false)
+    fn member(name: &str, annotation: &str) -> (String, String, bool) {
+        (name.to_string(), annotation.to_string(), false)
     }
 
     #[test]
@@ -1727,12 +1692,12 @@ interface B<U, T> extends Box<T | U> { id: number; }
 
     #[test]
     fn accessors_are_properties() {
-        // A getter reads like a readonly property; with its setter the
-        // pair is one writable property, not two members of one name.
+        // An accessor is a property seen from outside; a getter and its
+        // setter are one property, not two members of one name.
         assert_eq!(
             members("interface Box { get size(): number; get label(): string; set label(value: string); set limit(value: number) }"),
             [
-                ("size".to_string(), "number".to_string(), false, true),
+                member("size", "number"),
                 member("label", "string"),
                 member("limit", "number"),
             ]

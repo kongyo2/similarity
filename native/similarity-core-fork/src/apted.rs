@@ -3,24 +3,13 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
+/// What one edit costs. A rename is scaled by what it renames (see
+/// [`SymbolTable::rename_cost`]).
 #[derive(Debug, Clone)]
 pub struct APTEDOptions {
     pub rename_cost: f64,
     pub delete_cost: f64,
     pub insert_cost: f64,
-    /// Whether to compare node values in addition to labels
-    pub compare_values: bool,
-}
-
-impl Default for APTEDOptions {
-    fn default() -> Self {
-        APTEDOptions {
-            rename_cost: 1.0,
-            delete_cost: 1.0,
-            insert_cost: 1.0,
-            compare_values: true, // Default: compare both structure and values
-        }
-    }
 }
 
 /// Largest pair of child lists — in cells of their cost matrix — that is
@@ -254,20 +243,14 @@ impl SymbolTable {
         // identifier-like kind, within any other kind, and across kinds
         // (see `rename_cost`; a pair of builtin names costs the cap, which
         // only matters when a plain rename is configured dearer than
-        // that). Pairing never has to cost more than deleting one node and
+        // that). The cap keeps a pairing below deleting one node and
         // inserting the other.
-        let replace = options.delete_cost + options.insert_cost;
         let cap = rename_cap(options);
-        let (within_identifiers, within_others, across) = if options.compare_values {
-            let flat = options.rename_cost.min(replace);
-            (flat, flat, flat)
-        } else {
-            (
-                options.rename_cost.min(cap),
-                (options.rename_cost * 2.0).min(cap),
-                (options.rename_cost * 3.0).min(cap),
-            )
-        };
+        let (within_identifiers, within_others, across) = (
+            options.rename_cost.min(cap),
+            (options.rename_cost * 2.0).min(cap),
+            (options.rename_cost * 3.0).min(cap),
+        );
 
         let (left, right) = (&tree1.histogram, &tree2.histogram);
         let (mut i, mut j) = (0, 0);
@@ -361,15 +344,6 @@ impl SymbolTable {
             return 0.0;
         }
 
-        if options.compare_values {
-            // `compare_values: true` mode is used by the class/type
-            // comparators where rich semantics on a single node matter
-            // less than the surrounding declaration shape. Use the legacy
-            // flat cost so those callers see the same behaviour they
-            // always did.
-            return options.rename_cost;
-        }
-
         let (traits1, traits2) = (self.traits[symbol1 as usize], self.traits[symbol2 as usize]);
         if traits1.kind == traits2.kind {
             if traits1.identifier_like {
@@ -431,11 +405,6 @@ impl PreparedTree {
     #[must_use]
     pub fn len(&self) -> usize {
         self.symbols.len()
-    }
-
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.symbols.is_empty()
     }
 
     fn size(&self, index: usize) -> f64 {
@@ -1105,6 +1074,7 @@ fn walk_back(rounds: &[Vec<isize>], left_len: isize, right_len: isize) -> Vec<(u
 }
 
 /// The edit distance between two trees.
+#[cfg(test)]
 #[must_use]
 pub fn compute_edit_distance(
     tree1: &Rc<TreeNode>,
@@ -1136,6 +1106,7 @@ pub fn prepared_edit_distance(
 /// the function returns the exact distance and the result matches
 /// `compute_edit_distance`. The TSED layer uses it to skip pairs that
 /// cannot reach the user-requested similarity threshold.
+#[cfg(test)]
 #[must_use]
 pub fn compute_edit_distance_with_cutoff(
     tree1: &Rc<TreeNode>,
@@ -1199,7 +1170,7 @@ mod tests {
     }
 
     fn unit_options() -> APTEDOptions {
-        APTEDOptions { rename_cost: 1.0, delete_cost: 1.0, insert_cost: 1.0, compare_values: false }
+        APTEDOptions { rename_cost: 1.0, delete_cost: 1.0, insert_cost: 1.0 }
     }
 
     #[test]
@@ -1265,14 +1236,14 @@ mod tests {
         // must still flag the pair without running the full DP.
         let t1 = node("F", "K", (1..=12).map(|i| leaf(&format!("a{i}"), "Identifier")).collect());
         let t2 = node("F", "K", (1..=12).map(|i| leaf(&format!("z{i}"), "Identifier")).collect());
-        let options = APTEDOptions { rename_cost: 0.3, compare_values: false, ..unit_options() };
+        let options = APTEDOptions { rename_cost: 0.3, ..unit_options() };
         let distance = compute_edit_distance_with_cutoff(&t1, &t2, &options, 1.0);
         assert!(distance >= DISTANCE_EXCEEDED);
     }
 
     #[test]
     fn builtin_method_swap_costs_more_than_identifier_rename() {
-        let options = APTEDOptions { rename_cost: 0.3, compare_values: false, ..unit_options() };
+        let options = APTEDOptions { rename_cost: 0.3, ..unit_options() };
         let map1 = leaf("map", "Identifier");
         let filter = leaf("filter", "Identifier");
         let local1 = leaf("total", "Identifier");
@@ -1286,7 +1257,7 @@ mod tests {
     /// The distance with child lists aligned exactly up to `exact_cells`
     /// cells.
     fn distance_with_limit(t1: &Rc<TreeNode>, t2: &Rc<TreeNode>, exact_cells: usize) -> f64 {
-        let options = APTEDOptions { rename_cost: 0.3, compare_values: false, ..unit_options() };
+        let options = APTEDOptions { rename_cost: 0.3, ..unit_options() };
         let mut table = SymbolTable::new();
         let (prepared1, prepared2) = (table.prepare(t1), table.prepare(t2));
         let mut alignment = Alignment::new(&prepared1, &prepared2, &table, &options);
@@ -1483,7 +1454,7 @@ mod tests {
                 .collect();
             node("ArrayExpression", "ArrayExpression", entries)
         };
-        let options = APTEDOptions { rename_cost: 0.3, compare_values: false, ..unit_options() };
+        let options = APTEDOptions { rename_cost: 0.3, ..unit_options() };
         let distance = compute_edit_distance(&table(10), &table(1400), &options);
         // Two entries renamed.
         assert!((distance - 2.0 * 0.6).abs() < 1e-9, "{distance}");
@@ -1503,7 +1474,7 @@ mod tests {
                 .collect();
             node("ArrayExpression", "ArrayExpression", entries)
         };
-        let options = APTEDOptions { rename_cost: 0.3, compare_values: false, ..unit_options() };
+        let options = APTEDOptions { rename_cost: 0.3, ..unit_options() };
         let distance = compute_edit_distance(&table(&[]), &table(&[3, 700, 1499]), &options);
         assert!((distance - 3.0 * 0.6).abs() < 1e-9, "{distance}");
         assert_eq!(compute_edit_distance(&table(&[]), &table(&[]), &options), 0.0);
@@ -1527,7 +1498,7 @@ mod tests {
 
     #[test]
     fn statements_match_the_same_statements_inside_a_wrapper() {
-        let options = APTEDOptions { rename_cost: 0.3, compare_values: false, ..unit_options() };
+        let options = APTEDOptions { rename_cost: 0.3, ..unit_options() };
         let body = || vec![call("load"), call("check"), call("store"), call("notify")];
         let flat = block(body());
         // The whole body inside a condition: the `if`, its test and its
@@ -1561,7 +1532,7 @@ mod tests {
 
     #[test]
     fn a_wrapper_is_only_taken_when_it_is_cheaper() {
-        let options = APTEDOptions { rename_cost: 0.3, compare_values: false, ..unit_options() };
+        let options = APTEDOptions { rename_cost: 0.3, ..unit_options() };
         // Two lists that differ in one statement are one rename apart,
         // with or without an `if` among them.
         let left = block(vec![call("a"), if_around("c", vec![call("b")]), call("d")]);
@@ -1604,18 +1575,12 @@ mod tests {
     fn the_lower_bound_never_exceeds_the_distance() {
         let mut next = random_numbers(23);
         let option_sets = [
-            APTEDOptions { rename_cost: 0.3, compare_values: false, ..unit_options() },
+            APTEDOptions { rename_cost: 0.3, ..unit_options() },
             unit_options(),
-            APTEDOptions { compare_values: true, ..unit_options() },
             // Costs under which a rename is dearer than a delete and an
             // insert, and asymmetric ones.
-            APTEDOptions { rename_cost: 5.0, compare_values: false, ..unit_options() },
-            APTEDOptions {
-                rename_cost: 0.4,
-                delete_cost: 0.5,
-                insert_cost: 2.0,
-                compare_values: false,
-            },
+            APTEDOptions { rename_cost: 5.0, ..unit_options() },
+            APTEDOptions { rename_cost: 0.4, delete_cost: 0.5, insert_cost: 2.0 },
         ];
         let mut tight = 0;
         for round in 0..400 {
@@ -1664,7 +1629,7 @@ mod tests {
 
     #[test]
     fn the_lower_bound_prices_what_differs_by_what_it_is() {
-        let options = APTEDOptions { rename_cost: 0.3, compare_values: false, ..unit_options() };
+        let options = APTEDOptions { rename_cost: 0.3, ..unit_options() };
         let bound = |left: &Rc<TreeNode>, right: &Rc<TreeNode>| {
             let mut table = SymbolTable::new();
             let (prepared1, prepared2) = (table.prepare(left), table.prepare(right));

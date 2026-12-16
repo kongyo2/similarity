@@ -4,8 +4,8 @@ use oxc_ast::ast::{
     ArrowFunctionExpression, AssignmentOperator, AssignmentTarget, BindingPattern, Class,
     ClassElement, Declaration, ExportDefaultDeclarationKind, Expression, FormalParameter,
     FormalParameters, Function, MethodDefinition, MethodDefinitionKind, Program, PropertyKey,
-    Statement, TSAccessibility, TSModuleDeclaration, TSModuleDeclarationBody, TSType,
-    TSTypeAnnotation, TSTypeParameterDeclaration, UnaryOperator, VariableDeclaration,
+    Statement, TSModuleDeclaration, TSModuleDeclarationBody, TSType, TSTypeAnnotation,
+    TSTypeParameterDeclaration, UnaryOperator, VariableDeclaration,
 };
 use oxc_span::{GetSpan, Span};
 use std::hash::{Hash, Hasher};
@@ -14,7 +14,9 @@ use crate::function_fragment::{unused_synthetic_name, CLASS_WRAPPER_NAME, METHOD
 use crate::ignore_directive::has_ignore_directive_above;
 use crate::module_scope::{module_qualifier, qualified_name};
 use crate::parser::parse_and_convert_to_tree_canonical;
-use crate::source::{slice, with_checked_program, LineIndex};
+#[cfg(test)]
+use crate::source::with_checked_program;
+use crate::source::{slice, LineIndex};
 use crate::tree::TreeNode;
 use crate::type_extractor::TypeExtractor;
 use crate::type_normalizer::{normalize_type_name, split_top_level};
@@ -37,7 +39,6 @@ pub struct ClassDefinition {
     pub start_line: usize,
     pub end_line: usize,
     pub file_path: String,
-    pub is_abstract: bool,
     pub has_ignore_directive: bool,
 }
 
@@ -46,8 +47,6 @@ pub struct ClassProperty {
     pub name: String,
     pub type_annotation: String,
     pub is_static: bool,
-    pub is_private: bool,
-    pub is_readonly: bool,
     pub is_optional: bool,
 }
 
@@ -57,7 +56,6 @@ pub struct ClassMethod {
     pub parameters: Vec<String>,
     pub return_type: String,
     pub is_static: bool,
-    pub is_private: bool,
     pub is_async: bool,
     pub is_generator: bool,
     /// `f?(): T` — an optional method may be absent on an instance.
@@ -376,7 +374,6 @@ impl<'s> ClassExtractor<'s> {
                     let Some(name) = self.member_key_name(&prop.key, prop.computed) else {
                         continue;
                     };
-                    let is_private = is_private_member(&prop.key, prop.accessibility);
                     // `handle = (event) => { … }` class fields are methods
                     // in everything but declaration syntax; extract them as
                     // methods so the arrow-field and method spellings of the
@@ -397,7 +394,6 @@ impl<'s> ClassExtractor<'s> {
                                 &generics,
                             ),
                             is_static: prop.r#static,
-                            is_private,
                             is_async: arrow.r#async,
                             is_generator: false,
                             is_optional: prop.optional,
@@ -411,8 +407,6 @@ impl<'s> ClassExtractor<'s> {
                         type_annotation: self
                             .member_type(prop.type_annotation.as_deref(), prop.value.as_ref()),
                         is_static: prop.r#static,
-                        is_private,
-                        is_readonly: prop.readonly,
                         is_optional: prop.optional,
                     });
                 }
@@ -430,8 +424,6 @@ impl<'s> ClassExtractor<'s> {
                             accessor.value.as_ref(),
                         ),
                         is_static: accessor.r#static,
-                        is_private: is_private_member(&accessor.key, accessor.accessibility),
-                        is_readonly: false,
                         is_optional: false,
                     });
                 }
@@ -499,7 +491,6 @@ impl<'s> ClassExtractor<'s> {
             start_line: self.line_of(class.span.start),
             end_line: self.line_of(class.span.end),
             file_path: self.file_path.to_string(),
-            is_abstract: class.r#abstract,
             // Decorators sit above the `class` keyword, so a directive
             // above them is above the class.
             has_ignore_directive: ignored
@@ -531,7 +522,6 @@ impl<'s> ClassExtractor<'s> {
                 &generics,
             ),
             is_static: method.r#static,
-            is_private: is_private_member(&method.key, method.accessibility),
             is_async: method.value.r#async,
             is_generator: method.value.generator,
             is_optional: method.optional,
@@ -582,8 +572,6 @@ impl<'s> ClassExtractor<'s> {
                 type_annotation: self
                     .member_type(param.type_annotation.as_deref(), param.initializer.as_deref()),
                 is_static: false,
-                is_private: param.accessibility == Some(TSAccessibility::Private),
-                is_readonly: param.readonly,
                 is_optional: false,
             });
         }
@@ -604,7 +592,6 @@ impl<'s> ClassExtractor<'s> {
                 parameters: vec![self.extract_function_params(&function.params)],
                 return_type: "void".to_string(),
                 is_static: false,
-                is_private: false,
                 is_async: false,
                 is_generator: false,
                 is_optional: false,
@@ -739,12 +726,6 @@ fn parameter_name<'a>(param: &'a FormalParameter) -> &'a str {
 /// `readonly x`, `override x`).
 fn is_parameter_property(param: &FormalParameter) -> bool {
     param.accessibility.is_some() || param.readonly || param.r#override
-}
-
-/// `private x` or `#x`.
-fn is_private_member(key: &PropertyKey, accessibility: Option<TSAccessibility>) -> bool {
-    accessibility == Some(TSAccessibility::Private)
-        || matches!(key, PropertyKey::PrivateIdentifier(_))
 }
 
 /// Type-parameter names of a declaration, in order.
@@ -973,6 +954,7 @@ fn hash_method_tree(node: &TreeNode, hasher: &mut impl Hasher) {
 ///
 /// Returns an error when the file cannot be analyzed: syntax errors, or
 /// nesting beyond the limits of [`crate::source`].
+#[cfg(test)]
 pub fn extract_classes_from_code(
     code: &str,
     file_path: &str,
