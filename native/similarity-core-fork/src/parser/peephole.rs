@@ -130,8 +130,10 @@ pub(super) fn rewrite_index_loop(node: &Rc<TreeNode>) -> Option<Rc<TreeNode>> {
 
 /// `node` with every read of the iterated element (`xs[i]`, as told by
 /// `is_element_read`) replaced by `element` — or `None` when the index is
-/// used for anything else: on its own, or to write the element
-/// (`xs[i] = v`, `xs[i]++`, `delete xs[i]`).
+/// used for anything else: on its own, to write the element (`xs[i] = v`,
+/// `xs[i]++`, `delete xs[i]`), or in a function, which reads `xs[i]` when
+/// it is called — what the array holds by then — where the loop variable
+/// would hold the element of the pass that made the function.
 fn element_reads_replaced(
     node: &Rc<TreeNode>,
     is_element_read: &dyn Fn(&TreeNode) -> bool,
@@ -140,6 +142,9 @@ fn element_reads_replaced(
 ) -> Option<Rc<TreeNode>> {
     if is_element_read(node) {
         return Some(Rc::clone(element));
+    }
+    if runs_later(node) && tree_mentions_identifier(node, index_label) {
+        return None;
     }
     if (node.kind == "Identifier" || node.kind == "BindingIdentifier") && node.label == index_label
     {
@@ -813,16 +818,51 @@ fn node_reads_locals_only(node: &TreeNode) -> bool {
     }
 }
 
-/// Whether `node` assigns to — or steps — one of the variables `value`
-/// reads.
+/// Whether `node` assigns to — or steps, or loops over (`for (x of xs)`
+/// with a variable declared before) — one of the variables `value` reads.
 fn node_writes_operand_of(node: &TreeNode, value: &TreeNode) -> bool {
-    let writes = matches!(node.kind, "AssignmentExpression" | "UpdateExpression")
-        && node.children.first().is_some_and(|target| {
-            target.kind == "Identifier" && tree_mentions_identifier(value, &target.label)
-        });
+    let writes = matches!(
+        node.kind,
+        "AssignmentExpression" | "UpdateExpression" | "ForOfStatement" | "ForInStatement"
+    ) && node.children.first().is_some_and(|target| {
+        target.kind == "Identifier" && tree_mentions_identifier(value, &target.label)
+    });
     writes
         || matches!(node.kind, "ArrayAssignmentTarget" | "ObjectAssignmentTarget")
         || node.children.iter().any(|child| node_writes_operand_of(child, value))
+}
+
+/// Whether `value` is worth the same after `passed` has run as before it:
+/// `passed` changes nothing at all, or `value` is made of locals and
+/// literals alone and `passed` neither assigns to one of those locals nor
+/// can call a function that does.
+pub(super) fn value_outlasts<'a>(
+    value: &TreeNode,
+    passed: impl IntoIterator<Item = &'a Rc<TreeNode>>,
+    cx: &ConversionContext,
+) -> bool {
+    fn a_call_may_write(value: &TreeNode, cx: &ConversionContext) -> bool {
+        (value.kind == "Identifier" && cx.call_may_write(&value.label))
+            || value.children.iter().any(|child| a_call_may_write(child, cx))
+    }
+    let mut passed = passed.into_iter().filter(|node| !node_is_reorderable_init(node)).peekable();
+    passed.peek().is_none()
+        || (node_reads_locals_only(value)
+            && !a_call_may_write(value, cx)
+            && !passed.any(|node| node_writes_operand_of(node, value)))
+}
+
+/// Whether `node` is code that runs when it is called, not where it
+/// stands: a function or a class.
+fn runs_later(node: &TreeNode) -> bool {
+    matches!(
+        node.kind,
+        "FunctionDeclaration"
+            | "FunctionExpression"
+            | "ArrowFunctionExpression"
+            | "MethodDefinition"
+            | "ClassDeclaration"
+    )
 }
 
 /// Whether the one use of `label` in `node` is evaluated when `node` is,
@@ -831,19 +871,15 @@ fn use_is_evaluated_in_place(node: &TreeNode, label: &str) -> bool {
     if node.kind == "Identifier" && node.label == label {
         return true;
     }
-    let deferred = matches!(
-        node.kind,
-        "FunctionDeclaration"
-            | "FunctionExpression"
-            | "ArrowFunctionExpression"
-            | "MethodDefinition"
-            | "ClassDeclaration"
-            | "ForStatement"
-            | "ForOfStatement"
-            | "ForInStatement"
-            | "WhileStatement"
-            | "DoWhileStatement"
-    );
+    let deferred = runs_later(node)
+        || matches!(
+            node.kind,
+            "ForStatement"
+                | "ForOfStatement"
+                | "ForInStatement"
+                | "WhileStatement"
+                | "DoWhileStatement"
+        );
     !deferred && node.children.iter().any(|child| use_is_evaluated_in_place(child, label))
 }
 
@@ -922,7 +958,8 @@ pub(super) fn inline_single_use_constants(nodes: &mut Vec<Rc<TreeNode>>) {
 
 /// Whether an initializer is a pure computation (no calls, construction,
 /// awaits, or mutation anywhere) — such initializers commute with each
-/// other, so declaration order between them is style, not behavior.
+/// other, so declaration order between them is style, not behavior. Told
+/// of a statement, it says that running the statement changes nothing.
 pub(super) fn node_is_reorderable_init(node: &TreeNode) -> bool {
     match node.kind {
         "CallExpression"
@@ -933,6 +970,15 @@ pub(super) fn node_is_reorderable_init(node: &TreeNode) -> bool {
         | "UpdateExpression"
         | "TaggedTemplateExpression"
         | "ImportExpression" => false,
+        "UnaryExpression" if node.label == "Delete" => false,
+        // `for await` awaits, and a head without a declaration (`for (x
+        // of xs)`) assigns on every pass.
+        "ForOfStatement" | "ForInStatement"
+            if node.label == "ForAwaitOfStatement"
+                || node.children.first().is_some_and(|head| head.kind != "VariableDeclaration") =>
+        {
+            false
+        }
         _ => node.children.iter().all(|child| node_is_reorderable_init(child)),
     }
 }
@@ -1280,8 +1326,11 @@ fn chain_returning_assignments(chain: &Rc<TreeNode>, label: &str) -> Option<(Rc<
 /// ```
 ///
 /// The second form needs an initial value that can be computed after the
-/// tests as well as before them: one without calls or assignments.
-fn sink_result_returns(nodes: &mut Vec<Rc<TreeNode>>) {
+/// tests as well as before them: one without calls or assignments, that
+/// nothing between the declaration and the last test can change (`let
+/// size = list.length; list.push(item); …` returns the length from before
+/// the push).
+fn sink_result_returns(nodes: &mut Vec<Rc<TreeNode>>, cx: &ConversionContext) {
     let count = nodes.len();
     if count < 3 {
         return;
@@ -1322,8 +1371,17 @@ fn sink_result_returns(nodes: &mut Vec<Rc<TreeNode>>) {
             }
             None
         }
+        // Returned after everything that ran since the declaration: the
+        // statements in between, and every test of the chain.
         Some(initial) => {
-            if !movable(initial) {
+            let mut tests = Vec::new();
+            let mut link = Some(&nodes[count - 2]);
+            while let Some(branch) = link.filter(|branch| branch.kind == "IfStatement") {
+                tests.extend(branch.children.first());
+                link = branch.children.get(2);
+            }
+            let passed = nodes[declared_at + 1..count - 2].iter().chain(tests);
+            if !movable(initial) || !value_outlasts(initial, passed, cx) {
                 return;
             }
             let mut returned = make_node("ReturnStatement", "ReturnStatement");
@@ -1582,7 +1640,7 @@ pub(super) fn normalize_statement_nodes(
         }
     }
     sort_reorderable_declarations(nodes);
-    sink_result_returns(nodes);
+    sink_result_returns(nodes, cx);
     rewrite_temp_return(nodes);
     rewrite_boolean_returns(nodes);
     normalize_control_flow(nodes, fallthrough);

@@ -14,7 +14,7 @@ use super::expressions::{
     test_expression_to_tree_node,
 };
 use super::patterns::binding_pattern_to_tree_node;
-use super::peephole::{negation_weight, normalize_statement_nodes, Fallthrough};
+use super::peephole::{negate_test_node, negation_weight, normalize_statement_nodes, Fallthrough};
 use super::predicates::{
     classify_nullish_test, function_uses_own_receiver, is_side_effect_free, is_undefined_expr,
     pure_expressions_equal, statement_always_terminates, NullishTest,
@@ -233,12 +233,15 @@ impl NormalizedTest {
         }
     }
 
+    /// The complement is read off the converted test, not converted from
+    /// the source a second time: a test that holds a test of its own — a
+    /// ternary in a condition, a callback with an `if` in it — would be
+    /// converted twice at every level, and twenty levels of ternaries took
+    /// seconds.
     fn as_written(test: &Expression, cx: &ConversionContext) -> Self {
-        Self {
-            shown: test_expression_to_tree_node(test, cx),
-            complement: negated_test_to_tree_node(test, cx),
-            inverted: false,
-        }
+        let shown = test_expression_to_tree_node(test, cx);
+        let complement = shown.as_ref().map(negate_test_node);
+        Self { shown, complement, inverted: false }
     }
 }
 

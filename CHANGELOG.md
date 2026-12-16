@@ -73,7 +73,8 @@ Scores are v0.9.0 → v0.10.0 for the corpus pair named.
   `use(xs[i])`, with no `const x = xs[i]` — is the loop over the elements
   (0.153, 0.488 and 0.181 → 1.000; XF-P75, XF-P76, XF-P88). A `while` may
   not run its body at all, and writing `xs[i]` needs the index (XF-N58,
-  XF-N67).
+  XF-N67). So does a function made in the loop: `() => xs[i]` reads what
+  the array holds when it is called.
 - **Functions — predicates**: `xs.length > 0`, `xs.length !== 0` and
   `xs.length` in a test are one question, as are `=== 0` and
   `!xs.length`, for `.size` too (0.035 → 1.000; XF-P77) — and
@@ -84,7 +85,9 @@ Scores are v0.9.0 → v0.10.0 for the corpus pair named.
   is `x === undefined` for a value the function declares, not for a
   global, where it asks whether the name exists (0.750 → 1.000; XF-P78,
   XF-N61). `limit > n` is `n < limit` (0.690 → 1.000; XF-P79), and
-  `x == undefined` is `x == null`.
+  `x == undefined` is `x == null`. A comparison keeps its sides where one
+  operand can change what the other is worth: `x > (x = 2)`, or a call
+  next to a property or a variable of the module.
 - **Functions — operands that have an order** (precision): `a - b` and
   `b - a`, `a / b` and `b / a`, `a < b` and `b < a` are two renames apart
   in the tree and scored 0.947. The operation with its operands the other
@@ -101,7 +104,9 @@ Scores are v0.9.0 → v0.10.0 for the corpus pair named.
   every branch and returned at the end is the branches returning, and a
   default overwritten under a condition is the conditional return (0.042
   and 0.101 → 1.000; XF-P82, XF-P83). A default computed by a call runs
-  before the test, not only when the test fails (XF-N64).
+  before the test, not only when the test fails (XF-N64), and a default
+  read before something that can change it — `let size = list.length;
+  list.push(item); …` — is not the value read afterwards.
 - **Functions — branches without an order**: the cases of a `switch`
   that each end in a jump, and guards that compare one value with
   different literals, are the same in any order; guards with one outcome
@@ -129,8 +134,10 @@ Scores are v0.9.0 → v0.10.0 for the corpus pair named.
   construct signature; `Record<string, V>` is `{ [key: string]: V }`, as
   a member's type and as the whole alias; `Base & { … }` is the
   interface that extends `Base` (0.01–0.30 → 0.97–0.99; XT-P31 – XT-P33).
-  A function type with type parameters of its own keeps its text.
-  Callables that take other types, dictionaries of other values and the
+  A function type with type parameters of its own keeps its text, and so
+  does an intersection whose object types declare one member twice
+  (`{ id: string } & { id?: string }` requires `id`, whichever comes
+  last). Callables that take other types, dictionaries of other values and the
   same members on another base stay apart (XT-N34 – XT-N36).
 
 Tried and dropped: inlining a call kept in a single-use constant into the

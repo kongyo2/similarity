@@ -712,6 +712,15 @@ impl<'s> TypeExtractor<'s> {
                         _ => return None,
                     }
                 }
+                // A member that several constituents declare has the
+                // intersection of their types and is optional only when
+                // all of them say so: neither the first nor the last
+                // declaration is the member. Such a type is compared as
+                // text.
+                let mut names = HashSet::new();
+                if !properties.iter().all(|property| names.insert(property.name.as_str())) {
+                    return None;
+                }
                 // Bases alone are a combination of other types, not a
                 // shape of its own.
                 (!properties.is_empty()).then_some((properties, bases))
@@ -1775,6 +1784,22 @@ interface B<U, T> extends Box<T | U> { id: number; }
         );
         // An intersection of names alone is a combination, compared as text.
         assert_eq!(members("type Both = Left & Right;"), [member("<type-body>", "Left & Right")]);
+        // So is one whose object types declare a member twice: the member
+        // is neither declaration — `id` is required here, whichever
+        // comes last.
+        assert_eq!(
+            members("type Entity = { id: string } & { id?: string };"),
+            [member("<type-body>", "{ id: string } & { id?: string }")]
+        );
+        assert_eq!(
+            members("type Entity = { id?: string } & Base & { id: string; name: string };"),
+            [member("<type-body>", "{ id?: string } & Base & { id: string; name: string }")]
+        );
+        // Object types that share no member are one object type.
+        assert_eq!(
+            members("type Entity = { id: string } & { name?: string };"),
+            [member("id", "string"), ("name".to_string(), "string".to_string(), true)]
+        );
 
         // A signature with type parameters of its own stays text.
         assert_eq!(

@@ -1,9 +1,10 @@
 //! Alpha-renaming: canonical names for the symbols a fragment declares.
 
 use oxc_ast::ast::Program;
+use oxc_ast::AstKind;
 use oxc_semantic::SemanticBuilder;
 use oxc_span::GetSpan;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use super::RenameMap;
@@ -19,6 +20,9 @@ pub(super) struct FragmentSymbols {
     /// that targets it). A binding that is never written again is a
     /// constant whatever keyword declared it.
     pub(super) writes: HashMap<Rc<str>, u32>,
+    /// The canonical names of the symbols that a function nested in their
+    /// scope assigns to: a call can change them, whatever it calls.
+    pub(super) written_by_closures: HashSet<Rc<str>>,
 }
 
 /// Alpha-renaming map: every symbol *declared inside* the parsed fragment
@@ -56,12 +60,34 @@ pub(super) fn build_rename_map(program: &Program, aliases: &[(String, String)]) 
 
     let mut map = RenameMap::new();
     let mut writes = HashMap::new();
+    let mut written_by_closures = HashSet::new();
     for (ordinal, symbol_id) in symbols.into_iter().enumerate() {
         let canonical: Rc<str> = Rc::from(format!("§{ordinal}"));
-        let write_count =
-            scoping.get_resolved_references(symbol_id).filter(|reference| reference.is_write());
-        writes
-            .insert(Rc::clone(&canonical), u32::try_from(write_count.count()).unwrap_or(u32::MAX));
+        let home = scoping.symbol_scope_id(symbol_id);
+        let mut write_count = 0u32;
+        for reference in scoping.get_resolved_references(symbol_id) {
+            if !reference.is_write() {
+                continue;
+            }
+            write_count = write_count.saturating_add(1);
+            // A function between the write and the scope that holds the
+            // symbol runs whenever it is called, not where it stands; so
+            // does the initializer of a class field.
+            let deferred = scoping
+                .scope_ancestors(reference.scope_id())
+                .take_while(|&scope| scope != home)
+                .any(|scope| {
+                    scoping.scope_flags(scope).is_function()
+                        || matches!(
+                            nodes.get_node(scoping.get_node_id(scope)).kind(),
+                            AstKind::Class(_)
+                        )
+                });
+            if deferred {
+                written_by_closures.insert(Rc::clone(&canonical));
+            }
+        }
+        writes.insert(Rc::clone(&canonical), write_count);
         let declaration = scoping.symbol_span(symbol_id);
         map.insert((declaration.start, declaration.end), Rc::clone(&canonical));
         // `var total = 0; … var total = 1;` declares one symbol twice; the
@@ -96,7 +122,7 @@ pub(super) fn build_rename_map(program: &Program, aliases: &[(String, String)]) 
             }
         }
     }
-    FragmentSymbols { renames: map, writes }
+    FragmentSymbols { renames: map, writes, written_by_closures }
 }
 
 /// Rebuild the tree, renumbering every `§N` token (in identifier-carrying

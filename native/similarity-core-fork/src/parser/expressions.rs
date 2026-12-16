@@ -14,7 +14,7 @@ use std::rc::Rc;
 use super::jsx::{jsx_element_to_tree_node, jsx_fragment_to_tree_node};
 use super::lowering::{canonical_return_nodes, normalize_ternary};
 use super::patterns::formal_parameters_to_tree_nodes;
-use super::peephole::as_boolean_value;
+use super::peephole::{as_boolean_value, value_outlasts};
 use super::predicates::{
     boolean_call_argument, classify_nullish_test, classify_predicate, function_uses_own_receiver,
     is_literal_operand, is_side_effect_free, match_boolean_call, pure_expressions_equal,
@@ -554,10 +554,19 @@ fn convert_expression(expr: &Expression, cx: &ConversionContext) -> Option<Rc<Tr
             if let Some(node) = equality_comparison_node(bin_expr, false, cx) {
                 return Some(node);
             }
+            let left = expression_to_tree_node(&bin_expr.left, cx);
+            let right = expression_to_tree_node(&bin_expr.right, cx);
             // `b > a` is `a < b` read from the other side: the comparison
             // is shown on `<` / `<=`. The operands change places only when
-            // one of them cannot notice — evaluating two calls in the
-            // other order is a different program.
+            // one of them cannot notice: it does nothing, and the other
+            // one cannot change what it is worth. Evaluating two calls in
+            // the other order is a different program, and so is `x > (x =
+            // 2)` read as `(x = 2) < x`.
+            type Operand = Option<Rc<TreeNode>>;
+            let unnoticed = |quiet: &Expression, value: &Operand, other: &Operand| {
+                is_side_effect_free(quiet)
+                    && value.as_ref().is_some_and(|value| value_outlasts(value, other, cx))
+            };
             let mirrored = match bin_expr.operator {
                 BinaryOperator::GreaterThan => Some("LessThan"),
                 BinaryOperator::GreaterEqualThan => Some("LessEqualThan"),
@@ -565,18 +574,16 @@ fn convert_expression(expr: &Expression, cx: &ConversionContext) -> Option<Rc<Tr
             }
             .filter(|_| {
                 cx.canonical
-                    && (is_side_effect_free(&bin_expr.left) || is_side_effect_free(&bin_expr.right))
+                    && (unnoticed(&bin_expr.left, &left, &right)
+                        || unnoticed(&bin_expr.right, &right, &left))
             });
             let (label, first, second) = match mirrored {
-                Some(label) => (label.to_string(), &bin_expr.right, &bin_expr.left),
-                None => (format!("{:?}", bin_expr.operator), &bin_expr.left, &bin_expr.right),
+                Some(label) => (label.to_string(), right, left),
+                None => (format!("{:?}", bin_expr.operator), left, right),
             };
             let mut node = TreeNode::new(label, "BinaryExpression");
-            if let Some(left_node) = expression_to_tree_node(first, cx) {
-                node.add_child(left_node);
-            }
-            if let Some(right_node) = expression_to_tree_node(second, cx) {
-                node.add_child(right_node);
+            for operand in [first, second].into_iter().flatten() {
+                node.add_child(operand);
             }
             Some(Rc::new(node))
         }

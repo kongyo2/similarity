@@ -52,7 +52,7 @@ mod tests;
 use oxc_ast::ast::{Expression, Program};
 use oxc_span::Span;
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use crate::source::with_program;
@@ -70,6 +70,9 @@ pub(crate) struct ConversionContext {
     /// Canonical name → number of assignments to the symbol after its
     /// declaration; empty for a literal conversion.
     writes: HashMap<Rc<str>, u32>,
+    /// The canonical names of the symbols a nested function assigns to;
+    /// empty for a literal conversion.
+    written_by_closures: HashSet<Rc<str>>,
     /// Whether a loop that fills an array is shown as the `.map` /
     /// `.filter` call it amounts to (see `peephole::rewrite_push_loop`).
     array_methods: Cell<bool>,
@@ -84,6 +87,7 @@ impl ConversionContext {
             canonical: false,
             renames: RenameMap::new(),
             writes: HashMap::new(),
+            written_by_closures: HashSet::new(),
             array_methods: Cell::new(false),
             met_array_loop: Cell::new(false),
         }
@@ -98,6 +102,7 @@ impl ConversionContext {
             canonical: true,
             renames: symbols.renames,
             writes: symbols.writes,
+            written_by_closures: symbols.written_by_closures,
             array_methods: Cell::new(true),
             met_array_loop: Cell::new(false),
         }
@@ -108,6 +113,13 @@ impl ConversionContext {
     /// free identifier — counts as written: nothing is known about it.
     fn write_count(&self, label: &str) -> u32 {
         self.writes.get(label).copied().unwrap_or(u32::MAX)
+    }
+
+    /// Whether a call may change the variable labeled `label`: a function
+    /// nested in its scope assigns to it, or it is not a symbol of the
+    /// fragment at all — a free identifier, of which nothing is known.
+    fn call_may_write(&self, label: &str) -> bool {
+        !self.writes.contains_key(label) || self.written_by_closures.contains(label)
     }
 
     /// The label of an identifier occurrence: the canonical `§N` name when
