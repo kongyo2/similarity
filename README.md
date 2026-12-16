@@ -58,6 +58,10 @@ score as equal:
 - `promise.then((v) => …)` ⇔ `const v = await promise; …`
 - `items.forEach((item) => …)` ⇔ `for (const item of items) …` ⇔
   `for (let i = 0; i < items.length; i++) { const item = items[i]; … }`
+  ⇔ the same loop reading `items[i]` in place; a `return` in the
+  callback ⇔ `continue` in the loop
+- `for (init; test; step) …` ⇔ `init; while (test) { …; step }`,
+  `do { … } while (c)` ⇔ `while (true) { …; if (!c) break; }`
 - push-accumulator loops ⇔ `items.map(...)` / `items.filter(...)`
 - `` `Hello ${name}` `` ⇔ `"Hello " + name`
 - `total += n` ⇔ `total = total + n` ⇔ `i++` (in statement position)
@@ -65,24 +69,53 @@ score as equal:
   `if (c) { return a } return b` (guard style)
 - `if (!c) { A } else { B }` ⇔ `if (c) { B } else { A }`, `!==` guards ⇔
   flipped `===` guards, De Morgan (`!(a && b)` ⇔ `!a || !b`)
+- guard clauses ⇔ the condition they replace: `if (!x) return; rest` ⇔
+  `if (x) { rest }` at the end of a function, a `continue` guard ⇔ the
+  loop body inside the condition, guards in a row ⇔ nested conditions ⇔
+  one conjunction, guards with one outcome ⇔ the guard on their
+  disjunction
+- a result variable assigned in every branch and returned at the end ⇔
+  the branches returning; a default overwritten under a condition ⇔ the
+  conditional return
+- `if (c) return true; return false;` ⇔ `return c`,
+  `c ? true : false` ⇔ `Boolean(c)`, `c ? false : true` ⇔ `!c`
+- `ready && start()` ⇔ `if (ready) start()`, a ternary of two calls as a
+  statement ⇔ `if`/`else`, `x ||= v` ⇔ `x = x || v` ⇔ `if (!x) x = v`
+  (and the `&&=`, `??=` forms)
+- `xs.length > 0` ⇔ `xs.length !== 0` ⇔ `xs.length` in a test,
+  `xs.length === 0` ⇔ `!xs.length`, `xs.indexOf(x) !== -1` ⇔
+  `xs.includes(x)`, `typeof x === "undefined"` ⇔ `x === undefined` for a
+  declared `x`, `limit > n` ⇔ `n < limit`, `x == undefined` ⇔ `x == null`
+- `Math.pow(a, b)` ⇔ `a ** b`, `Number.parseInt` ⇔ `parseInt`,
+  `Object.prototype.hasOwnProperty.call(o, k)` ⇔ `Object.hasOwn(o, k)`
+- callbacks written as `function () { … }` ⇔ arrows, unless they use
+  their own `this` or `arguments`
 - `x ? x : y` ⇔ `x || y` · `x == null ? d : x` ⇔ `x ?? d` ·
   `x === null || x === undefined` ⇔ `x == null` · `void 0` ⇔ `undefined` ·
   `Boolean(x)` ⇔ `!!x`
 - `const { a, b } = obj` ⇔ `const a = obj.a; const b = obj.b`, including
   single-use temporaries inlined either way
+- `let a = 1, b = 2` ⇔ two declarations, a `let` that is never assigned
+  again ⇔ `const`, `let x; x = v;` ⇔ `const x = v`, a computation over
+  locals extracted into a variable ⇔ in place
 - `const x = c ? a : b` ⇔ `let x; if (c) { x = a } else { x = b }`
-- jump-terminated `switch` ⇔ `if`/`else if` chains ⇔ guard ladders
+- jump-terminated `switch` ⇔ `if`/`else if` chains ⇔ guard ladders, with
+  the cases in any order
 - `Object.assign({}, a, b)` ⇔ `{ ...a, ...b }`
 - `constructor(private readonly repo: Repo) {}` ⇔
   `constructor(repo: Repo) { this.repo = repo; }` (parameter properties are
   desugared the way the compiler emits them, after any `super()` call)
 - `for (; cond; )` ⇔ `while (cond)`, braced ⇔ brace-less bodies,
   Yoda comparisons (`0 === n`) ⇔ natural order, `arr[arr.length - 1]` ⇔
-  `arr.at(-1)`, reordered independent `const` declarations
+  `arr.at(-1)`, reordered independent `const` declarations,
+  `{ "key": v }` ⇔ `{ key: v }`, `return undefined` ⇔ `return`
 - interfaces ⇔ structurally identical type aliases, reordered members,
   renamed-but-identically-typed property sets, `Array<T>` ⇔ `T[]`,
   `x?: T` ⇔ `x: T | undefined`, reordered unions, renamed generic params,
-  `'a'` ⇔ `"a"` literal types
+  `'a'` ⇔ `"a"` literal types, `type F = (a: A) => R` ⇔
+  `interface F { (a: A): R }`, `Record<string, V>` ⇔
+  `{ [key: string]: V }`, `Base & { … }` ⇔ an interface that extends
+  `Base`
 - classes: reordered members, renamed private fields, renamed class type
   parameters (`ItemList<T> extends Collection<T>` ⇔ `EntryList<U> extends
   Collection<U>`, also when they are declared in another order and used
@@ -112,10 +145,18 @@ swapped builtins (`.map` vs `.filter`, `Math.max` vs `Math.min`), a
 different free callee (`sendEmail` vs `sendSms`; a method's key binds
 nothing in its body, so `debug(…)` inside a `debug()` method calls the
 outer `debug`), flipped operators (`*` vs `/`, `&&` vs `||`, `<` vs `<=`),
-`??` vs `||`, `x == null` vs `x === null`,
+`??` vs `||`, `&&=` vs `||=`, `x == null` vs `x === null`,
+operands the other way round (`a - b` vs `b - a`, `n < limit` vs
+`limit < n`), `xs.length > 1` vs `xs.length > 0`, `indexOf(x) > 0` vs
+`includes(x)`, `typeof` of a global vs a comparison with `undefined`,
 optional chaining vs plain access, `for-of` vs `for-in`, an added `break`,
-reordered statements that share data, `async` vs sync and generator vs
-plain contracts (a sync twin is the same code only when it visibly returns
+a `return` in a `forEach` callback vs a `return` in a loop, `do…while` vs
+`while`, an index loop that writes `xs[i]` vs `for-of`, a condition that is
+not the last statement vs a guard, a default computed by a call vs the
+value computed only when needed, returning `x` vs returning whether it is
+truthy, reordered statements that share data, `async` vs sync and
+generator vs plain contracts (a sync twin is the same code only when it
+visibly returns
 a promise: a `Promise<…>` return type, a returned `Promise.resolve(…)`, or
 a chained `.then`), `then(onFulfilled, onRejected)`, fall-through `switch`
 cases, `Object.assign` with a mutated target, string prepend vs append
@@ -144,7 +185,14 @@ different, qualified-vs-absent, or one-sided base class is a contract
 difference, an `implements` clause the other side lacks is one more
 difference, and a single shared field is not a duplicate class. Twins that
 differ **only in data literals** (a table name, a status code, a locale
-string) are reported — parameterizing them is the refactor.
+string, a key in brackets) are reported — parameterizing them is the
+refactor.
+
+A copy that grew is still a copy. The same statements inside an
+`if (enabled) { … }` or a `try { … }` match the statements outside it at
+the price of the wrapper, and a loop that fills an array is compared both
+as the `.map`/`.filter` call it amounts to and as the loop it is, so its
+copy with one more statement in the body stays next to it.
 
 JSX is compared as structure: elements, attributes and children are nodes
 like any other, so two components pair when their markup does, not when
@@ -161,7 +209,7 @@ three find rewritten code.
 
 Accuracy is tracked by a labeled benchmark (`bench/cases.ts` plus the
 extended corpora in `bench/cases/`) that mirrors the refactoring flow
-above: **366 ground-truth pairs** across functions, types, and classes —
+above: **423 ground-truth pairs** across functions, types, and classes —
 semantic duplicates a refactoring plan must see, and similarly-shaped
 lookalikes it must not flag — evaluated at the default threshold. The
 corpus covers whole-function renames, guard/negation/ternary spellings,
@@ -186,7 +234,11 @@ parameter before storing it — and, since 0.9.0, the syntax the engine used
 to drop or flatten: JSX, call and construct signatures, overloads,
 accessor signatures, members keyed by a number or a symbol, rest
 parameters, destructuring assignments, and classes written as
-expressions.
+expressions — and, since 0.10.0, the behavior-preserving rewrites the
+literature on clone-detector robustness catalogues and lint rules apply:
+guard clauses, single exits, boolean and predicate idioms, declaration
+and loop forms, aliases of a shape, each with the lookalike that changes
+behavior, and copies that do one thing more.
 
 | Engine | Corpus | Wrong labels | Error rate | Accuracy |
 | --- | --- | ---: | ---: | ---: |
@@ -202,7 +254,9 @@ expressions.
 | v0.8.0 | 337 pairs | 12 / 337 | 3.56% | 96.44% |
 | v0.8.1 | 337 pairs | 0 / 337 | 0.00% | 100.00% |
 | v0.8.1 | 366 pairs | 18 / 366 | 4.92% | 95.08% |
-| **v0.9.0** | **366 pairs** | **0 / 366** | **0.00%** | **100.00%** |
+| v0.9.0 | 366 pairs | 0 / 366 | 0.00% | 100.00% |
+| v0.9.0 | 423 pairs | 37 / 423 | 8.75% | 91.25% |
+| **v0.10.0** | **423 pairs** | **0 / 423** | **0.00%** | **100.00%** |
 
 v0.7.0 was audited against real code: run over the TypeScript compiler's
 API package, its VS Code extension, and 1,482 conformance test files, the
@@ -252,6 +306,26 @@ lines, a fragment repeated in three or more functions is one cluster, and
 a function is named by the path that leads to it (`ZodOptional.unwrap`,
 not `unwrap`). The scans are indexed: the seven targets take 10 s of
 engine time instead of 132 s.
+
+v0.10.0 started from the literature instead of from a codebase. The 51
+operators of SCT, the 15 of CloneGen and the refactorings that
+plagiarism detectors are hardened against each turn a function into one
+a reviewer calls the same code, and the fixes of lint rules
+(`no-else-return`, `prefer-const`, `one-var`, `no-unneeded-ternary`,
+`prefer-includes`, `prefer-for-of`, `logical-assignment-operators`,
+`prefer-function-type`, …) do the same one at a time. Every operator
+that applies to TypeScript was written out as a pair, and the v0.9.0
+engine took 34 of the resulting labeled pairs for different code — a
+guard clause against the condition it replaces scored 0.09 — and three
+lookalikes for the same: a `return` in a `forEach` callback against a
+`return` in the loop scored 1.000. v0.10.0 fixes each family and was
+then checked pair for pair against v0.9.0 on date-fns, drizzle-orm,
+redux-toolkit, remeda, vue, nest, typeorm, excalidraw and TanStack
+query: 64 pairs are new (nest's two percent-decoders, one written with
+`indexOf` and one with `includes`; the type guard redux-toolkit declares
+as an interface and twice as an alias), 12 leave the report, classes and
+overlap fragments are reported as before, and the nine scans take 17.8 s
+of engine time instead of 18.4 s.
 
 Run it yourself with `npm run bench:accuracy`; the suite in
 `tests/accuracy-benchmark.test.ts` fails CI if **any** labeled pair is
@@ -380,11 +454,21 @@ size-penalty layers documented above are this project's additions on top
 of that metric; the operation-weight sensitivity they exploit is the
 paper's RQ3 finding that TSED's penalty weights are influential and
 language-dependent. Following that finding, the weights are re-validated
-against the labeled corpus on every accuracy release: for 0.9.0 every
-setting in rename 0.2–0.5 × delete/insert 0.8–1.0 classifies all 366 pairs
-correctly (the closest call is XF-N36 at rename 0.2, 0.797 against the 0.8
-threshold, the same as on every release since v0.7.0), so the calibrated
-defaults stand.
+against the labeled corpus on every accuracy release: for 0.10.0 every
+setting in rename 0.2–0.4 × delete/insert 0.8–1.0 classifies all 423 pairs
+correctly (the closest negative is XF-N36 at rename 0.2, 0.797 against the
+0.8 threshold, the same as on every release since v0.7.0; at rename 0.5
+one pair of twins that differ in two string literals falls to 0.756), so
+the calibrated defaults stand.
+
+δ is computed level by level — a node is matched with a node at its own
+depth — plus the one edit that needs more: a run of statements may match
+the statements an `if` or a `try` holds on the other side. Which
+rewrites keep behavior, and which lookalikes do not, follows the
+catalogues of the robustness literature below; Ebrahim and Joy measure
+what TSED alone makes of them (its AUROC falls from 0.98 for copies that
+differ in layout to 0.61 and 0.60 for copies with rewritten control
+structures and decision logic).
 
 - Yewei Song, Cedric Lothritz, Daniel Tang, Tegawendé F. Bissyandé, and
   Jacques Klein. 2024. *Revisiting Code Similarity Evaluation with
@@ -402,3 +486,26 @@ defaults stand.
   the APTED algorithm family used for δ. See also Pawlik and Augsten
   2016, *Tree edit distance: Robust and memory-efficient,* Information
   Systems 56.
+- Zhiwei Xu, Weixian Deng, Xuyang Liu, Xiaolin Peng, Jiabao Gao, Tian
+  Qiu, Hai Wan, and Xibin Zhao. 2026. *Characterizing Robustness in
+  Semantic Code Clone Detection.* The 51 behavior-preserving operators of
+  SCT. [arXiv:2606.25272](https://arxiv.org/abs/2606.25272)
+- Weiwei Zhang, Shengjian Guo, Hongyu Zhang, Yulei Sui, Yinxing Xue, and
+  Yun Xu. 2023. *Challenging Machine Learning-Based Clone Detectors via
+  Semantic-Preserving Code Transformations.* IEEE Transactions on
+  Software Engineering 49(5) — the 15 operators of CloneGen.
+  [arXiv:2111.10793](https://arxiv.org/abs/2111.10793)
+- Robin Maisch, Larissa Schmid, Timur Sağlam, and Nils Niehues. 2026.
+  *Same Same But Different: Preventing Refactoring Attacks on Software
+  Plagiarism Detection.* In Proceedings of the 48th International
+  Conference on Software Engineering (ICSE '26) — normalizing the
+  refactorings an obfuscator applies.
+  [arXiv:2510.25057](https://arxiv.org/abs/2510.25057)
+- Fahad Ebrahim and Mike Joy. 2026. *Can Code Evaluation Metrics Detect
+  Code Plagiarism?* TSED and four other metrics across the six levels of
+  program modification.
+  [arXiv:2604.25778](https://arxiv.org/abs/2604.25778)
+- Ashish Hooda, Mihai Christodorescu, Chuangang Ren, Aaron Wilson,
+  Kassem Fawaz, and Somesh Jha. 2025. *Auto-SPT: Automating Semantic
+  Preserving Transformations for Code.*
+  [arXiv:2512.06042](https://arxiv.org/abs/2512.06042)
