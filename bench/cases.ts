@@ -31,7 +31,7 @@ import { rewriteCatalogueCases } from "./cases/rewrite-catalogue.js";
 import { syntaxCoverageCases } from "./cases/syntax-coverage.js";
 import { typeCases } from "./cases/types.js";
 
-export type BenchMode = "functions" | "types" | "classes";
+type BenchMode = "functions" | "types" | "classes";
 
 export interface BenchCase {
   id: string;
