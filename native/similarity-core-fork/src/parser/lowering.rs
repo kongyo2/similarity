@@ -174,6 +174,7 @@ pub(super) fn lower_then_call(
         let label = declaration_label(
             VariableDeclarationKind::Const,
             binding_is_reassigned(pattern, cx),
+            false,
             cx,
         );
         let mut decl = make_node(&label, "VariableDeclaration");
@@ -582,8 +583,12 @@ pub(super) fn lower_foreach_statement(
     }
 
     let mut for_node = make_node("ForOfStatement", "ForOfStatement");
-    let label =
-        declaration_label(VariableDeclarationKind::Const, binding_is_reassigned(pattern, cx), cx);
+    let label = declaration_label(
+        VariableDeclarationKind::Const,
+        binding_is_reassigned(pattern, cx),
+        false,
+        cx,
+    );
     let mut decl = make_node(&label, "VariableDeclaration");
     let mut declarator = make_node("VariableDeclarator", "VariableDeclarator");
     declarator.add_child(binding_pattern_to_tree_node(pattern, cx)?);
@@ -1066,7 +1071,12 @@ pub(super) fn lower_destructuring_declaration(
     for (key, binding_label) in lowered {
         // Each property is a declaration of its own: whether it is
         // reassigned is a matter of that one binding.
-        let kind_label = declaration_label(kind, cx.write_count(&binding_label) > 0, cx);
+        let kind_label = declaration_label(
+            kind,
+            cx.write_count(&binding_label) > 0,
+            cx.is_function_scoped(&binding_label),
+            cx,
+        );
         let mut decl = make_node(&kind_label, "VariableDeclaration");
         let mut declarator_node = make_node("VariableDeclarator", "VariableDeclarator");
         declarator_node.add_child(leaf(&binding_label, "BindingIdentifier"));

@@ -262,15 +262,13 @@ fn collect_ordered_operation(node: &TreeNode, atoms: &mut AtomSets) {
     if !ordered {
         return;
     }
-    let (left, right) = (node.children[0].structural_hash(), node.children[1].structural_hash());
-    // `x - x` has nothing to swap.
-    if left != right {
-        atoms.ordered_operations.push(OrderedOperation {
-            operator: node.label.clone(),
-            left,
-            right,
-        });
-    }
+    // An operation on one operand twice (`x < x`) has nothing to swap, but
+    // it has an operator like any other: `x <= x` is another comparison.
+    atoms.ordered_operations.push(OrderedOperation {
+        operator: node.label.clone(),
+        left: node.children[0].structural_hash(),
+        right: node.children[1].structural_hash(),
+    });
 }
 
 /// Positional/slicing builtins whose numeric arguments and arity are

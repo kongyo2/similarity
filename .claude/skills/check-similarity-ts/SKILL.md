@@ -52,6 +52,9 @@ unless the generator itself is the subject.
   the same up to renames and accepted style spellings (arrow vs function,
   `.then` vs `await`, `forEach` vs `for-of`, a guard clause vs the
   condition around the rest, `indexOf(x) !== -1` vs `includes(x)`, …).
+  These are the spellings lint rules rewrite into each other, with those
+  rules' caveats: a getter that notices a read, `NaN` or a hole in an
+  array searched with `indexOf`, a list changed while it is looped over.
 - A pair below 1.000 is often a copy that grew: the same statements with
   one added, or inside an `if (…) { … }` or a `try { … }` the other side
   lacks. Extract the shared statements and leave the addition or the

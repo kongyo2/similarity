@@ -73,6 +73,9 @@ pub(crate) struct ConversionContext {
     /// The canonical names of the symbols a nested function assigns to;
     /// empty for a literal conversion.
     written_by_closures: HashSet<Rc<str>>,
+    /// The canonical names of the `var`s whose keyword is no matter of
+    /// style; empty for a literal conversion.
+    function_scoped: HashSet<Rc<str>>,
     /// Whether a loop that fills an array is shown as the `.map` /
     /// `.filter` call it amounts to (see `peephole::rewrite_push_loop`).
     array_methods: Cell<bool>,
@@ -88,6 +91,7 @@ impl ConversionContext {
             renames: RenameMap::new(),
             writes: HashMap::new(),
             written_by_closures: HashSet::new(),
+            function_scoped: HashSet::new(),
             array_methods: Cell::new(false),
             met_array_loop: Cell::new(false),
         }
@@ -103,6 +107,7 @@ impl ConversionContext {
             renames: symbols.renames,
             writes: symbols.writes,
             written_by_closures: symbols.written_by_closures,
+            function_scoped: symbols.function_scoped,
             array_methods: Cell::new(true),
             met_array_loop: Cell::new(false),
         }
@@ -115,11 +120,23 @@ impl ConversionContext {
         self.writes.get(label).copied().unwrap_or(u32::MAX)
     }
 
+    /// Whether the local labeled `label` is a `var` that a `let` could not
+    /// stand for (see `rename::shows_function_scope`).
+    fn is_function_scoped(&self, label: &str) -> bool {
+        self.function_scoped.contains(label)
+    }
+
+    /// Whether a function nested in the scope of the local labeled `label`
+    /// assigns to it: a call may change it then.
+    fn closure_writes(&self, label: &str) -> bool {
+        self.written_by_closures.contains(label)
+    }
+
     /// Whether a call may change the variable labeled `label`: a function
     /// nested in its scope assigns to it, or it is not a symbol of the
     /// fragment at all — a free identifier, of which nothing is known.
     fn call_may_write(&self, label: &str) -> bool {
-        !self.writes.contains_key(label) || self.written_by_closures.contains(label)
+        !self.writes.contains_key(label) || self.closure_writes(label)
     }
 
     /// The label of an identifier occurrence: the canonical `§N` name when
@@ -167,7 +184,9 @@ pub fn parse_and_convert_to_tree_canonical(
     filename: &str,
     source_text: &str,
 ) -> Result<Rc<TreeNode>, String> {
-    parse_canonical_views(filename, source_text, &[]).map(|views| views.tree)
+    with_program(filename, source_text, |program| {
+        canonical_tree(program, &ConversionContext::canonical(program, &[]))
+    })
 }
 
 /// The canonical trees of one fragment.
@@ -203,19 +222,24 @@ pub fn parse_canonical_views(
 ) -> Result<CanonicalViews, String> {
     with_program(filename, source_text, |program| {
         let cx = ConversionContext::canonical(program, aliases);
-        // Structural rewrites (push-loop → map, temp-return elimination,
-        // index-loop → for-of) can drop symbols entirely, which would
-        // leave gaps in the declaration-ordered `§N` numbering and make
-        // otherwise-identical trees differ by ordinal. Renumber by first
-        // occurrence in the FINAL tree so the numbering only depends on
-        // the shape being compared.
-        let tree = rename::relabel_canonical_ordinals(&program_to_tree(program, &cx));
+        let tree = canonical_tree(program, &cx);
         let with_loops = cx.met_array_loop.get().then(|| {
             cx.array_methods.set(false);
-            rename::relabel_canonical_ordinals(&program_to_tree(program, &cx))
+            canonical_tree(program, &cx)
         });
         CanonicalViews { tree, with_loops }
     })
+}
+
+/// The tree of `program` as `cx` converts it, its locals numbered anew.
+///
+/// Structural rewrites (push-loop → map, temp-return elimination,
+/// index-loop → for-of) can drop symbols entirely, which would leave gaps
+/// in the declaration-ordered `§N` numbering and make otherwise-identical
+/// trees differ by ordinal. Renumbering by first occurrence in the FINAL
+/// tree makes the numbering depend on the shape being compared alone.
+fn canonical_tree(program: &Program, cx: &ConversionContext) -> Rc<TreeNode> {
+    rename::relabel_canonical_ordinals(&program_to_tree(program, cx))
 }
 
 fn program_to_tree(program: &Program, cx: &ConversionContext) -> Rc<TreeNode> {

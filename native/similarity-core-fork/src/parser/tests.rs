@@ -1958,3 +1958,194 @@ fn an_element_read_in_a_function_keeps_the_index_loop() {
         "function f(xs: number[], log: Log) { for (const x of xs) { log.later(() => log.flush()); use(x); } }",
     );
 }
+
+// ---------------------------------------------------------------------
+// Spellings that are one thing only where they stand.
+// ---------------------------------------------------------------------
+
+#[test]
+fn a_builtin_alias_is_a_read() {
+    assert_canonically_equal(
+        "function f(s: string) { return Number.parseInt(s, 10); }",
+        "function f(s: string) { return parseInt(s, 10); }",
+    );
+    // Assigned to, one is a property of `Number` and the other the global.
+    assert_canonically_distinct(
+        "function f(g: typeof parseInt) { Number.parseInt = g; }",
+        "function f(g: typeof parseInt) { parseInt = g; }",
+    );
+}
+
+#[test]
+fn math_pow_of_bigints_stays_a_call() {
+    // `Math.pow(2n, 3n)` throws.
+    assert_canonically_distinct(
+        "function f() { return Math.pow(2n, 3n); }",
+        "function f() { return 2n ** 3n; }",
+    );
+    assert_canonically_equal(
+        "function f(a: number) { return Math.pow(a, 2); }",
+        "function f(a: number) { return a ** 2; }",
+    );
+}
+
+#[test]
+fn a_computed_proto_key_is_a_property() {
+    assert_canonically_distinct(
+        "function f(p: object) { return { __proto__: p }; }",
+        r#"function f(p: object) { return { ["__proto__"]: p }; }"#,
+    );
+    // Quoted without brackets, it sets the prototype like the plain key.
+    assert_canonically_equal(
+        "function f(p: object) { return { __proto__: p }; }",
+        r#"function f(p: object) { return { "__proto__": p }; }"#,
+    );
+    assert_canonically_equal(
+        r#"function f(v: number) { return { ["id"]: v }; }"#,
+        "function f(v: number) { return { id: v }; }",
+    );
+}
+
+#[test]
+fn an_index_loop_that_reads_no_element_or_writes_one_keeps_its_index() {
+    // Counting to the length is not visiting the elements: a string has
+    // more code units than characters.
+    assert_canonically_distinct(
+        "function f(s: string) { for (let i = 0; i < s.length; i++) { tick(); } }",
+        "function f(s: string) { for (const c of s) { tick(); } }",
+    );
+    // The loop variable holds the element from before the write.
+    assert_canonically_distinct(
+        "function f(xs: number[]) { for (let i = 0; i < xs.length; i++) { xs[0] = 9; use(xs[i]); } }",
+        "function f(xs: number[]) { for (const x of xs) { xs[0] = 9; use(x); } }",
+    );
+    assert_canonically_distinct(
+        "function f(xs: number[]) { for (let i = 0; i < xs.length; i++) { use(xs[i]); xs.length = 0; } }",
+        "function f(xs: number[]) { for (const x of xs) { use(x); xs.length = 0; } }",
+    );
+    // A write into what an element holds is no write into the list.
+    assert_canonically_equal(
+        "function f(xs: Item[]) { for (let i = 0; i < xs.length; i++) { xs[i].seen = true; } }",
+        "function f(xs: Item[]) { for (const x of xs) { x.seen = true; } }",
+    );
+}
+
+#[test]
+fn a_value_is_not_inlined_past_a_call_that_can_change_it() {
+    assert_canonically_distinct(
+        "function f() { let x = 1; const bump = () => { x++; }; const y = x + 1; return [bump(), y]; }",
+        "function f() { let x = 1; const bump = () => { x++; }; return [bump(), x + 1]; }",
+    );
+    assert_canonically_equal(
+        "function f(x: number) { const y = x + 1; return [log(), y]; }",
+        "function f(x: number) { return [log(), x + 1]; }",
+    );
+    // The callback of a `forEach` runs during that call and never after
+    // it: the loop it is shown as and the loop as written stay one.
+    assert_canonically_equal(
+        "function f(items: Item[], rate: number) { let total = 0; items.forEach((item) => { total += item.price; }); const due = total * rate; return format(due); }",
+        "function f(items: Item[], rate: number) { let total = 0; for (const item of items) { total += item.price; } return format(total * rate); }",
+    );
+    assert_canonically_equal(
+        "function f(items: Item[]) { let total = 0; items.forEach((item) => { total += item.price; }); return limit() > total; }",
+        "function f(items: Item[]) { let total = 0; for (const item of items) { total += item.price; } return total < limit(); }",
+    );
+}
+
+#[test]
+fn a_captured_counter_stays_outside_the_loop() {
+    // The `while` has one `i` for every function made in it, `for (let i
+    // …)` one per pass.
+    assert_canonically_distinct(
+        "function f(n: number) { let i = 0; while (i < n) { save(() => i); i++; } }",
+        "function f(n: number) { for (let i = 0; i < n; i++) { save(() => i); } }",
+    );
+    assert_canonically_equal(
+        "function f(n: number) { let i = 0; while (i < n) { save(i); i++; } }",
+        "function f(n: number) { for (let i = 0; i < n; i++) { save(i); } }",
+    );
+}
+
+#[test]
+fn a_boolean_assignment_finds_its_object_before_the_value() {
+    // `test()` may replace `state.current`: the `if` writes to the new
+    // object, the assignment to the one it found first.
+    assert_canonically_distinct(
+        "function f(state: State) { if (test()) { state.current.flag = true; } else { state.current.flag = false; } }",
+        "function f(state: State) { state.current.flag = Boolean(test()); }",
+    );
+    // A local, `this`, or a test that changes nothing.
+    assert_canonically_equal(
+        "function f(state: State) { if (test()) { state.flag = true; } else { state.flag = false; } }",
+        "function f(state: State) { state.flag = Boolean(test()); }",
+    );
+    assert_canonically_equal(
+        "function f(this: Box) { if (test()) { this.ready = true; } else { this.ready = false; } }",
+        "function f(this: Box) { this.ready = Boolean(test()); }",
+    );
+    assert_canonically_equal(
+        "function f(state: State, ok: unknown) { if (ok) { state.current.flag = true; } else { state.current.flag = false; } }",
+        "function f(state: State, ok: unknown) { state.current.flag = Boolean(ok); }",
+    );
+}
+
+#[test]
+fn a_var_that_a_let_could_not_stand_for_keeps_its_keyword() {
+    // Read above its declaration.
+    assert_canonically_distinct(
+        "function f() { use(x); var x = 1; }",
+        "function f() { use(x); let x = 1; }",
+    );
+    // One variable for every pass of the loop.
+    assert_canonically_distinct(
+        "function f(n: number) { for (var i = 0; i < n; i++) { later(() => use(i)); } }",
+        "function f(n: number) { for (let i = 0; i < n; i++) { later(() => use(i)); } }",
+    );
+    assert_canonically_distinct(
+        "function f(xs: number[]) { for (const x of xs) { var y = x * 2; later(() => use(y)); } }",
+        "function f(xs: number[]) { for (const x of xs) { const y = x * 2; later(() => use(y)); } }",
+    );
+    // Without an initializer it keeps the value of the pass before.
+    assert_canonically_distinct(
+        "function f(xs: number[]) { for (const x of xs) { var seen; if (seen) { use(x); } seen = true; } }",
+        "function f(xs: number[]) { for (const x of xs) { let seen; if (seen) { use(x); } seen = true; } }",
+    );
+    // Any other `var` is the `let` or `const` it could be.
+    assert_canonically_equal(
+        "function f(xs: number[]) { for (var x of xs) { var y = x * 2; use(y); } }",
+        "function f(xs: number[]) { for (const x of xs) { const y = x * 2; use(y); } }",
+    );
+    assert_canonically_equal(
+        "function f(xs: number[]) { for (const x of xs) { var y = undefined; if (x) { y = x; } use(y); } }",
+        "function f(xs: number[]) { for (const x of xs) { let y; if (x) { y = x; } use(y); } }",
+    );
+    assert_canonically_equal(
+        "function f(xs: number[]) { var total = 0; for (var i = 0; i < xs.length; i += 2) { total += xs[i]; } return total; }",
+        "function f(xs: number[]) { let total = 0; for (let i = 0; i < xs.length; i += 2) { total += xs[i]; } return total; }",
+    );
+    assert_canonically_equal(
+        "function f(a: number) { var b = a * 2; return () => b; }",
+        "function f(a: number) { const b = a * 2; return () => b; }",
+    );
+    // `var x = undefined` assigns: to a parameter here.
+    assert_canonically_distinct(
+        "function f(x: number) { var x = undefined; return x; }",
+        "function f(x: number) { var x; return x; }",
+    );
+    assert_canonically_equal(
+        "function f() { let x = undefined; x = g(); return x; }",
+        "function f() { let x; x = g(); return x; }",
+    );
+}
+
+#[test]
+fn a_using_declaration_is_no_let_with_two_assignments() {
+    assert_canonically_distinct(
+        "function f(c: boolean) { using a = open(), b = c ? openA() : openB(); use(a, b); }",
+        "function f(c: boolean) { using a = open(); let b; if (c) { b = openA(); } else { b = openB(); } use(a, b); }",
+    );
+    assert_canonically_distinct(
+        "function f(c: boolean) { using b = c ? openA() : openB(); use(b); }",
+        "function f(c: boolean) { let b; if (c) { b = openA(); } else { b = openB(); } use(b); }",
+    );
+}

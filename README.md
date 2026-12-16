@@ -324,8 +324,8 @@ redux-toolkit, remeda, vue, nest, typeorm, excalidraw and TanStack
 query: 64 pairs are new (nest's two percent-decoders, one written with
 `indexOf` and one with `includes`; the type guard redux-toolkit declares
 as an interface and twice as an alias), 12 leave the report, classes and
-overlap fragments are reported as before, and the nine scans take 17.8 s
-of engine time instead of 18.4 s.
+overlap fragments are reported as before, and the nine scans take 21.9 s
+of engine time instead of 23.2 s.
 
 Run it yourself with `npm run bench:accuracy`; the suite in
 `tests/accuracy-benchmark.test.ts` fails CI if **any** labeled pair is

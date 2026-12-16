@@ -9,7 +9,9 @@ use oxc_ast::ast::{
     TSTypeAliasDeclaration, TSTypeAnnotation, TSTypeName, TSTypeOperatorOperator,
     TSTypeParameterDeclaration, TSTypeReference, VariableDeclaration, VariableDeclarator,
 };
+use oxc_ast_visit::Visit;
 use oxc_span::GetSpan;
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 
 use crate::ignore_directive::has_ignore_directive_above;
@@ -305,12 +307,35 @@ pub struct TypeExtractor<'s> {
     source_text: &'s str,
     file_path: &'s str,
     lines: &'s LineIndex,
+    /// Whether the file gives the name `Record` a meaning of its own (see
+    /// [`Self::enter`]): `Record<K, V>` is not known to be the dictionary
+    /// then.
+    shadows_record: Cell<bool>,
 }
 
 impl<'s> TypeExtractor<'s> {
     #[must_use]
     pub fn new(source_text: &'s str, file_path: &'s str, lines: &'s LineIndex) -> Self {
-        Self { source_text, file_path, lines }
+        Self { source_text, file_path, lines, shadows_record: Cell::new(false) }
+    }
+
+    /// Look at the file the types are read from: a file that declares or
+    /// imports something named `Record` — a type, or anything else, at
+    /// any depth — may mean that by `Record<K, V>`.
+    pub(crate) fn enter(&self, program: &Program) {
+        struct Probe {
+            found: bool,
+        }
+        impl<'a> Visit<'a> for Probe {
+            fn visit_binding_identifier(&mut self, ident: &oxc_ast::ast::BindingIdentifier<'a>) {
+                self.found |= ident.name == "Record";
+            }
+        }
+        let mut probe = Probe { found: false };
+        if self.source_text.contains("Record") {
+            probe.visit_program(program);
+        }
+        self.shadows_record.set(probe.found);
     }
 
     fn line_of(&self, offset: u32) -> usize {
@@ -326,6 +351,7 @@ impl<'s> TypeExtractor<'s> {
     /// Every interface and type alias of the file, namespaces included.
     #[must_use]
     pub fn extract_types(&self, program: &Program) -> Vec<TypeDefinition> {
+        self.enter(program);
         let mut types = Vec::new();
         for stmt in &program.body {
             self.extract_types_from_statement(stmt, &mut types, "", false);
@@ -411,6 +437,7 @@ impl<'s> TypeExtractor<'s> {
     /// types and annotated variables.
     #[must_use]
     pub fn extract_type_literals(&self, program: &Program) -> Vec<TypeLiteralDefinition> {
+        self.enter(program);
         let mut type_literals = Vec::new();
         for stmt in &program.body {
             self.extract_type_literals_from_statement(stmt, &mut type_literals, false);
@@ -730,13 +757,14 @@ impl<'s> TypeExtractor<'s> {
     }
 
     /// `K` and `V` of `Record<K, V>` when `K` is `string` or `number`: the
-    /// type is `{ [key: K]: V }`.
+    /// type is `{ [key: K]: V }` — where `Record` is the builtin, which a
+    /// file that binds the name itself does not say.
     fn record_arguments(&self, reference: &TSTypeReference) -> Option<(String, String)> {
         let TSTypeName::IdentifierReference(name) = &reference.type_name else {
             return None;
         };
         let arguments = reference.type_arguments.as_ref()?;
-        if name.name != "Record" || arguments.params.len() != 2 {
+        if name.name != "Record" || arguments.params.len() != 2 || self.shadows_record.get() {
             return None;
         }
         let key = match &arguments.params[0] {
@@ -745,6 +773,24 @@ impl<'s> TypeExtractor<'s> {
             _ => return None,
         };
         Some((key.to_string(), self.extract_type_string(&arguments.params[1])))
+    }
+
+    /// `K` and `V` of an object type that is one index signature keyed by
+    /// `string` or `number`, `{ [key: K]: V }`: the type is `Record<K, V>`.
+    fn dictionary_arguments(&self, members: &[TSSignature]) -> Option<(&'static str, String)> {
+        let [TSSignature::TSIndexSignature(signature)] = members else {
+            return None;
+        };
+        let [parameter] = signature.parameters.as_slice() else {
+            return None;
+        };
+        let key = match &parameter.type_annotation.type_annotation {
+            TSType::TSStringKeyword(_) => "string",
+            TSType::TSNumberKeyword(_) => "number",
+            _ => return None,
+        };
+        (!self.shadows_record.get())
+            .then(|| (key, self.extract_type_string(&signature.type_annotation.type_annotation)))
     }
 
     /// A stable textual signature for the body of a non-object type alias:
@@ -957,10 +1003,6 @@ impl<'s> TypeExtractor<'s> {
             TSType::TSNullKeyword(_) => "null".to_string(),
             TSType::TSUndefinedKeyword(_) => "undefined".to_string(),
             TSType::TSTypeReference(type_ref) => {
-                // `Record<string, V>` is `{ [key: string]: V }`.
-                if let Some((key, value)) = self.record_arguments(type_ref) {
-                    return format!("{{ [index: {key}]: {value} }}");
-                }
                 let base = match &type_ref.type_name {
                     TSTypeName::IdentifierReference(ident) => ident.name.as_str().to_string(),
                     TSTypeName::QualifiedName(_) => {
@@ -1053,6 +1095,15 @@ impl<'s> TypeExtractor<'s> {
                 self.function_type_string(&func_type.params, Some(&func_type.return_type))
             }
             TSType::TSTypeLiteral(literal) => {
+                // `{ [key: string]: V }` is `Record<string, V>`
+                // (`consistent-indexed-object-style`). The reference is
+                // the spelling both take: its arguments are compared one
+                // by one, so dictionaries of different values stay as far
+                // apart as `Map`s of them, where the text of two object
+                // types is alike up to the name of the value.
+                if let Some((key, value)) = self.dictionary_arguments(&literal.members) {
+                    return format!("Record<{key}, {value}>");
+                }
                 // Render nested object types structurally (sorted members
                 // so property order never matters) instead of collapsing
                 // every one of them onto the same "object" token.
@@ -1806,6 +1857,61 @@ interface B<U, T> extends Box<T | U> { id: number; }
             members("type Pick2 = <T>(items: T[]) => T;"),
             [member("<type-body>", "<T>(items: T[]) => T")]
         );
+    }
+
+    #[test]
+    fn a_dictionary_as_a_member_is_compared_by_what_it_holds() {
+        // Both spellings are the reference, whose arguments are compared
+        // one by one: as two object types, dictionaries of users and of
+        // orders were alike up to one word.
+        let spelled = members("interface Config { data: { [key: string]: User } }");
+        assert_eq!(spelled, [member("data", "Record<string, User>")]);
+        assert_eq!(spelled, members("interface Config { data: Record<string, User> }"));
+        let similarity = crate::type_normalizer::calculate_type_similarity(
+            "Record<string, User>",
+            "Record<string, Order>",
+        );
+        assert!(similarity < 0.7, "got {similarity}");
+        // An object type with more than the index signature is no
+        // `Record`.
+        assert_eq!(
+            members("interface Config { data: { [key: string]: User; size: number } }"),
+            [member("data", "{ [index: string]: User; size: number }")]
+        );
+    }
+
+    #[test]
+    fn a_file_with_a_record_of_its_own_keeps_its_spellings() {
+        // `Record` is an array type here, not the dictionary.
+        let code = r"
+type Record<K, V> = V[];
+type Scores = Record<string, number>;
+interface Config { data: { [key: string]: number }; rows: Record<string, number> }
+";
+        let types = extract_types_from_code(code, "test.ts").unwrap();
+        let shape = |name: &str| -> Vec<(String, String)> {
+            types
+                .iter()
+                .find(|definition| definition.name == name)
+                .unwrap()
+                .properties
+                .iter()
+                .map(|property| (property.name.clone(), property.type_annotation.clone()))
+                .collect()
+        };
+        let pair = |name: &str, annotation: &str| (name.to_string(), annotation.to_string());
+        assert_eq!(shape("Scores"), [pair("<type-body>", "Record<string, number>")]);
+        assert_eq!(
+            shape("Config"),
+            [pair("data", "{ [index: string]: number }"), pair("rows", "Record<string, number>")]
+        );
+        // So does a file that imports the name.
+        let imported = extract_types_from_code(
+            "import { Record } from 'runtypes';\ntype Scores = Record<string, number>;",
+            "test.ts",
+        )
+        .unwrap();
+        assert_eq!(imported[0].properties[0].name, "<type-body>");
     }
 
     #[test]

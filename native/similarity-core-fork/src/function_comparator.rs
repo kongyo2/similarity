@@ -50,6 +50,11 @@ impl View {
         }
     }
 
+    /// The size the token cutoff is measured on: the nodes of the tree.
+    fn token_count(&self) -> u32 {
+        u32::try_from(self.prepared.len()).unwrap_or(u32::MAX)
+    }
+
     fn atoms(&self) -> &AtomSets {
         self.atoms.get_or_init(|| AtomSets::of(&self.tree))
     }
@@ -88,9 +93,10 @@ impl<'a> ComparableFunction<'a> {
         })
     }
 
-    /// The function as its loops: the second view, or the only one.
-    fn loops(&self) -> &View {
-        self.with_loops.as_ref().unwrap_or(&self.view)
+    /// The views the function is compared in: its canonical tree, and
+    /// the one that keeps its loops where it has one.
+    fn views(&self) -> impl Iterator<Item = &View> {
+        std::iter::once(&self.view).chain(&self.with_loops)
     }
 
     /// Whether the function visibly hands its callers a promise without
@@ -127,6 +133,9 @@ pub fn compare_functions(
 /// The similarity of two functions prepared by `symbols`: that of their
 /// canonical trees, or — where one of them fills an array in a loop — that
 /// of the trees with such loops left as loops, when those are closer.
+/// Either function may keep its loops next to the other one's calls: one
+/// of two loops may be a call in the other function already, while its
+/// other loop is none in this one.
 fn score_pair(
     left: &ComparableFunction,
     right: &ComparableFunction,
@@ -134,19 +143,18 @@ fn score_pair(
     options: &TSEDOptions,
     threshold: f64,
 ) -> f64 {
-    let similarity = score_views(left, &left.view, right, &right.view, symbols, options, threshold);
-    if left.with_loops.is_none() && right.with_loops.is_none() {
-        return similarity;
+    // A view below the token cutoff is not compared: the cutoff holds for
+    // the trees that are scored, whichever view let the function in.
+    let fits =
+        |view: &&View| options.min_tokens.is_none_or(|minimum| view.token_count() >= minimum);
+    let mut similarity = 0.0f64;
+    for left_view in left.views().filter(fits) {
+        for right_view in right.views().filter(fits) {
+            similarity = similarity
+                .max(score_views(left, left_view, right, right_view, symbols, options, threshold));
+        }
     }
-    similarity.max(score_views(
-        left,
-        left.loops(),
-        right,
-        right.loops(),
-        symbols,
-        options,
-        threshold,
-    ))
+    similarity
 }
 
 /// The similarity of one view of each of two functions.
@@ -463,11 +471,12 @@ pub fn find_similar_function_pairs(
             else {
                 continue;
             };
-            // The token gate is measured on the tree that gets compared,
-            // so the gate and the score agree.
+            // The token gate is measured on the trees that get compared,
+            // so the gate and the score agree: a function is in when one
+            // of its views is large enough, and only such views are
+            // scored (see `score_pair`).
             if let Some(min_tokens) = options.min_tokens {
-                let tree_size = u32::try_from(function.view.prepared.len()).unwrap_or(u32::MAX);
-                if tree_size < min_tokens {
+                if !function.views().any(|view| view.token_count() >= min_tokens) {
                     continue;
                 }
             }

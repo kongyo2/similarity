@@ -303,8 +303,10 @@ fn small_integer(expr: &Expression) -> Option<i32> {
 ///     comparison and the truthiness test as one.)
 ///   * `.indexOf(value)` against "not found": `=== -1`, `== -1`, `< 0`
 ///     say the value is absent; `!== -1`, `!= -1`, `>= 0`, `> -1` say it
-///     is there. (`prefer-includes`; the two disagree on `NaN` alone,
-///     which `indexOf` never finds.)
+///     is there. (`prefer-includes`. The two disagree on `NaN`, which
+///     `indexOf` never finds, and on `undefined` in an array with holes,
+///     which `indexOf` skips: what the lint rule accepts is accepted
+///     here, since neither the value nor the array is known.)
 ///
 /// The literal may stand on either side.
 pub(super) fn classify_predicate<'a, 'b>(

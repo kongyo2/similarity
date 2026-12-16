@@ -118,7 +118,17 @@ pub(super) fn rewrite_index_loop(node: &Rc<TreeNode>) -> Option<Rc<TreeNode>> {
     }
 
     // The element has no name: the index takes its place wherever it
-    // reads the element, which must be all it does.
+    // reads the element, which must be all it does — and it must do that:
+    // a loop that never reads the element counts, and what it counts is
+    // not what `for…of` yields for a string or a list that is no iterable.
+    // The body may not write into the list either (`xs[0] = 9; use(xs[i])`
+    // reads what was written, where the loop variable holds the element
+    // from before).
+    let reads_the_element =
+        body.children.iter().any(|stmt| tree_mentions_identifier(stmt, &index_label));
+    if !reads_the_element || body.children.iter().any(|stmt| writes_into(stmt, iterated)) {
+        return None;
+    }
     let element = leaf(&index_label, "Identifier");
     let statements: Option<Vec<Rc<TreeNode>>> = body
         .children
@@ -126,6 +136,31 @@ pub(super) fn rewrite_index_loop(node: &Rc<TreeNode>) -> Option<Rc<TreeNode>> {
         .map(|stmt| element_reads_replaced(stmt, &is_element_read, &index_label, &element))
         .collect();
     Some(for_of("ConstDeclaration", leaf(&index_label, "BindingIdentifier"), statements?))
+}
+
+/// Whether `node` assigns to `list` or to a slot or property of it:
+/// `xs = ys`, `xs[0] = v`, `xs.length = 0`, `delete xs[0]`, also as one
+/// target of a destructuring or as the head of a loop.
+fn writes_into(node: &TreeNode, list: &TreeNode) -> bool {
+    let is_part = |target: &Rc<TreeNode>| {
+        target.structurally_equals(list)
+            || (matches!(target.label.as_str(), "." | "[]")
+                && target.children.first().is_some_and(|object| object.structurally_equals(list)))
+    };
+    let written = match node.kind {
+        "AssignmentExpression"
+        | "UpdateExpression"
+        | "AssignmentPattern"
+        | "ForOfStatement"
+        | "ForInStatement" => node.children.first().is_some_and(is_part),
+        "UnaryExpression" if node.label == "Delete" => node.children.first().is_some_and(is_part),
+        "ArrayAssignmentTarget"
+        | "ObjectAssignmentTarget"
+        | "AssignmentTargetProperty"
+        | "RestElement" => node.children.iter().any(is_part),
+        _ => false,
+    };
+    written || node.children.iter().any(|child| writes_into(child, list))
 }
 
 /// `node` with every read of the iterated element (`xs[i]`, as told by
@@ -865,6 +900,14 @@ fn runs_later(node: &TreeNode) -> bool {
     )
 }
 
+/// Whether a function or class in `node` mentions the variable `label`.
+fn captures(node: &TreeNode, label: &str) -> bool {
+    if runs_later(node) {
+        return tree_mentions_identifier(node, label);
+    }
+    node.children.iter().any(|child| captures(child, label))
+}
+
 /// Whether the one use of `label` in `node` is evaluated when `node` is,
 /// and once: not inside a function, which runs later, nor inside a loop.
 fn use_is_evaluated_in_place(node: &TreeNode, label: &str) -> bool {
@@ -905,7 +948,16 @@ fn use_is_evaluated_in_place(node: &TreeNode, label: &str) -> bool {
 ///     call), used where the statement that holds it is evaluated — not
 ///     in a loop or a function of that statement — and not after that
 ///     statement assigns to one of the locals.
-pub(super) fn inline_single_use_constants(nodes: &mut Vec<Rc<TreeNode>>) {
+///
+/// A value that reads a local which a nested function assigns to stays
+/// where it is unless the using statement calls nothing: `const y = x + 1;
+/// return (bump(), y);` is not `return (bump(), x + 1);` when `bump` steps
+/// `x`.
+pub(super) fn inline_single_use_constants(nodes: &mut Vec<Rc<TreeNode>>, cx: &ConversionContext) {
+    fn reads_what_a_call_may_change(value: &TreeNode, cx: &ConversionContext) -> bool {
+        (value.kind == "Identifier" && cx.closure_writes(&value.label))
+            || value.children.iter().any(|child| reads_what_a_call_may_change(child, cx))
+    }
     let movable = |value: &TreeNode| node_is_pure_chain(value) || node_reads_locals_only(value);
     let mut index = 0;
     while index < nodes.len() {
@@ -943,7 +995,11 @@ pub(super) fn inline_single_use_constants(nodes: &mut Vec<Rc<TreeNode>>) {
         let user = &nodes[index + 1 + use_offset];
         let use_is_safe = node_is_pure_chain(init)
             || (use_is_evaluated_in_place(user, &label) && !node_writes_operand_of(user, init));
-        if !gap_is_pure || !use_is_safe {
+        // A local that a nested function assigns to may change under any
+        // call the using statement makes before it reads the value.
+        let outlasts_calls =
+            !reads_what_a_call_may_change(init, cx) || node_is_reorderable_init(user);
+        if !gap_is_pure || !use_is_safe || !outlasts_calls {
             index += 1;
             continue;
         }
@@ -1206,7 +1262,11 @@ fn spelled_out_boolean(
 }
 
 /// `if (c) { x = true; } else { x = false; }` ⇔ `x = c;` (as a boolean).
-fn rewrite_boolean_assignment(node: &Rc<TreeNode>) -> Option<Rc<TreeNode>> {
+///
+/// An assignment finds the object it writes to before it evaluates the
+/// value, the `if` after its test: for `state.current.flag`, a test that
+/// can replace `state.current` makes the two write to different objects.
+fn rewrite_boolean_assignment(node: &Rc<TreeNode>, cx: &ConversionContext) -> Option<Rc<TreeNode>> {
     if node.kind != "IfStatement" || node.children.len() != 3 {
         return None;
     }
@@ -1230,6 +1290,15 @@ fn rewrite_boolean_assignment(node: &Rc<TreeNode>) -> Option<Rc<TreeNode>> {
     let (target, when_true) = assignment_of(&node.children[1])?;
     let (other_target, otherwise) = assignment_of(&node.children[2])?;
     if !target.structurally_equals(&other_target) || !node_is_pure_chain(&target) {
+        return None;
+    }
+    let holder_is_found_alike = match target.children.first() {
+        Some(holder) if holder.kind != "ThisExpression" => {
+            value_outlasts(holder, [&node.children[0]], cx)
+        }
+        _ => true,
+    };
+    if !holder_is_found_alike {
         return None;
     }
     let value = spelled_out_boolean(&node.children[0], when_true, otherwise)?;
@@ -1481,9 +1550,13 @@ fn rewrite_counting_while(nodes: &mut Vec<Rc<TreeNode>>) {
         normalize_control_flow(&mut body, Fallthrough::Continue);
         let mut for_node = make_node("ForStatement", "ForStatement");
         for_node.source_span = nodes[index].source_span;
-        // `let i = 0;` right before the loop is its initializer.
+        // `let i = 0;` right before the loop is its initializer — unless
+        // a function made in the loop holds on to the variable: the
+        // `while` has one `i` for all of them, `for (let i …)` one per
+        // pass.
         let declares_variable = |statement: &TreeNode| matches!(single_declarator(statement), Some((binding, Some(_))) if binding.label == variable);
-        let absorbed = index > 0 && declares_variable(&nodes[index - 1]);
+        let captured = body.iter().chain([&test, &step]).any(|part| captures(part, &variable));
+        let absorbed = index > 0 && declares_variable(&nodes[index - 1]) && !captured;
         if absorbed {
             for_node.add_child(Rc::clone(&nodes[index - 1]));
         }
@@ -1619,12 +1692,12 @@ pub(super) fn normalize_statement_nodes(
         if let Some(rewritten) = merge_equal_arms(slot) {
             *slot = rewritten;
         }
-        if let Some(rewritten) = rewrite_boolean_assignment(slot) {
+        if let Some(rewritten) = rewrite_boolean_assignment(slot, cx) {
             *slot = rewritten;
         }
     }
     merge_split_declarations(nodes, cx);
-    inline_single_use_constants(nodes);
+    inline_single_use_constants(nodes, cx);
     let mut index = 0;
     while index + 1 < nodes.len() {
         let method_call = rewrite_push_loop(&nodes[index], &nodes[index + 1]);

@@ -50,7 +50,12 @@ Scores are v0.9.0 → v0.10.0 for the corpus pair named.
   computation over locals reads the same extracted into a variable and
   in place (0.553 → 0.972, 0.068 → 1.000; XF-P69, XF-P70). A call moved
   past another call is another order of effects, not an inlined variable
-  (XF-N55).
+  (XF-N55), and a value that reads a variable some nested function
+  assigns to stays where it is next to a call. A `var` is the `let` or
+  `const` it could be unless a `let` could not stand for it: read above
+  its declaration, declared twice, or declared in a loop and held by a
+  function (one variable for all passes, not one each). A `using`
+  declaration is never a `let` with two assignments.
 - **Functions — statements written as expressions**: `ready && start()`
   is `if (ready) start()`, a ternary of two calls in statement position
   is the `if`/`else`, and `x ||= v`, `x = x || v` and `if (!x) x = v` are
@@ -68,20 +73,24 @@ Scores are v0.9.0 → v0.10.0 for the corpus pair named.
   1.000 (now 0.184; XF-N57). A `function` callback that uses its own
   `this` or `arguments` is left as the call it is.
 - **Functions — loops**: `for (init; test; step)` is the `while` that
-  steps its own counter, `do { … } while (c)` is `while (true)` that
-  checks last, and an index that does nothing but read the element —
+  steps its own counter (a counter that a function made in the loop
+  holds on to stays declared outside it), `do { … } while (c)` is
+  `while (true)` that checks last, and an index that does nothing but read the element —
   `use(xs[i])`, with no `const x = xs[i]` — is the loop over the elements
   (0.153, 0.488 and 0.181 → 1.000; XF-P75, XF-P76, XF-P88). A `while` may
   not run its body at all, and writing `xs[i]` needs the index (XF-N58,
   XF-N67). So does a function made in the loop: `() => xs[i]` reads what
-  the array holds when it is called.
+  the array holds when it is called. A loop that never reads the element
+  only counts, and one that writes into the list (`xs[0] = 9`) reads
+  what it wrote: both keep their index.
 - **Functions — predicates**: `xs.length > 0`, `xs.length !== 0` and
   `xs.length` in a test are one question, as are `=== 0` and
   `!xs.length`, for `.size` too (0.035 → 1.000; XF-P77) — and
   `xs.length > 1` is another one, which v0.9.0 took for the same up to a
   literal (0.969 → 0.141; XF-N59). `xs.indexOf(x) !== -1` is
   `xs.includes(x)`, the two percent-decoders of nest (0.637 → 1.000;
-  XF-P72), `indexOf(x) > 0` is not (XF-N60). `typeof x === "undefined"`
+  XF-P72) — up to `NaN` and to `undefined` in an array with holes, as
+  for the lint rule that rewrites one into the other —, `indexOf(x) > 0` is not (XF-N60). `typeof x === "undefined"`
   is `x === undefined` for a value the function declares, not for a
   global, where it asks whether the name exists (0.750 → 1.000; XF-P78,
   XF-N61). `limit > n` is `n < limit` (0.690 → 1.000; XF-P79), and
@@ -93,8 +102,9 @@ Scores are v0.9.0 → v0.10.0 for the corpus pair named.
   in the tree and scored 0.947. The operation with its operands the other
   way round counts as one the other function lacks (0.703; XF-N63,
   XF-N62).
-- **Functions — builtins under two names**: `Math.pow(a, b)` is `a ** b`,
-  `Number.parseInt` and `Number.parseFloat` are the globals, and
+- **Functions — builtins under two names**: `Math.pow(a, b)` is `a ** b`
+  (not for BigInt literals, where `Math.pow` throws), `Number.parseInt`
+  and `Number.parseFloat` are the globals where they are read, and
   `Object.prototype.hasOwnProperty.call(o, k)` — also through `{}` — is
   `Object.hasOwn(o, k)` (0.264 → 1.000; XF-P80).
 - **Functions — callbacks**: an anonymous `function` that uses neither
@@ -115,7 +125,9 @@ Scores are v0.9.0 → v0.10.0 for the corpus pair named.
   inner `else` answers the inner test alone (XF-N65, XF-N66).
 - **Functions — spellings**: `{ "accept": a }` is `{ accept: a }`,
   `return undefined` is `return`, `let x = undefined` is `let x` (0.720 →
-  1.000; XF-P87). `row["db_name"]` stays apart from `row.db_name`: the
+  1.000; XF-P87). `{ ["__proto__"]: p }` stays a property next to the
+  key that sets the prototype, and `var x = undefined` an assignment
+  next to `var x`. `row["db_name"]` stays apart from `row.db_name`: the
   brackets say the key is data, and twins that differ in such a key are
   reported like any that differ in a literal — typeorm's per-driver
   lookups (0.902 as before; XF-P84).
@@ -126,13 +138,18 @@ Scores are v0.9.0 → v0.10.0 for the corpus pair named.
   shared nothing with the original: a function and its copy that also
   logs scored 0.000–0.081. A function with such a loop keeps a second
   canonical tree in which the loop stays a loop, and a pair is scored on
-  whichever view brings the two closer (0.902 and 0.869; XF-P89, XF-P90).
+  whichever views bring the two closer — either function in either view,
+  since a loop of one may be a call in the other already (0.902 and
+  0.869; XF-P89, XF-P90). `minTokens` holds for each view that is scored.
   A copy whose loop stops early is still another function (XF-N68).
 - **Types — aliases of a shape**: `type Guard = (v: unknown) => boolean`
   is `interface Guard { (v: unknown): boolean }` — the type guard
   redux-toolkit declares three times — and a constructor type the
   construct signature; `Record<string, V>` is `{ [key: string]: V }`, as
-  a member's type and as the whole alias; `Base & { … }` is the
+  a member's type (both are the reference there, compared argument by
+  argument: dictionaries of users and of orders stay apart) and as the
+  whole alias — in a file that neither declares nor imports a `Record`
+  of its own; `Base & { … }` is the
   interface that extends `Base` (0.01–0.30 → 0.97–0.99; XT-P31 – XT-P33).
   A function type with type parameters of its own keeps its text, and so
   does an intersection whose object types declare one member twice
@@ -158,9 +175,9 @@ loop and `reduce`, `.then().catch()` and `try`/`await`, a loop over
   reports the same pairs at the same scores.
 - A second canonical tree is built only for a function in which a loop
   was rewritten to a method call.
-- Engine time over the nine codebases below, best of three runs: 18.4 s
-  on v0.9.0, 17.8 s on v0.10.0. typeorm, which is conditions inside
-  conditions, takes 5.4 s instead of 5.1 s; the others are level or
+- Engine time over the nine codebases below, best of five runs: 23.2 s
+  on v0.9.0, 21.9 s on v0.10.0. date-fns, which is thousands of small
+  functions, takes 0.47 s instead of 0.42 s; the others are level or
   faster.
 
 ### Internals
@@ -194,19 +211,19 @@ loop and `reduce`, `.then().catch()` and `try`/`await`, a loop over
 ### Real-world effect
 
 Default settings, pairs reported by v0.9.0 → v0.10.0 and the engine's
-time (best of three), on snapshots of 2026-12-16:
+time (best of five), on snapshots of 2026-12-16:
 
 | Target | functions | types | classes | overlap | time |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| date-fns core `src` (1,658 files) | 3,148 → 3,148 | 2,038 → 2,038 | 10 → 10 | 10,744 → 10,744 | 0.36 s → 0.35 s |
-| drizzle-orm `src` (448 files) | 3,457 → 3,461 | 1,001 → 1,001 | 185 → 185 | 15,170 → 15,170 | 3.6 s → 3.4 s |
-| redux-toolkit `src` (233 files) | 23 → 23 | 76 → 78 | 1 → 1 | 280 → 280 | 0.53 s → 0.38 s |
-| remeda `src` (579 files) | 26 → 26 | 44 → 44 | 0 → 0 | 94 → 94 | 0.23 s → 0.21 s |
-| vue core `packages` (449 files) | 45 → 45 | 21 → 21 | 0 → 0 | 813 → 813 | 1.0 s → 0.94 s |
-| nest `packages` (1,108 files) | 797 → 800 | 172 → 179 | 288 → 288 | 3,026 → 3,026 | 3.2 s → 3.2 s |
-| typeorm `src` (496 files) | 4,031 → 4,049 | 52 → 53 | 109 → 109 | 34,418 → 34,418 | 5.1 s → 5.4 s |
-| excalidraw `packages` (727 files) | 159 → 159 | 96 → 107 | 0 → 0 | 5,526 → 5,526 | 3.4 s → 3.3 s |
-| TanStack query `packages` (732 files) | 703 → 709 | 397 → 397 | 69 → 69 | 1,677 → 1,677 | 0.93 s → 0.74 s |
+| date-fns core `src` (1,658 files) | 3,148 → 3,148 | 2,038 → 2,038 | 10 → 10 | 10,744 → 10,744 | 0.42 s → 0.47 s |
+| drizzle-orm `src` (448 files) | 3,457 → 3,461 | 1,001 → 1,001 | 185 → 185 | 15,170 → 15,170 | 4.3 s → 3.9 s |
+| redux-toolkit `src` (233 files) | 23 → 23 | 76 → 78 | 1 → 1 | 280 → 280 | 0.65 s → 0.48 s |
+| remeda `src` (579 files) | 26 → 26 | 44 → 44 | 0 → 0 | 94 → 94 | 0.30 s → 0.28 s |
+| vue core `packages` (449 files) | 45 → 45 | 21 → 21 | 0 → 0 | 813 → 813 | 1.4 s → 1.3 s |
+| nest `packages` (1,108 files) | 797 → 800 | 172 → 179 | 288 → 288 | 3,026 → 3,026 | 4.1 s → 3.9 s |
+| typeorm `src` (496 files) | 4,031 → 4,049 | 52 → 53 | 109 → 109 | 34,418 → 34,418 | 6.7 s → 6.6 s |
+| excalidraw `packages` (727 files) | 159 → 159 | 96 → 107 | 0 → 0 | 5,526 → 5,526 | 4.2 s → 4.1 s |
+| TanStack query `packages` (732 files) | 703 → 709 | 397 → 397 | 69 → 69 | 1,677 → 1,677 | 1.1 s → 0.89 s |
 
 - **New function pairs** (43): nest's `safeDecode` and `decodeSegment`,
   one written with `indexOf`, one with `includes` (1.000), its three

@@ -113,6 +113,7 @@ impl<'s> ClassExtractor<'s> {
     /// class declarations, and class expressions bound to a name.
     #[must_use]
     pub fn extract_classes(&self, program: &Program) -> Vec<ClassDefinition> {
+        self.types.enter(program);
         let mut classes = Vec::new();
         for statement in &program.body {
             self.extract_classes_from_statement(statement, &mut classes, "", false);

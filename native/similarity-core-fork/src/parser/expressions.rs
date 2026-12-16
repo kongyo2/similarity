@@ -995,7 +995,7 @@ fn convert_expression(expr: &Expression, cx: &ConversionContext) -> Option<Rc<Tr
     }
 }
 
-/// `object.property` / `object?.property`.
+/// `object.property` / `object?.property`, read.
 pub(super) fn static_member_node(
     mem: &StaticMemberExpression,
     cx: &ConversionContext,
@@ -1007,6 +1007,16 @@ pub(super) fn static_member_node(
             return leaf(name, "Identifier");
         }
     }
+    static_member_target_node(mem, cx)
+}
+
+/// `object.property` as written. This is also the target of an assignment
+/// or update: `Number.parseInt = f` sets a property of `Number`, where
+/// `parseInt = f` sets the global.
+pub(super) fn static_member_target_node(
+    mem: &StaticMemberExpression,
+    cx: &ConversionContext,
+) -> Rc<TreeNode> {
     let mut node = make_node(if mem.optional { "?." } else { "." }, "StaticMemberExpression");
     if let Some(obj_node) = expression_to_tree_node(&mem.object, cx) {
         node.add_child(obj_node);
@@ -1159,6 +1169,13 @@ fn lower_builtin_call(call: &CallExpression, cx: &ConversionContext) -> Option<R
     match callee.property.name.as_str() {
         "pow" if is_global(&callee.object, "Math", cx) => {
             let arguments = plain_arguments(2)?;
+            // `Math.pow(2n, 3n)` throws where `2n ** 3n` is `8n`.
+            let is_bigint = |argument: &&Expression| {
+                matches!(strip_parentheses(argument), Expression::BigIntLiteral(_))
+            };
+            if arguments.iter().any(is_bigint) {
+                return None;
+            }
             let mut node = make_node("Exponential", "BinaryExpression");
             node.add_child(expression_to_tree_node(arguments[0], cx)?);
             node.add_child(expression_to_tree_node(arguments[1], cx)?);
@@ -1274,18 +1291,19 @@ pub(super) fn object_property_to_tree_node(
 /// time. `{ [id]: value }` reads the variable `id` for its key and
 /// `{ id: value }` does not, yet both keys convert to an identifier named
 /// `id`; the label keeps the two members apart. A literal in brackets
-/// (`{ ["id"]: value }`) is the static key it spells.
+/// (`{ ["id"]: value }`) is the static key it spells — but for
+/// `{ ["__proto__"]: value }`, a property of that name, where the plain
+/// key sets the prototype.
 pub(super) fn member_label(
     static_label: &'static str,
     key: &PropertyKey,
     computed: bool,
 ) -> &'static str {
-    let is_literal_key = matches!(
-        key,
-        PropertyKey::StringLiteral(_)
-            | PropertyKey::NumericLiteral(_)
-            | PropertyKey::BigIntLiteral(_)
-    );
+    let is_literal_key = match key {
+        PropertyKey::StringLiteral(text) => text.value != "__proto__",
+        PropertyKey::NumericLiteral(_) | PropertyKey::BigIntLiteral(_) => true,
+        _ => false,
+    };
     if computed && !is_literal_key {
         "ComputedProperty"
     } else {
@@ -1329,7 +1347,7 @@ pub(super) fn assignment_target_to_tree_node(
         AssignmentTarget::ObjectAssignmentTarget(object) => {
             object_assignment_target_node(object, cx)
         }
-        AssignmentTarget::StaticMemberExpression(mem) => static_member_node(mem, cx),
+        AssignmentTarget::StaticMemberExpression(mem) => static_member_target_node(mem, cx),
         AssignmentTarget::ComputedMemberExpression(mem) => element_access_node(mem, cx),
         AssignmentTarget::PrivateFieldExpression(mem) => private_field_node(mem, cx),
         _ => leaf("AssignmentTarget", "AssignmentTarget"),
@@ -1449,7 +1467,7 @@ pub(super) fn simple_assignment_target_to_tree_node(
         SimpleAssignmentTarget::AssignmentTargetIdentifier(ident) => {
             leaf(&cx.identifier_label(ident.span, &ident.name), "Identifier")
         }
-        SimpleAssignmentTarget::StaticMemberExpression(mem) => static_member_node(mem, cx),
+        SimpleAssignmentTarget::StaticMemberExpression(mem) => static_member_target_node(mem, cx),
         SimpleAssignmentTarget::ComputedMemberExpression(mem) => element_access_node(mem, cx),
         SimpleAssignmentTarget::PrivateFieldExpression(mem) => private_field_node(mem, cx),
         _ => leaf("SimpleAssignmentTarget", "SimpleAssignmentTarget"),

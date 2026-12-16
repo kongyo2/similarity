@@ -1,8 +1,8 @@
 //! Alpha-renaming: canonical names for the symbols a fragment declares.
 
-use oxc_ast::ast::Program;
+use oxc_ast::ast::{Expression, Program};
 use oxc_ast::AstKind;
-use oxc_semantic::SemanticBuilder;
+use oxc_semantic::{AstNodes, NodeId, Scoping, SemanticBuilder, SymbolFlags, SymbolId};
 use oxc_span::GetSpan;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -21,8 +21,12 @@ pub(super) struct FragmentSymbols {
     /// constant whatever keyword declared it.
     pub(super) writes: HashMap<Rc<str>, u32>,
     /// The canonical names of the symbols that a function nested in their
-    /// scope assigns to: a call can change them, whatever it calls.
+    /// scope assigns to: a call can change them, whatever it calls. The
+    /// callback of a `forEach` is no such function.
     pub(super) written_by_closures: HashSet<Rc<str>>,
+    /// The canonical names of the `var`s that do what a `let` in their
+    /// place would not (see [`shows_function_scope`]).
+    pub(super) function_scoped: HashSet<Rc<str>>,
 }
 
 /// Alpha-renaming map: every symbol *declared inside* the parsed fragment
@@ -61,8 +65,12 @@ pub(super) fn build_rename_map(program: &Program, aliases: &[(String, String)]) 
     let mut map = RenameMap::new();
     let mut writes = HashMap::new();
     let mut written_by_closures = HashSet::new();
+    let mut function_scoped = HashSet::new();
     for (ordinal, symbol_id) in symbols.into_iter().enumerate() {
         let canonical: Rc<str> = Rc::from(format!("§{ordinal}"));
+        if shows_function_scope(scoping, nodes, symbol_id) {
+            function_scoped.insert(Rc::clone(&canonical));
+        }
         let home = scoping.symbol_scope_id(symbol_id);
         let mut write_count = 0u32;
         for reference in scoping.get_resolved_references(symbol_id) {
@@ -77,11 +85,10 @@ pub(super) fn build_rename_map(program: &Program, aliases: &[(String, String)]) 
                 .scope_ancestors(reference.scope_id())
                 .take_while(|&scope| scope != home)
                 .any(|scope| {
-                    scoping.scope_flags(scope).is_function()
-                        || matches!(
-                            nodes.get_node(scoping.get_node_id(scope)).kind(),
-                            AstKind::Class(_)
-                        )
+                    let holder = scoping.get_node_id(scope);
+                    matches!(nodes.kind(holder), AstKind::Class(_))
+                        || (scoping.scope_flags(scope).is_function()
+                            && !is_for_each_callback(nodes, holder))
                 });
             if deferred {
                 written_by_closures.insert(Rc::clone(&canonical));
@@ -122,7 +129,80 @@ pub(super) fn build_rename_map(program: &Program, aliases: &[(String, String)]) 
             }
         }
     }
-    FragmentSymbols { renames: map, writes, written_by_closures }
+    FragmentSymbols { renames: map, writes, written_by_closures, function_scoped }
+}
+
+/// Whether the symbol is a `var` that does what a `let` in its place would
+/// not, so that the keyword is no matter of style (`no-var` leaves these
+/// alone as well):
+///
+///   * it is declared more than once, or names a parameter again;
+///   * it is mentioned above its declaration, where a `let` does not exist
+///     yet;
+///   * it is declared in a loop — the loop has one `var` for all its
+///     passes, and a `let` for each — and either a function holds on to
+///     it, or it has no initializer and so keeps the value of the pass
+///     before.
+///
+/// A `var` used below the block that declares it needs no rule: next to a
+/// `let`, that use names another variable.
+fn shows_function_scope(scoping: &Scoping, nodes: &AstNodes, symbol_id: SymbolId) -> bool {
+    if !scoping.symbol_flags(symbol_id).contains(SymbolFlags::FunctionScopedVariable) {
+        return false;
+    }
+    if !scoping.symbol_redeclarations(symbol_id).is_empty() {
+        return true;
+    }
+    // A parameter is function-scoped as well, and no `var`.
+    let declaration = scoping.symbol_declaration(symbol_id);
+    let AstKind::VariableDeclarator(declarator) = nodes.kind(declaration) else {
+        return false;
+    };
+    let declared = scoping.symbol_span(symbol_id);
+    let home = scoping.symbol_scope_id(symbol_id);
+    let mut captured = false;
+    for reference in scoping.get_resolved_references(symbol_id) {
+        if nodes.kind(reference.node_id()).span().start < declared.start {
+            return true;
+        }
+        captured |= scoping
+            .scope_ancestors(reference.scope_id())
+            .take_while(|&scope| scope != home)
+            .any(|scope| scoping.scope_flags(scope).is_function());
+    }
+    let mut enclosing = nodes.ancestor_kinds(declaration).take_while(|kind| {
+        !matches!(kind, AstKind::Function(_) | AstKind::ArrowFunctionExpression(_))
+    });
+    // The head of `for (var x of xs)` assigns on every pass.
+    let assigned_each_pass = declarator.init.is_some()
+        || matches!(
+            enclosing.clone().nth(1),
+            Some(AstKind::ForInStatement(_) | AstKind::ForOfStatement(_))
+        );
+    let in_a_loop = enclosing.any(|kind| {
+        matches!(
+            kind,
+            AstKind::ForStatement(_)
+                | AstKind::ForInStatement(_)
+                | AstKind::ForOfStatement(_)
+                | AstKind::WhileStatement(_)
+                | AstKind::DoWhileStatement(_)
+        )
+    });
+    in_a_loop && (captured || !assigned_each_pass)
+}
+
+/// Whether the function at `function` is the callback of a `forEach`
+/// call: it runs while that call does and never after it, like the body
+/// of the loop the call is shown as.
+fn is_for_each_callback(nodes: &AstNodes, function: NodeId) -> bool {
+    let AstKind::CallExpression(call) = nodes.parent_kind(function) else {
+        return false;
+    };
+    matches!(
+        &call.callee,
+        Expression::StaticMemberExpression(member) if member.property.name == "forEach"
+    )
 }
 
 /// Rebuild the tree, renumbering every `§N` token (in identifier-carrying
