@@ -8,7 +8,6 @@ export default tseslint.config(
       "dist/**",
       "coverage/**",
       "node_modules/**",
-      "tests/fixtures/**",
       "*.tgz",
     ],
   },
