@@ -131,6 +131,7 @@ impl LineIndex {
 
     /// Number of lines in the text (a trailing newline starts a last,
     /// empty line).
+    #[cfg(test)]
     #[must_use]
     pub fn line_count(&self) -> usize {
         self.line_starts.len()

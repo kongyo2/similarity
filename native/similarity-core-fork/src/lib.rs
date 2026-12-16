@@ -14,73 +14,37 @@
 //! * `class_extractor`/`class_comparator` — class mode
 //! * `subtree_fingerprint`/`overlap_detector` — overlap mode
 
-pub mod apted;
-pub mod class_comparator;
-pub mod class_extractor;
-pub mod declarations;
+mod apted;
+mod class_comparator;
+mod class_extractor;
+mod declarations;
 mod function_atoms;
-pub mod function_comparator;
-pub mod function_extractor;
+mod function_comparator;
+mod function_extractor;
 mod function_fragment;
 mod ignore_directive;
 mod module_scope;
-pub mod overlap_detector;
-pub mod parser;
-pub mod source;
-pub mod subtree_fingerprint;
+mod overlap_detector;
+mod parser;
+mod source;
+mod subtree_fingerprint;
 mod text;
-pub mod tree;
-pub mod tsed;
-pub mod type_comparator;
-pub mod type_extractor;
-pub mod type_normalizer;
+mod tree;
+mod tsed;
+mod type_comparator;
+mod type_extractor;
+mod type_normalizer;
 
-pub use apted::{compute_edit_distance, APTEDOptions};
-pub use function_comparator::{
-    compare_functions, find_similar_function_pairs, find_similar_functions_across_files,
-    find_similar_functions_in_file, find_similar_functions_in_files, FunctionSource, PairScope,
-    SimilarFunctionPair, SimilarityResult, SkippedFile,
-};
-pub use function_extractor::{
-    extract_functions, extract_functions_from_program, FunctionDefinition, FunctionType, SourceForm,
-};
-pub use parser::{parse_and_convert_to_tree, parse_and_convert_to_tree_canonical};
-pub use tree::TreeNode;
-pub use tsed::{calculate_tsed, calculate_tsed_from_code, TSEDOptions};
-
-// Type-related exports
-pub use type_comparator::{
-    compare_types, find_similar_types, MatchedProperty, SimilarTypePair, TypeComparisonOptions,
-    TypeComparisonResult, TypeDifferences, TypeMismatch,
-};
-pub use type_extractor::{
-    extract_type_literals_from_code, extract_types_from_code, PropertyDefinition, TypeDefinition,
-    TypeExtractor, TypeKind, TypeLiteralContext, TypeLiteralDefinition,
-};
-pub use type_normalizer::{
-    calculate_property_similarity, calculate_type_similarity, find_property_matches,
-    normalize_type, NormalizationOptions, NormalizedType, PropertyMatch,
-};
-
-// Subtree fingerprint / overlap exports
-pub use overlap_detector::{
-    find_function_overlaps, find_overlaps, find_overlaps_across_files, PartialOverlapWithFiles,
-};
-pub use subtree_fingerprint::{
-    detect_partial_overlaps, IndexedFunction, OverlapOptions, PartialOverlap, SubtreeFingerprint,
-    Window,
-};
-
-// Class-related exports
-pub use class_comparator::{
-    compare_classes, find_similar_classes, normalize_class, ClassComparisonResult,
-    ClassDifferences, MethodMismatch, NormalizedClass, PropertyMismatch, SimilarClassPair,
-};
-pub use class_extractor::{
-    extract_classes_from_code, ClassDefinition, ClassExtractor, ClassMethod, ClassProperty,
-    MethodKind,
-};
-
-// Single-parse extraction and source checks
+// What the entry point uses, and nothing else: with the modules private,
+// the compiler reports a function nothing reaches as dead code.
+pub use class_comparator::find_similar_classes;
+pub use class_extractor::ClassDefinition;
 pub use declarations::{extract_declarations, DeclarationKinds, FileDeclarations};
-pub use source::{check_source, LineIndex};
+pub use function_comparator::{find_similar_function_pairs, FunctionSource, PairScope};
+pub use function_extractor::FunctionDefinition;
+pub use overlap_detector::find_overlaps;
+pub use source::check_source;
+pub use subtree_fingerprint::OverlapOptions;
+pub use tsed::TSEDOptions;
+pub use type_comparator::{find_similar_types, TypeComparisonOptions};
+pub use type_extractor::{TypeDefinition, TypeKind};

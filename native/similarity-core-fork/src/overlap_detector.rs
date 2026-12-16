@@ -12,7 +12,9 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use crate::function_comparator::{FunctionSource, PairScope};
-use crate::function_extractor::{extract_functions, FunctionDefinition};
+#[cfg(test)]
+use crate::function_extractor::extract_functions;
+use crate::function_extractor::FunctionDefinition;
 use crate::function_fragment::standalone_source;
 use crate::parser::parse_and_convert_to_tree;
 use crate::source::LineIndex;
@@ -34,6 +36,7 @@ pub struct PartialOverlapWithFiles {
 
 /// Detect overlapping fragments between the functions of two source texts.
 /// A text that cannot be analyzed contributes no functions.
+#[cfg(test)]
 #[must_use]
 pub fn find_function_overlaps(
     source_code: &str,
@@ -52,6 +55,7 @@ pub fn find_function_overlaps(
 
 /// [`find_overlaps`] over `(path, source text)` pairs: the functions are
 /// extracted first, and a file that cannot be analyzed contributes none.
+#[cfg(test)]
 #[must_use]
 pub fn find_overlaps_across_files(
     files: &[(String, String)],

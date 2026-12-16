@@ -331,7 +331,6 @@ fn type_pairs(
                 name: literal.name.clone(),
                 kind: TypeKind::TypeLiteral,
                 properties: literal.properties.clone(),
-                generics: Vec::new(),
                 extends: Vec::new(),
                 start_line: literal.start_line,
                 end_line: literal.end_line,

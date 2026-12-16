@@ -2,10 +2,51 @@
 //! canonicalizations.
 
 use oxc_ast::ast::{
-    BinaryOperator, CallExpression, Expression, LogicalOperator, Statement, UnaryOperator,
+    BinaryExpression, BinaryOperator, CallExpression, Class, Expression, Function,
+    IdentifierReference, LogicalOperator, MetaProperty, Statement, Super, ThisExpression,
+    UnaryOperator,
 };
+use oxc_ast_visit::{walk, Visit};
+use oxc_semantic::ScopeFlags;
 
 use super::{strip_parentheses, ConversionContext};
+
+/// Whether a `function` refers to what only a `function` has: its own
+/// `this`, `arguments`, `super` or `new.target`. Such a function is not
+/// the arrow, nor the loop body, it otherwise could be written as. What a
+/// nested `function` or class refers to is its own business; a nested
+/// arrow shares the receiver of the function around it.
+pub(super) fn function_uses_own_receiver(function: &Function) -> bool {
+    struct ReceiverProbe {
+        found: bool,
+    }
+    impl<'a> Visit<'a> for ReceiverProbe {
+        fn visit_this_expression(&mut self, _: &ThisExpression) {
+            self.found = true;
+        }
+        fn visit_super(&mut self, _: &Super) {
+            self.found = true;
+        }
+        fn visit_meta_property(&mut self, it: &MetaProperty<'a>) {
+            self.found |= it.meta.name == "new";
+        }
+        fn visit_identifier_reference(&mut self, it: &IdentifierReference<'a>) {
+            self.found |= it.name == "arguments";
+        }
+        fn visit_function(&mut self, _: &Function<'a>, _: ScopeFlags) {}
+        fn visit_class(&mut self, _: &Class<'a>) {}
+    }
+
+    if function.this_param.is_some() {
+        return true;
+    }
+    let mut probe = ReceiverProbe { found: false };
+    walk::walk_formal_parameters(&mut probe, &function.params);
+    if let Some(body) = &function.body {
+        walk::walk_function_body(&mut probe, body);
+    }
+    probe.found
+}
 
 /// Side-effect-free expressions the canonicalizations may duplicate or
 /// merge: literals, identifiers, `this`, and non-optional static member
@@ -81,10 +122,43 @@ pub(super) fn is_literal_operand(expr: &Expression, cx: &ConversionContext) -> b
     ) || is_undefined_expr(expr, cx)
 }
 
+/// The operand of `typeof <operand> === "undefined"` (any equality
+/// operator, either operand order) when the comparison is the same test as
+/// `<operand> === undefined`: always, but for an identifier that might not
+/// be declared — `typeof window === "undefined"` asks whether there is a
+/// `window` at all, and `window === undefined` would throw where there is
+/// none. An identifier the fragment declares is.
+pub(super) fn typeof_undefined_operand<'a, 'b>(
+    bin: &'b BinaryExpression<'a>,
+    cx: &ConversionContext,
+) -> Option<&'b Expression<'a>> {
+    let is_undefined_text = |expr: &Expression| matches!(strip_parentheses(expr), Expression::StringLiteral(text) if text.value == "undefined");
+    let side = if is_undefined_text(&bin.right) {
+        &bin.left
+    } else if is_undefined_text(&bin.left) {
+        &bin.right
+    } else {
+        return None;
+    };
+    let Expression::UnaryExpression(unary) = strip_parentheses(side) else {
+        return None;
+    };
+    if unary.operator != UnaryOperator::Typeof {
+        return None;
+    }
+    let operand = strip_parentheses(&unary.argument);
+    match operand {
+        Expression::Identifier(ident) if !cx.is_locally_bound(ident.span) => None,
+        _ => Some(operand),
+    }
+}
+
 /// `subject === null` / `subject === undefined` (or the `!==` forms when
 /// `expect_equal` is false), in either operand order, with a
 /// side-effect-free subject. Returns the subject and whether the literal
-/// side was `null` (vs `undefined`).
+/// side was `null` (vs `undefined`). `typeof subject === "undefined"`
+/// counts as the comparison with `undefined` it is (see
+/// [`typeof_undefined_operand`]).
 pub(super) fn strict_null_comparison<'a, 'b>(
     expr: &'b Expression<'a>,
     expect_equal: bool,
@@ -93,6 +167,14 @@ pub(super) fn strict_null_comparison<'a, 'b>(
     let Expression::BinaryExpression(bin) = strip_parentheses(expr) else {
         return None;
     };
+    if let Some(operand) = typeof_undefined_operand(bin, cx) {
+        let equal = match bin.operator {
+            BinaryOperator::StrictEquality | BinaryOperator::Equality => true,
+            BinaryOperator::StrictInequality | BinaryOperator::Inequality => false,
+            _ => return None,
+        };
+        return (equal == expect_equal && is_side_effect_free(operand)).then_some((operand, false));
+    }
     let wanted = if expect_equal {
         BinaryOperator::StrictEquality
     } else {
@@ -175,6 +257,115 @@ pub(super) fn classify_nullish_test<'a, 'b>(
         }
     }
     None
+}
+
+/// A comparison that asks a yes/no question some other expression answers
+/// directly.
+pub(super) enum Predicate<'a, 'b> {
+    /// `xs.length === 0`, `xs.length > 0`, `xs.size !== 0`, …: whether a
+    /// length is zero. The length itself answers by its truthiness.
+    Length(&'b Expression<'a>),
+    /// `xs.indexOf(x) !== -1`, `xs.indexOf(x) >= 0`, …: whether a search
+    /// finds its value — `xs.includes(x)`.
+    Includes { object: &'b Expression<'a>, value: &'b Expression<'a> },
+}
+
+/// How a comparison relates to the question it asks.
+pub(super) struct PredicateTest<'a, 'b> {
+    pub(super) predicate: Predicate<'a, 'b>,
+    /// Whether the comparison holds when the answer is *no*:
+    /// `xs.length === 0`, `xs.indexOf(x) === -1`.
+    pub(super) negated: bool,
+}
+
+/// A number literal, possibly negated: `0`, `1`, `-1`.
+fn small_integer(expr: &Expression) -> Option<i32> {
+    #[allow(clippy::cast_possible_truncation)]
+    let integer =
+        |value: f64| (value.fract() == 0.0 && value.abs() < 1000.0).then_some(value as i32);
+    match strip_parentheses(expr) {
+        Expression::NumericLiteral(number) => integer(number.value),
+        Expression::UnaryExpression(unary) if unary.operator == UnaryOperator::UnaryNegation => {
+            match strip_parentheses(&unary.argument) {
+                Expression::NumericLiteral(number) => integer(number.value).map(|value| -value),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Recognize the comparisons of [`Predicate`]:
+///
+///   * a `.length` or `.size` — never negative — against zero:
+///     `=== 0`, `== 0`, `< 1`, `<= 0` say it is zero; `!== 0`, `!= 0`,
+///     `> 0`, `>= 1` say it is not. (`explicit-length-check` treats the
+///     comparison and the truthiness test as one.)
+///   * `.indexOf(value)` against "not found": `=== -1`, `== -1`, `< 0`
+///     say the value is absent; `!== -1`, `!= -1`, `>= 0`, `> -1` say it
+///     is there. (`prefer-includes`. The two disagree on `NaN`, which
+///     `indexOf` never finds, and on `undefined` in an array with holes,
+///     which `indexOf` skips: what the lint rule accepts is accepted
+///     here, since neither the value nor the array is known.)
+///
+/// The literal may stand on either side.
+pub(super) fn classify_predicate<'a, 'b>(
+    expr: &'b Expression<'a>,
+) -> Option<PredicateTest<'a, 'b>> {
+    use BinaryOperator as Op;
+    let Expression::BinaryExpression(bin) = strip_parentheses(expr) else {
+        return None;
+    };
+    // Read the comparison as `subject <operator> literal`.
+    let (subject, operator, literal) = if let Some(literal) = small_integer(&bin.right) {
+        (strip_parentheses(&bin.left), bin.operator, literal)
+    } else {
+        let literal = small_integer(&bin.left)?;
+        let mirrored = match bin.operator {
+            Op::LessThan => Op::GreaterThan,
+            Op::LessEqualThan => Op::GreaterEqualThan,
+            Op::GreaterThan => Op::LessThan,
+            Op::GreaterEqualThan => Op::LessEqualThan,
+            other => other,
+        };
+        (strip_parentheses(&bin.right), mirrored, literal)
+    };
+
+    match subject {
+        Expression::StaticMemberExpression(member)
+            if !member.optional && matches!(member.property.name.as_str(), "length" | "size") =>
+        {
+            let negated = match (operator, literal) {
+                (Op::StrictEquality | Op::Equality | Op::LessEqualThan, 0) | (Op::LessThan, 1) => {
+                    true
+                }
+                (Op::StrictInequality | Op::Inequality | Op::GreaterThan, 0)
+                | (Op::GreaterEqualThan, 1) => false,
+                _ => return None,
+            };
+            Some(PredicateTest { predicate: Predicate::Length(subject), negated })
+        }
+        Expression::CallExpression(call) if !call.optional && call.arguments.len() == 1 => {
+            let Expression::StaticMemberExpression(callee) = strip_parentheses(&call.callee) else {
+                return None;
+            };
+            if callee.optional || callee.property.name.as_str() != "indexOf" {
+                return None;
+            }
+            let value = call.arguments[0].as_expression()?;
+            let negated = match (operator, literal) {
+                (Op::StrictEquality | Op::Equality, -1) | (Op::LessThan, 0) => true,
+                (Op::StrictInequality | Op::Inequality | Op::GreaterThan, -1)
+                | (Op::GreaterEqualThan, 0) => false,
+                _ => return None,
+            };
+            Some(PredicateTest {
+                predicate: Predicate::Includes { object: &callee.object, value },
+                negated,
+            })
+        }
+        _ => None,
+    }
 }
 
 /// The argument of a call to the `Boolean` global with a single plain

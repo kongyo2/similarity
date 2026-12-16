@@ -2,23 +2,26 @@
 //! statement into the statements it is equivalent to.
 
 use oxc_ast::ast::{
-    BinaryOperator, BindingPattern, ConditionalExpression, Expression, FormalParameters,
-    PropertyKey, Statement, SwitchStatement, UnaryOperator, VariableDeclaration,
+    AssignmentOperator, BindingPattern, ConditionalExpression, Expression, FormalParameters,
+    LogicalOperator, PropertyKey, Statement, SwitchStatement, UnaryOperator,
+    VariableDeclarationKind, VariableDeclarator,
 };
 use std::rc::Rc;
 
 use super::expressions::{
-    expression_to_tree_node, negated_expression_to_tree_node, test_expression_to_tree_node,
+    assignment_target_matches_expression, assignment_target_to_tree_node, boolean_literal_branches,
+    expression_to_tree_node, logical_assignment_node, negated_test_to_tree_node,
+    test_expression_to_tree_node,
 };
 use super::patterns::binding_pattern_to_tree_node;
-use super::peephole::normalize_statement_nodes;
+use super::peephole::{negate_test_node, negation_weight, normalize_statement_nodes, Fallthrough};
 use super::predicates::{
-    classify_nullish_test, is_side_effect_free, pure_expressions_equal,
-    statement_always_terminates, NullishTest,
+    classify_nullish_test, function_uses_own_receiver, is_side_effect_free, is_undefined_expr,
+    pure_expressions_equal, statement_always_terminates, NullishTest,
 };
 use super::statements::{
-    append_statement_to_list, flatten_statement_into, statement_to_block_node,
-    statement_to_tree_nodes,
+    binding_is_reassigned, block_of, declaration_label, expression_statement_node,
+    flatten_statement_into, loop_body_of, statement_to_block_node, statement_to_tree_nodes,
 };
 use super::{leaf, make_node, strip_parentheses, ConversionContext};
 use crate::tree::TreeNode;
@@ -168,7 +171,13 @@ pub(super) fn lower_then_call(
             declarator.add_child(binding);
         }
         declarator.add_child(await_node);
-        let mut decl = make_node("ConstDeclaration", "VariableDeclaration");
+        let label = declaration_label(
+            VariableDeclarationKind::Const,
+            binding_is_reassigned(pattern, cx),
+            false,
+            cx,
+        );
+        let mut decl = make_node(&label, "VariableDeclaration");
         decl.add_child(Rc::new(declarator));
         nodes.push(Rc::new(decl));
     } else {
@@ -199,87 +208,95 @@ pub(super) fn lower_then_call(
     nodes
 }
 
-/// Split a ternary's pieces after negation normalization: a negated test
-/// (`!c ? a : b`, `x !== y ? a : b`) swaps its branches so the emitted
-/// `if` shows the positive condition, matching what [`canonical_if_nodes`]
-/// does for hand-written `if (!c) { … } else { … }`.
+/// The test of a two-way choice, converted both ways round.
+struct NormalizedTest {
+    /// The condition the choice is shown on.
+    shown: Option<Rc<TreeNode>>,
+    /// Its exact complement.
+    complement: Option<Rc<TreeNode>>,
+    /// Whether `shown` is the negation of the test as written — and the
+    /// branches of the choice therefore change places.
+    inverted: bool,
+}
+
+impl NormalizedTest {
+    /// The test on its positive form: of the test and its complement, the
+    /// one spelled with fewer negations (see [`negation_weight`]).
+    /// `!c ? a : b` and `x !== y ? a : b` show `c` and `x === y`, and
+    /// `!a || !b` shows `a && b`.
+    fn positive(test: &Expression, cx: &ConversionContext) -> Self {
+        let written = Self::as_written(test, cx);
+        let weight = |tree: &Option<Rc<TreeNode>>| tree.as_deref().map_or(0, negation_weight);
+        if weight(&written.complement) < weight(&written.shown) {
+            Self { shown: written.complement, complement: written.shown, inverted: true }
+        } else {
+            written
+        }
+    }
+
+    /// The complement is read off the converted test, not converted from
+    /// the source a second time: a test that holds a test of its own — a
+    /// ternary in a condition, a callback with an `if` in it — would be
+    /// converted twice at every level, and twenty levels of ternaries took
+    /// seconds.
+    fn as_written(test: &Expression, cx: &ConversionContext) -> Self {
+        let shown = test_expression_to_tree_node(test, cx);
+        let complement = shown.as_ref().map(negate_test_node);
+        Self { shown, complement, inverted: false }
+    }
+}
+
+/// The pieces of a ternary after negation normalization (see
+/// [`NormalizedTest::positive`]), matching what [`canonical_if_nodes`]
+/// does for a hand-written `if (!c) { … } else { … }`.
 pub(super) struct NormalizedTernary<'a, 'b> {
-    /// Converts the (positive-form) test into a tree.
-    test_was_negated_binary: bool,
-    test: &'b Expression<'a>,
-    consequent: &'b Expression<'a>,
-    alternate: &'b Expression<'a>,
+    test: NormalizedTest,
+    pub(super) consequent: &'b Expression<'a>,
+    pub(super) alternate: &'b Expression<'a>,
 }
 
 impl NormalizedTernary<'_, '_> {
-    fn render_test(&self, cx: &ConversionContext) -> Option<Rc<TreeNode>> {
-        if self.test_was_negated_binary {
-            // The swap flipped `!==`/`!=` to its positive complement.
-            negated_expression_to_tree_node(self.test, cx)
-        } else {
-            test_expression_to_tree_node(self.test, cx)
-        }
+    pub(super) fn render_test(&self) -> Option<Rc<TreeNode>> {
+        self.test.shown.clone()
     }
 }
 
 pub(super) fn normalize_ternary<'a, 'b>(
     cond: &'b ConditionalExpression<'a>,
+    cx: &ConversionContext,
 ) -> NormalizedTernary<'a, 'b> {
-    let test = strip_parentheses(&cond.test);
+    let test = NormalizedTest::positive(&cond.test, cx);
     let consequent = strip_parentheses(&cond.consequent);
     let alternate = strip_parentheses(&cond.alternate);
-    match test {
-        Expression::UnaryExpression(unary) if unary.operator == UnaryOperator::LogicalNot => {
-            NormalizedTernary {
-                test_was_negated_binary: false,
-                test: strip_parentheses(&unary.argument),
-                consequent: alternate,
-                alternate: consequent,
-            }
-        }
-        Expression::BinaryExpression(bin)
-            if matches!(
-                bin.operator,
-                BinaryOperator::StrictInequality | BinaryOperator::Inequality
-            ) =>
-        {
-            NormalizedTernary {
-                test_was_negated_binary: true,
-                test,
-                consequent: alternate,
-                alternate: consequent,
-            }
-        }
-        _ => NormalizedTernary { test_was_negated_binary: false, test, consequent, alternate },
+    if test.inverted {
+        NormalizedTernary { test, consequent: alternate, alternate: consequent }
+    } else {
+        NormalizedTernary { test, consequent, alternate }
     }
 }
 
-/// Lower a ternary into an `if`/`else` chain. `make_leaf_statement`
-/// builds the statement that consumes each branch value (an assignment);
-/// nested ternaries in the alternate position become `else if` arms,
-/// mirroring how the explicit chain is written by hand.
+/// Lower a ternary into an `if`/`else` chain. `make_leaf_statements`
+/// builds the statements that consume each branch value (an assignment,
+/// or the value itself as a statement); nested ternaries in the alternate
+/// position become `else if` arms, mirroring how the explicit chain is
+/// written by hand.
 pub(super) fn lower_ternary_chain(
     cond: &ConditionalExpression,
-    make_leaf_statement: &dyn Fn(&Expression) -> Rc<TreeNode>,
+    make_leaf_statements: &dyn Fn(&Expression) -> Vec<Rc<TreeNode>>,
     cx: &ConversionContext,
 ) -> Rc<TreeNode> {
-    let normalized = normalize_ternary(cond);
+    let normalized = normalize_ternary(cond, cx);
     let mut if_node = make_node("IfStatement", "IfStatement");
-    if let Some(test_node) = normalized.render_test(cx) {
+    if let Some(test_node) = normalized.render_test() {
         if_node.add_child(test_node);
     }
-
-    let mut consequent_block = make_node("BlockStatement", "BlockStatement");
-    consequent_block.add_child(make_leaf_statement(normalized.consequent));
-    if_node.add_child(Rc::new(consequent_block));
+    if_node.add_child(block_of(make_leaf_statements(normalized.consequent), cx));
 
     let alternate = normalized.alternate;
     if let Expression::ConditionalExpression(nested) = alternate {
-        if_node.add_child(lower_ternary_chain(nested, make_leaf_statement, cx));
+        if_node.add_child(lower_ternary_chain(nested, make_leaf_statements, cx));
     } else {
-        let mut alternate_block = make_node("BlockStatement", "BlockStatement");
-        alternate_block.add_child(make_leaf_statement(alternate));
-        if_node.add_child(Rc::new(alternate_block));
+        if_node.add_child(block_of(make_leaf_statements(alternate), cx));
     }
     Rc::new(if_node)
 }
@@ -303,17 +320,30 @@ pub(super) fn canonical_return_nodes(
     if let Expression::AwaitExpression(await_expr) = effective {
         effective = strip_parentheses(&await_expr.argument);
     }
+    // `return undefined;` returns what `return;` does.
+    if is_undefined_expr(effective, cx) {
+        return vec![leaf("ReturnStatement", "ReturnStatement")];
+    }
     if let Some(parts) = match_then_call(effective) {
         return lower_then_call(&parts, ThenPosition::Return, cx);
     }
     if let Expression::ConditionalExpression(cond) = effective {
-        return lower_return_ternary(cond, cx);
+        if !spells_out_a_boolean(cond) {
+            return lower_return_ternary(cond, cx);
+        }
     }
     let mut node = make_node("ReturnStatement", "ReturnStatement");
     if let Some(arg_node) = expression_to_tree_node(effective, cx) {
         node.add_child(arg_node);
     }
     vec![Rc::new(node)]
+}
+
+/// `c ? true : false` or `c ? false : true`: a boolean spelled as a choice
+/// between its two values. It converts to the boolean itself, so the
+/// lowerings of a ternary leave it alone.
+fn spells_out_a_boolean(cond: &ConditionalExpression) -> bool {
+    matches!(boolean_literal_branches(cond), Some((when_true, otherwise)) if when_true != otherwise)
 }
 
 /// Lower `return c ? a : b` into the flat guard form
@@ -326,9 +356,9 @@ pub(super) fn lower_return_ternary(
     cond: &ConditionalExpression,
     cx: &ConversionContext,
 ) -> Vec<Rc<TreeNode>> {
-    let normalized = normalize_ternary(cond);
+    let normalized = normalize_ternary(cond, cx);
     let mut if_node = make_node("IfStatement", "IfStatement");
-    if let Some(test_node) = normalized.render_test(cx) {
+    if let Some(test_node) = normalized.render_test() {
         if_node.add_child(test_node);
     }
     let mut consequent_block = make_node("BlockStatement", "BlockStatement");
@@ -361,15 +391,11 @@ pub(super) fn assignment_leaf_statement(
 
 /// Lower `const x = c ? a : b;` into `let x; if (c) { x = a } else { x = b }`
 /// so it lines up with the hand-written `let`-plus-branches form. Only
-/// single-declarator declarations binding a plain identifier qualify.
+/// declarators binding a plain identifier qualify.
 pub(super) fn lower_declaration_ternary(
-    var_decl: &VariableDeclaration,
+    declarator: &VariableDeclarator,
     cx: &ConversionContext,
 ) -> Option<Vec<Rc<TreeNode>>> {
-    if var_decl.declarations.len() != 1 {
-        return None;
-    }
-    let declarator = &var_decl.declarations[0];
     let BindingPattern::BindingIdentifier(ident) = &declarator.id else {
         return None;
     };
@@ -377,6 +403,9 @@ pub(super) fn lower_declaration_ternary(
     let Expression::ConditionalExpression(cond) = strip_parentheses(init) else {
         return None;
     };
+    if spells_out_a_boolean(cond) {
+        return None;
+    }
     // Ternaries that contract to `||` / `&&` / `??` sugar are handled at
     // the expression level; lowering them to `if`/`else` here would hide
     // that equivalence.
@@ -412,17 +441,99 @@ pub(super) fn lower_declaration_ternary(
 
     let if_node = lower_ternary_chain(
         cond,
-        &|expr| assignment_leaf_statement(Some(leaf(&name, "Identifier")), expr, cx),
+        &|expr| vec![assignment_leaf_statement(Some(leaf(&name, "Identifier")), expr, cx)],
         cx,
     );
 
     Some(vec![Rc::new(decl), if_node])
 }
 
+/// Whether every `return` of a `forEach` callback body can be the
+/// `continue` of the loop the call lowers to: it returns nothing (the
+/// value a callback returns is dropped, but writing one is no loop
+/// statement), and it does not sit inside a loop of the callback's own,
+/// where a `continue` would resume that loop instead.
+fn callback_returns_map_to_continue<'a>(
+    statements: &oxc_allocator::Vec<'a, Statement<'a>>,
+    cx: &ConversionContext,
+) -> bool {
+    fn maps(stmt: &Statement, in_loop: bool, cx: &ConversionContext) -> bool {
+        let all = |statements: &oxc_allocator::Vec<Statement>, in_loop: bool| {
+            statements.iter().all(|stmt| maps(stmt, in_loop, cx))
+        };
+        match stmt {
+            Statement::ReturnStatement(ret) => {
+                !in_loop && ret.argument.as_ref().is_none_or(|value| is_undefined_expr(value, cx))
+            }
+            Statement::BlockStatement(block) => all(&block.body, in_loop),
+            Statement::IfStatement(if_stmt) => {
+                maps(&if_stmt.consequent, in_loop, cx)
+                    && if_stmt.alternate.as_ref().is_none_or(|alt| maps(alt, in_loop, cx))
+            }
+            Statement::ForStatement(for_stmt) => maps(&for_stmt.body, true, cx),
+            Statement::ForInStatement(for_in) => maps(&for_in.body, true, cx),
+            Statement::ForOfStatement(for_of) => maps(&for_of.body, true, cx),
+            Statement::WhileStatement(while_stmt) => maps(&while_stmt.body, true, cx),
+            Statement::DoWhileStatement(do_stmt) => maps(&do_stmt.body, true, cx),
+            // A `switch` does not catch `continue`.
+            Statement::SwitchStatement(switch_stmt) => {
+                switch_stmt.cases.iter().all(|case| all(&case.consequent, in_loop))
+            }
+            Statement::TryStatement(try_stmt) => {
+                all(&try_stmt.block.body, in_loop)
+                    && try_stmt.handler.as_ref().is_none_or(|h| all(&h.body.body, in_loop))
+                    && try_stmt.finalizer.as_ref().is_none_or(|f| all(&f.body, in_loop))
+            }
+            Statement::LabeledStatement(labeled) => maps(&labeled.body, in_loop, cx),
+            Statement::WithStatement(with_stmt) => maps(&with_stmt.body, in_loop, cx),
+            _ => true,
+        }
+    }
+    statements.iter().all(|stmt| maps(stmt, false, cx))
+}
+
+/// `node` with every bare `return` of its own function turned into a
+/// `continue`: what the body of a `forEach` callback is as the body of
+/// the loop (see [`callback_returns_map_to_continue`]).
+fn returns_to_continues(node: &Rc<TreeNode>) -> Rc<TreeNode> {
+    match node.kind {
+        "ReturnStatement" if node.children.is_empty() => {
+            let mut jump = make_node("ContinueStatement", "ContinueStatement");
+            jump.source_span = node.source_span;
+            Rc::new(jump)
+        }
+        // A nested function returns for itself.
+        "FunctionDeclaration"
+        | "FunctionExpression"
+        | "ArrowFunctionExpression"
+        | "MethodDefinition"
+        | "ClassDeclaration" => Rc::clone(node),
+        _ if node.children.is_empty() => Rc::clone(node),
+        _ => {
+            let mut rebuilt = make_node(&node.label, node.kind);
+            rebuilt.source_span = node.source_span;
+            for child in &node.children {
+                rebuilt.add_child(returns_to_continues(child));
+            }
+            Rc::new(rebuilt)
+        }
+    }
+}
+
 /// Lower `xs.forEach((x) => { … })` in statement position into
-/// `for (const x of xs) { … }`. Only the single-simple-parameter inline
-/// callback qualifies — index-taking callbacks observe positions and are
-/// not equivalent to a plain `for-of`.
+/// `for (const x of xs) { … }`. Only the single-parameter inline callback
+/// qualifies — index-taking callbacks observe positions and are not
+/// equivalent to a plain `for-of`. The parameter may be a pattern:
+/// `entries.forEach(([key, value]) => …)` is
+/// `for (const [key, value] of entries) …`.
+///
+/// A `return` in the callback ends one call, which is one iteration: it
+/// is the loop's `continue`. (It used to be carried over as a `return`,
+/// which in a loop ends the enclosing function, so a callback that skips
+/// an element compared as identical to a loop that stops at it.) A
+/// callback whose returns cannot be spelled that way keeps the call (see
+/// [`callback_returns_map_to_continue`]), and so does a `function`
+/// callback that uses its own `this` or `arguments`.
 pub(super) fn lower_foreach_statement(
     expr: &Expression,
     cx: &ConversionContext,
@@ -440,14 +551,11 @@ pub(super) fn lower_foreach_statement(
         return None;
     }
     let callback = call.arguments[0].as_expression().map(strip_parentheses)?;
-    let (param_name, body) = match callback {
+    let (pattern, body) = match callback {
         Expression::ArrowFunctionExpression(arrow) if !arrow.r#async => {
             if !is_plain_callback_signature(&arrow.params, 1) {
                 return None;
             }
-            let BindingPattern::BindingIdentifier(ident) = &arrow.params.items[0].pattern else {
-                return None;
-            };
             let body = if arrow.expression {
                 let Some(Statement::ExpressionStatement(expr_stmt)) = arrow.body.statements.first()
                 else {
@@ -457,47 +565,162 @@ pub(super) fn lower_foreach_statement(
             } else {
                 CallbackBody::Block(&arrow.body.statements)
             };
-            (cx.identifier_label(ident.span, &ident.name), body)
+            (&arrow.params.items[0].pattern, body)
         }
         Expression::FunctionExpression(func) if !func.r#async && !func.generator => {
-            if !is_plain_callback_signature(&func.params, 1) {
+            if !is_plain_callback_signature(&func.params, 1) || function_uses_own_receiver(func) {
                 return None;
             }
-            let BindingPattern::BindingIdentifier(ident) = &func.params.items[0].pattern else {
-                return None;
-            };
             let body = func.body.as_ref()?;
-            (cx.identifier_label(ident.span, &ident.name), CallbackBody::Block(&body.statements))
+            (&func.params.items[0].pattern, CallbackBody::Block(&body.statements))
         }
         _ => return None,
     };
+    if let CallbackBody::Block(statements) = &body {
+        if !callback_returns_map_to_continue(statements, cx) {
+            return None;
+        }
+    }
 
     let mut for_node = make_node("ForOfStatement", "ForOfStatement");
-    let mut decl = make_node("ConstDeclaration", "VariableDeclaration");
+    let label = declaration_label(
+        VariableDeclarationKind::Const,
+        binding_is_reassigned(pattern, cx),
+        false,
+        cx,
+    );
+    let mut decl = make_node(&label, "VariableDeclaration");
     let mut declarator = make_node("VariableDeclarator", "VariableDeclarator");
-    declarator.add_child(leaf(&param_name, "BindingIdentifier"));
+    declarator.add_child(binding_pattern_to_tree_node(pattern, cx)?);
     decl.add_child(Rc::new(declarator));
     for_node.add_child(Rc::new(decl));
     if let Some(iterable) = expression_to_tree_node(&member.object, cx) {
         for_node.add_child(iterable);
     }
-    let mut block = make_node("BlockStatement", "BlockStatement");
-    match body {
-        CallbackBody::Expression(expr) => {
-            let mut stmt = make_node("ExpressionStatement", "ExpressionStatement");
-            if let Some(child) = expression_to_tree_node(expr, cx) {
-                stmt.add_child(child);
-            }
-            block.add_child(Rc::new(stmt));
+    let statements = match body {
+        CallbackBody::Expression(expr) => canonical_expression_statement_nodes(expr, cx),
+        CallbackBody::Block(statements) => statements
+            .iter()
+            .flat_map(|stmt| statement_to_tree_nodes(stmt, cx))
+            .map(|node| returns_to_continues(&node))
+            .collect(),
+    };
+    for_node.add_child(loop_body_of(statements, cx));
+    Some(Rc::new(for_node))
+}
+
+/// Canonical conversion of an expression in statement position: the
+/// statements it is equivalent to.
+///
+///   * `p.then((v) => {…});` — the `await` sequence (see
+///     [`lower_then_call`]);
+///   * `xs.forEach((x) => {…});` — the `for-of` loop;
+///   * `a && f();` — `if (a) { f(); }`, and `a || f();` — `if (!a) { f(); }`:
+///     the value of the expression is dropped, so all that is left of the
+///     operator is whether its right side runs;
+///   * `c ? f() : g();` — `if (c) { f(); } else { g(); }`, for the same
+///     reason, and `x = c ? a : b;` — `if (c) { x = a; } else { x = b; }`.
+pub(super) fn canonical_expression_statement_nodes(
+    expression: &Expression,
+    cx: &ConversionContext,
+) -> Vec<Rc<TreeNode>> {
+    let effective = strip_parentheses(expression);
+    {
+        let mut awaited = effective;
+        if let Expression::AwaitExpression(await_expr) = awaited {
+            awaited = strip_parentheses(&await_expr.argument);
         }
-        CallbackBody::Block(statements) => {
-            for stmt in statements.iter() {
-                append_statement_to_list(&mut block, stmt, cx);
+        if let Some(parts) = match_then_call(awaited) {
+            // In statement position a `return` inside the callback only
+            // exits the callback; inlined it would read as an early exit
+            // of the enclosing function — a genuinely different control
+            // flow. (In return position callback returns map onto function
+            // returns exactly, so no guard is needed there.)
+            let callback_returns = match &parts.body {
+                CallbackBody::Block(statements) => statements_contain_own_return(statements),
+                CallbackBody::Expression(_) => false,
+            };
+            if !callback_returns {
+                return lower_then_call(&parts, ThenPosition::Statement, cx);
             }
         }
     }
-    for_node.add_child(Rc::new(block));
-    Some(Rc::new(for_node))
+    if let Some(node) = lower_foreach_statement(effective, cx) {
+        return vec![node];
+    }
+    if let Expression::LogicalExpression(logical) = effective {
+        // `x || (x = v);` is `x ||= v;`.
+        if let Expression::AssignmentExpression(assign) = strip_parentheses(&logical.right) {
+            if assign.operator == AssignmentOperator::Assign
+                && assignment_target_matches_expression(&assign.left, &logical.left)
+            {
+                let mut statement = make_node("ExpressionStatement", "ExpressionStatement");
+                statement.add_child(logical_assignment_node(
+                    logical.operator,
+                    &assign.left,
+                    &assign.right,
+                    cx,
+                ));
+                return vec![Rc::new(statement)];
+            }
+        }
+    }
+    match effective {
+        // `a(), b();` is `a(); b();`.
+        Expression::SequenceExpression(sequence) => {
+            return sequence
+                .expressions
+                .iter()
+                .flat_map(|expression| canonical_expression_statement_nodes(expression, cx))
+                .collect();
+        }
+        Expression::LogicalExpression(logical)
+            if matches!(logical.operator, LogicalOperator::And | LogicalOperator::Or) =>
+        {
+            let test = if logical.operator == LogicalOperator::And {
+                test_expression_to_tree_node(&logical.left, cx)
+            } else {
+                negated_test_to_tree_node(&logical.left, cx)
+            };
+            let mut if_node = make_node("IfStatement", "IfStatement");
+            if let Some(test) = test {
+                if_node.add_child(test);
+            }
+            if_node
+                .add_child(block_of(canonical_expression_statement_nodes(&logical.right, cx), cx));
+            return vec![Rc::new(if_node)];
+        }
+        Expression::ConditionalExpression(cond) => {
+            return vec![lower_ternary_chain(
+                cond,
+                &|branch| canonical_expression_statement_nodes(branch, cx),
+                cx,
+            )];
+        }
+        Expression::AssignmentExpression(assign)
+            if assign.operator == AssignmentOperator::Assign =>
+        {
+            let ternary = match strip_parentheses(&assign.right) {
+                Expression::ConditionalExpression(cond) if !spells_out_a_boolean(cond) => {
+                    Some(cond)
+                }
+                _ => None,
+            };
+            if let Some(cond) = ternary {
+                let target = &assign.left;
+                return vec![lower_ternary_chain(
+                    cond,
+                    &|branch| {
+                        let target_node = assignment_target_to_tree_node(target, cx);
+                        vec![assignment_leaf_statement(target_node, branch, cx)]
+                    },
+                    cx,
+                )];
+            }
+        }
+        _ => {}
+    }
+    vec![expression_statement_node(expression, cx)]
 }
 
 pub(super) fn is_switch_jump_statement(stmt: &Statement) -> bool {
@@ -563,7 +786,7 @@ pub(super) fn lower_switch_statement(
             for stmt in switch_case_statements(case) {
                 statements.extend(statement_to_tree_nodes(stmt, cx));
             }
-            normalize_statement_nodes(&mut statements, cx);
+            normalize_statement_nodes(&mut statements, cx, Fallthrough::Next);
             for child in statements {
                 block.add_child(child);
             }
@@ -607,7 +830,7 @@ pub(super) fn lower_switch_statement(
                 for stmt in statements {
                     converted.extend(statement_to_tree_nodes(stmt, cx));
                 }
-                normalize_statement_nodes(&mut converted, cx);
+                normalize_statement_nodes(&mut converted, cx, Fallthrough::Next);
                 nodes.extend(converted);
                 index += 1;
             }
@@ -667,70 +890,28 @@ pub(super) fn canonical_if_nodes(
 ) -> Vec<Rc<TreeNode>> {
     let mut consequent: &Statement = &if_stmt.consequent;
     let mut alternate: Option<&Statement> = if_stmt.alternate.as_ref();
-    let mut test: &Expression = strip_parentheses(&if_stmt.test);
 
-    /// How the source spelled the (now positive-form) test, so the
-    /// renderers know whether "positive" means "as-is", "the unwrapped
-    /// operand", or "the flipped complement". Deriving this later by
-    /// re-matching the test's shape is WRONG: `!(a > b)` unwraps to a
-    /// binary expression and would masquerade as the flipped-equality
-    /// case.
-    enum NegationStyle {
-        Plain,
-        /// `if (!x) …` — `test` already holds the unwrapped operand.
-        Unwrapped,
-        /// `if (a !== b) …` — `test` still holds the source binary; the
-        /// positive form is its flipped complement.
-        FlippedBinary,
+    if alternate.is_none() {
+        if let Some(assignment) = lower_guarded_assignment(&if_stmt.test, consequent, cx) {
+            return vec![assignment];
+        }
     }
-
-    let mut negation = NegationStyle::Plain;
 
     // Negation swap (only meaningful when there is an alternate to swap
-    // with). One unwrap is enough: `!!c` in test position is already
-    // simplified by `test_expression_to_tree_node`.
-    if let Some(alt) = alternate {
-        let negated_form = match test {
-            Expression::UnaryExpression(unary) if unary.operator == UnaryOperator::LogicalNot => {
-                Some((strip_parentheses(&unary.argument), NegationStyle::Unwrapped))
+    // with): the test is shown on its positive form.
+    let test = match alternate {
+        Some(alt) => {
+            let test = NormalizedTest::positive(&if_stmt.test, cx);
+            if test.inverted {
+                alternate = Some(consequent);
+                consequent = alt;
             }
-            Expression::BinaryExpression(bin)
-                if matches!(
-                    bin.operator,
-                    BinaryOperator::StrictInequality | BinaryOperator::Inequality
-                ) =>
-            {
-                Some((test, NegationStyle::FlippedBinary))
-            }
-            _ => None,
-        };
-        if let Some((positive, style)) = negated_form {
-            test = positive;
-            negation = style;
-            let previous_consequent = consequent;
-            consequent = alt;
-            alternate = Some(previous_consequent);
+            test
         }
-    }
-
-    // Rendering helpers: `positive` is the test as the swapped `if`
-    // should show it; `negated` is its exact complement.
-    let render_positive = |cx: &ConversionContext| -> Option<Rc<TreeNode>> {
-        match negation {
-            NegationStyle::FlippedBinary => negated_expression_to_tree_node(test, cx),
-            NegationStyle::Plain | NegationStyle::Unwrapped => {
-                test_expression_to_tree_node(test, cx)
-            }
-        }
+        None => NormalizedTest::as_written(&if_stmt.test, cx),
     };
-    let render_negated = |cx: &ConversionContext| -> Option<Rc<TreeNode>> {
-        match negation {
-            NegationStyle::FlippedBinary => test_expression_to_tree_node(test, cx),
-            NegationStyle::Plain | NegationStyle::Unwrapped => {
-                negated_expression_to_tree_node(test, cx)
-            }
-        }
-    };
+    let render_positive = |_: &ConversionContext| test.shown.clone();
+    let render_negated = |_: &ConversionContext| test.complement.clone();
 
     if let Some(alt) = alternate {
         if statement_always_terminates(consequent) {
@@ -801,18 +982,59 @@ pub(super) fn canonical_if_nodes(
     vec![Rc::new(node)]
 }
 
+/// `if (!x) { x = v; }` is `x ||= v;`, `if (x == null) { x = v; }` is
+/// `x ??= v;`, and `if (x) { x = v; }` is `x &&= v;` — for a target that
+/// reads the way it writes (see [`assignment_target_matches_expression`]).
+fn lower_guarded_assignment(
+    test: &Expression,
+    consequent: &Statement,
+    cx: &ConversionContext,
+) -> Option<Rc<TreeNode>> {
+    let statement = match consequent {
+        Statement::BlockStatement(block) => match block.body.as_slice() {
+            [only] => only,
+            _ => return None,
+        },
+        other => other,
+    };
+    let Statement::ExpressionStatement(expr_stmt) = statement else {
+        return None;
+    };
+    let Expression::AssignmentExpression(assign) = strip_parentheses(&expr_stmt.expression) else {
+        return None;
+    };
+    if assign.operator != AssignmentOperator::Assign {
+        return None;
+    }
+    let is_target = |expr: &Expression| assignment_target_matches_expression(&assign.left, expr);
+    let test = strip_parentheses(test);
+    let operator = match classify_nullish_test(test, cx) {
+        Some(NullishTest::IsNullish(subject)) if is_target(subject) => LogicalOperator::Coalesce,
+        Some(_) => return None,
+        None => match test {
+            Expression::UnaryExpression(unary)
+                if unary.operator == UnaryOperator::LogicalNot && is_target(&unary.argument) =>
+            {
+                LogicalOperator::Or
+            }
+            _ if is_target(test) => LogicalOperator::And,
+            _ => return None,
+        },
+    };
+    let mut statement = make_node("ExpressionStatement", "ExpressionStatement");
+    statement.add_child(logical_assignment_node(operator, &assign.left, &assign.right, cx));
+    Some(Rc::new(statement))
+}
+
 /// Lower `const { a, b: renamed } = source;` (side-effect-free source,
 /// plain identifier bindings, no defaults/rest/nesting) into the
 /// per-property member-access declarations it is equivalent to:
 /// `const a = source.a; const renamed = source.b;`.
 pub(super) fn lower_destructuring_declaration(
-    var_decl: &VariableDeclaration,
+    kind: VariableDeclarationKind,
+    declarator: &VariableDeclarator,
     cx: &ConversionContext,
 ) -> Option<Vec<Rc<TreeNode>>> {
-    if var_decl.declarations.len() != 1 {
-        return None;
-    }
-    let declarator = &var_decl.declarations[0];
     let BindingPattern::ObjectPattern(pattern) = &declarator.id else {
         return None;
     };
@@ -845,9 +1067,16 @@ pub(super) fn lower_destructuring_declaration(
         lowered.push((key, cx.identifier_label(binding.span, &binding.name)));
     }
 
-    let kind_label = format!("{:?}Declaration", var_decl.kind);
     let mut nodes = Vec::with_capacity(lowered.len());
     for (key, binding_label) in lowered {
+        // Each property is a declaration of its own: whether it is
+        // reassigned is a matter of that one binding.
+        let kind_label = declaration_label(
+            kind,
+            cx.write_count(&binding_label) > 0,
+            cx.is_function_scoped(&binding_label),
+            cx,
+        );
         let mut decl = make_node(&kind_label, "VariableDeclaration");
         let mut declarator_node = make_node("VariableDeclarator", "VariableDeclarator");
         declarator_node.add_child(leaf(&binding_label, "BindingIdentifier"));

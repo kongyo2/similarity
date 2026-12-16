@@ -50,7 +50,15 @@ unless the generator itself is the subject.
   third copy.
 - `similarity` 1.000 means the canonical trees are identical: the code is
   the same up to renames and accepted style spellings (arrow vs function,
-  `.then` vs `await`, `forEach` vs `for-of`, guard style, …).
+  `.then` vs `await`, `forEach` vs `for-of`, a guard clause vs the
+  condition around the rest, `indexOf(x) !== -1` vs `includes(x)`, …).
+  These are the spellings lint rules rewrite into each other, with those
+  rules' caveats: a getter that notices a read, `NaN` or a hole in an
+  array searched with `indexOf`, a list changed while it is looped over.
+- A pair below 1.000 is often a copy that grew: the same statements with
+  one added, or inside an `if (…) { … }` or a `try { … }` the other side
+  lacks. Extract the shared statements and leave the addition or the
+  wrapper at the call site.
 - Pairs that differ only in data literals (a table name, a status code, an
   RPC method name) are reported on purpose: parameterize the literal.
 

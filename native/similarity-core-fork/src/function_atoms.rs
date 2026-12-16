@@ -25,6 +25,78 @@ pub(crate) struct AtomSets {
     /// which plain set semantics would misread as a one-sided addition
     /// (`at[0]=0` present on both sides, `at[0]=-1` only on one).
     synthetic_atoms: HashMap<String, usize>,
+    /// Every operation whose operands do not commute, with the shape of
+    /// each operand: `a < b`, `total - fee`, `x / y` (see
+    /// [`ordered_operand_substitutions`]).
+    ordered_operations: Vec<OrderedOperation>,
+}
+
+/// One comparison or non-commutative arithmetic operation of a tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OrderedOperation {
+    operator: String,
+    /// Structural hashes of the two operands.
+    left: u64,
+    right: u64,
+}
+
+impl OrderedOperation {
+    fn is_comparison(&self) -> bool {
+        matches!(
+            self.operator.as_str(),
+            "LessThan" | "LessEqualThan" | "GreaterThan" | "GreaterEqualThan"
+        )
+    }
+
+    /// Whether `other` is this operation done differently to the same two
+    /// operands: the operands the other way round, or — between
+    /// comparisons — another comparison.
+    fn rewrites(&self, other: &Self) -> bool {
+        let same_operands = (self.left, self.right) == (other.left, other.right);
+        let swapped_operands = (self.left, self.right) == (other.right, other.left);
+        if self.is_comparison() && other.is_comparison() {
+            same_operands || swapped_operands
+        } else {
+            self.operator == other.operator && swapped_operands
+        }
+    }
+}
+
+/// Operations of `left` that `right` performs on the same two operands,
+/// but differently: `a - b` against `b - a`, `a < b` against `a <= b` or
+/// `b < a`.
+///
+/// The atoms above cannot see these. Renaming gives the operands of two
+/// twins the same names, so swapped operands are a pair of cheap
+/// identifier renames in the tree; and the operator of a comparison is one
+/// label of a set, which a function that compares twice may hold already
+/// (`amount <= 0` next to `amount <= balance` against `amount <= 0` next
+/// to `amount < balance`). Either way the twins compute different things
+/// from the same inputs: each such operation counts as a substituted atom
+/// on both sides.
+fn ordered_operand_substitutions(left: &[OrderedOperation], right: &[OrderedOperation]) -> usize {
+    // What each side does that the other does not do in exactly the same
+    // way.
+    let mut unmatched_right: Vec<&OrderedOperation> = right.iter().collect();
+    let mut unmatched_left: Vec<&OrderedOperation> = Vec::new();
+    for operation in left {
+        match unmatched_right.iter().position(|candidate| *candidate == operation) {
+            Some(position) => {
+                unmatched_right.swap_remove(position);
+            }
+            None => unmatched_left.push(operation),
+        }
+    }
+    let mut substitutions = 0;
+    for operation in unmatched_left {
+        if let Some(position) =
+            unmatched_right.iter().position(|candidate| operation.rewrites(candidate))
+        {
+            unmatched_right.swap_remove(position);
+            substitutions += 1;
+        }
+    }
+    substitutions
 }
 
 impl AtomSets {
@@ -48,11 +120,15 @@ impl AtomSets {
 
     /// How the two atom sets differ, from `self`'s (the left tree's) side.
     pub(crate) fn difference(&self, right: &AtomSets) -> AtomDifference {
+        let reordered =
+            ordered_operand_substitutions(&self.ordered_operations, &right.ordered_operations);
         AtomDifference {
             missing_in_right: self.value_atoms.difference(&right.value_atoms).count()
-                + synthetic_missing(&self.synthetic_atoms, &right.synthetic_atoms),
+                + synthetic_missing(&self.synthetic_atoms, &right.synthetic_atoms)
+                + reordered,
             missing_in_left: right.value_atoms.difference(&self.value_atoms).count()
-                + synthetic_missing(&right.synthetic_atoms, &self.synthetic_atoms),
+                + synthetic_missing(&right.synthetic_atoms, &self.synthetic_atoms)
+                + reordered,
             control: self.control_atoms.symmetric_difference(&right.control_atoms).count(),
         }
     }
@@ -153,6 +229,7 @@ fn collect_behavioral_atoms(
     }
     collect_boundary_call_atoms(node, atoms);
     collect_fold_direction_atoms(node, atoms, string_literal_locals);
+    collect_ordered_operation(node, atoms);
     let skip_pattern_key = node.kind == "BindingProperty";
     for (index, child) in node.children.iter().enumerate() {
         if skip_pattern_key && index == 0 {
@@ -160,6 +237,38 @@ fn collect_behavioral_atoms(
         }
         collect_behavioral_atoms(child, atoms, string_literal_locals);
     }
+}
+
+/// Record a comparison or a non-commutative arithmetic operation with the
+/// shapes of its operands (see [`ordered_operand_substitutions`]).
+fn collect_ordered_operation(node: &TreeNode, atoms: &mut AtomSets) {
+    if node.kind != "BinaryExpression" || node.children.len() != 2 {
+        return;
+    }
+    let ordered = matches!(
+        node.label.as_str(),
+        "LessThan"
+            | "LessEqualThan"
+            | "GreaterThan"
+            | "GreaterEqualThan"
+            | "Subtraction"
+            | "Division"
+            | "Remainder"
+            | "Exponential"
+            | "ShiftLeft"
+            | "ShiftRight"
+            | "ShiftRightZeroFill"
+    );
+    if !ordered {
+        return;
+    }
+    // An operation on one operand twice (`x < x`) has nothing to swap, but
+    // it has an operator like any other: `x <= x` is another comparison.
+    atoms.ordered_operations.push(OrderedOperation {
+        operator: node.label.clone(),
+        left: node.children[0].structural_hash(),
+        right: node.children[1].structural_hash(),
+    });
 }
 
 /// Positional/slicing builtins whose numeric arguments and arity are

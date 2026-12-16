@@ -1,28 +1,27 @@
 //! Statements and declarations.
 
 use oxc_ast::ast::{
-    AssignmentOperator, BlockStatement, Class, Declaration, ExportDefaultDeclarationKind,
-    Expression, ForStatementInit, ForStatementLeft, Function, FunctionBody, Statement,
-    VariableDeclaration, VariableDeclarator,
+    BindingPattern, BlockStatement, Class, Declaration, ExportDefaultDeclarationKind, Expression,
+    ForStatementInit, ForStatementLeft, Function, FunctionBody, Statement, VariableDeclaration,
+    VariableDeclarationKind, VariableDeclarator,
 };
 use oxc_span::GetSpan;
 use std::rc::Rc;
 
 use super::classes::class_element_to_tree_node;
 use super::expressions::{
-    array_assignment_target_node, assignment_target_to_tree_node, element_access_node,
-    expression_to_tree_node, object_assignment_target_node, private_field_node,
-    statement_value_expression_to_tree_node, static_member_node, test_expression_to_tree_node,
+    array_assignment_target_node, element_access_node, expression_to_tree_node,
+    object_assignment_target_node, private_field_node, statement_value_expression_to_tree_node,
+    static_member_target_node, test_expression_to_tree_node,
 };
 use super::lowering::{
-    assignment_leaf_statement, canonical_if_nodes, canonical_return_nodes,
-    lower_declaration_ternary, lower_destructuring_declaration, lower_foreach_statement,
-    lower_switch_statement, lower_ternary_chain, lower_then_call, match_then_call,
-    statements_contain_own_return, CallbackBody, ThenPosition,
+    canonical_expression_statement_nodes, canonical_if_nodes, canonical_return_nodes,
+    lower_declaration_ternary, lower_destructuring_declaration, lower_switch_statement,
 };
 use super::patterns::{binding_pattern_to_tree_node, formal_parameters_to_tree_nodes};
-use super::peephole::normalize_statement_nodes;
-use super::{leaf, make_node, stamp, strip_parentheses, ConversionContext};
+use super::peephole::{normalize_statement_nodes, Fallthrough};
+use super::predicates::is_undefined_expr;
+use super::{leaf, make_node, stamp, ConversionContext};
 use crate::tree::TreeNode;
 
 /// Convert one statement into the nodes it contributes to a statement
@@ -54,35 +53,10 @@ pub(super) fn statement_to_tree_nodes_unstamped(
                 return canonical_if_nodes(if_stmt, cx);
             }
             Statement::ExpressionStatement(expr_stmt) => {
-                let mut effective = strip_parentheses(&expr_stmt.expression);
-                if let Expression::AwaitExpression(await_expr) = effective {
-                    effective = strip_parentheses(&await_expr.argument);
-                }
-                if let Some(parts) = match_then_call(effective) {
-                    // In statement position a `return` inside the callback
-                    // only exits the callback; inlined it would read as an
-                    // early exit of the enclosing function — a genuinely
-                    // different control flow. (In return position callback
-                    // returns map onto function returns exactly, so no
-                    // guard is needed there.)
-                    let callback_returns = match &parts.body {
-                        CallbackBody::Block(statements) => {
-                            statements_contain_own_return(statements)
-                        }
-                        CallbackBody::Expression(_) => false,
-                    };
-                    if !callback_returns {
-                        return lower_then_call(&parts, ThenPosition::Statement, cx);
-                    }
-                }
+                return canonical_expression_statement_nodes(&expr_stmt.expression, cx);
             }
             Statement::VariableDeclaration(var_decl) => {
-                if let Some(nodes) = lower_declaration_ternary(var_decl, cx) {
-                    return nodes;
-                }
-                if let Some(nodes) = lower_destructuring_declaration(var_decl, cx) {
-                    return nodes;
-                }
+                return canonical_variable_declaration_nodes(var_decl, cx);
             }
             Statement::SwitchStatement(switch_stmt) => {
                 if let Some(nodes) = lower_switch_statement(switch_stmt, cx) {
@@ -157,44 +131,10 @@ pub(super) fn statement_to_tree_node(
         }
         Statement::ClassDeclaration(class) => class_declaration_to_tree_node(class, cx, "Class"),
         Statement::VariableDeclaration(var_decl) => variable_declaration_to_tree_node(var_decl, cx),
+        // Literal conversion: in canonical mode an expression statement
+        // goes through `canonical_expression_statement_nodes`.
         Statement::ExpressionStatement(expr_stmt) => {
-            if cx.canonical {
-                let effective = strip_parentheses(&expr_stmt.expression);
-                if let Some(node) = lower_foreach_statement(effective, cx) {
-                    return Some(node);
-                }
-                // `x = c ? a : b;` lowers to the explicit `if`/`else`
-                // assignment form so both spellings compare as equal.
-                if let Expression::AssignmentExpression(assign) = effective {
-                    if assign.operator == AssignmentOperator::Assign {
-                        if let Expression::ConditionalExpression(cond) =
-                            strip_parentheses(&assign.right)
-                        {
-                            let target = &assign.left;
-                            return Some(lower_ternary_chain(
-                                cond,
-                                &|expr| {
-                                    let target_node = assignment_target_to_tree_node(target, cx);
-                                    assignment_leaf_statement(target_node, expr, cx)
-                                },
-                                cx,
-                            ));
-                        }
-                    }
-                }
-            }
-            // Wrap in ExpressionStatement so the role of an expression
-            // appearing as a statement (e.g. `result += 1;`) is preserved
-            // when comparing against bare expressions in other contexts.
-            // The wrapper is a single extra node so it doesn't significantly
-            // inflate tree sizes, but it does noticeably improve
-            // discrimination on short loop-body diffs.
-            let mut node = make_node("ExpressionStatement", "ExpressionStatement");
-            if let Some(child) = statement_value_expression_to_tree_node(&expr_stmt.expression, cx)
-            {
-                node.add_child(child);
-            }
-            Some(Rc::new(node))
+            Some(expression_statement_node(&expr_stmt.expression, cx))
         }
         Statement::BlockStatement(block) => block_statement_to_tree_node(block, cx),
         Statement::ExportNamedDeclaration(export) => {
@@ -254,7 +194,7 @@ pub(super) fn statement_to_tree_node(
                 } else {
                     node.add_child(leaf("true", "BooleanLiteral"));
                 }
-                if let Some(body_node) = statement_to_block_node(&for_stmt.body, cx) {
+                if let Some(body_node) = loop_body_to_block_node(&for_stmt.body, cx) {
                     node.add_child(body_node);
                 }
                 return Some(Rc::new(node));
@@ -275,7 +215,7 @@ pub(super) fn statement_to_tree_node(
                     node.add_child(update_node);
                 }
             }
-            if let Some(body_node) = statement_to_block_node(&for_stmt.body, cx) {
+            if let Some(body_node) = loop_body_to_block_node(&for_stmt.body, cx) {
                 node.add_child(body_node);
             }
             Some(Rc::new(node))
@@ -291,7 +231,7 @@ pub(super) fn statement_to_tree_node(
             if let Some(right_node) = expression_to_tree_node(&for_of.right, cx) {
                 node.add_child(right_node);
             }
-            if let Some(body_node) = statement_to_block_node(&for_of.body, cx) {
+            if let Some(body_node) = loop_body_to_block_node(&for_of.body, cx) {
                 node.add_child(body_node);
             }
             Some(Rc::new(node))
@@ -304,7 +244,7 @@ pub(super) fn statement_to_tree_node(
             if let Some(right_node) = expression_to_tree_node(&for_in.right, cx) {
                 node.add_child(right_node);
             }
-            if let Some(body_node) = statement_to_block_node(&for_in.body, cx) {
+            if let Some(body_node) = loop_body_to_block_node(&for_in.body, cx) {
                 node.add_child(body_node);
             }
             Some(Rc::new(node))
@@ -314,14 +254,14 @@ pub(super) fn statement_to_tree_node(
             if let Some(test_node) = test_expression_to_tree_node(&while_stmt.test, cx) {
                 node.add_child(test_node);
             }
-            if let Some(body_node) = statement_to_block_node(&while_stmt.body, cx) {
+            if let Some(body_node) = loop_body_to_block_node(&while_stmt.body, cx) {
                 node.add_child(body_node);
             }
             Some(Rc::new(node))
         }
         Statement::DoWhileStatement(do_stmt) => {
             let mut node = make_node("DoWhileStatement", "DoWhileStatement");
-            if let Some(body_node) = statement_to_block_node(&do_stmt.body, cx) {
+            if let Some(body_node) = loop_body_to_block_node(&do_stmt.body, cx) {
                 node.add_child(body_node);
             }
             if let Some(test_node) = test_expression_to_tree_node(&do_stmt.test, cx) {
@@ -428,6 +368,21 @@ pub(super) fn statement_to_tree_node(
     }
 }
 
+/// `expression;` — the expression under an `ExpressionStatement` node, so
+/// the role of an expression that stands as a statement (`result += 1;`) is
+/// kept apart from the same expression inside another one. The wrapper is
+/// one node; it noticeably improves discrimination on short loop bodies.
+pub(super) fn expression_statement_node(
+    expression: &Expression,
+    cx: &ConversionContext,
+) -> Rc<TreeNode> {
+    let mut node = make_node("ExpressionStatement", "ExpressionStatement");
+    if let Some(child) = statement_value_expression_to_tree_node(expression, cx) {
+        node.add_child(child);
+    }
+    Rc::new(node)
+}
+
 pub(super) fn for_statement_init_to_tree_node(
     init: &ForStatementInit,
     cx: &ConversionContext,
@@ -454,7 +409,7 @@ pub(super) fn for_statement_left_to_tree_node(
         ForStatementLeft::AssignmentTargetIdentifier(ident) => {
             leaf(&cx.identifier_label(ident.span, &ident.name), "Identifier")
         }
-        ForStatementLeft::StaticMemberExpression(mem) => static_member_node(mem, cx),
+        ForStatementLeft::StaticMemberExpression(mem) => static_member_target_node(mem, cx),
         ForStatementLeft::ComputedMemberExpression(mem) => element_access_node(mem, cx),
         ForStatementLeft::PrivateFieldExpression(mem) => private_field_node(mem, cx),
         ForStatementLeft::ArrayAssignmentTarget(array) => array_assignment_target_node(array, cx),
@@ -563,13 +518,125 @@ pub(super) fn class_declaration_to_tree_node(
     Some(Rc::new(node))
 }
 
+/// Whether one of the variables `pattern` binds is assigned to after its
+/// declaration.
+pub(super) fn binding_is_reassigned(pattern: &BindingPattern, cx: &ConversionContext) -> bool {
+    any_binding(pattern, cx, &|label| cx.write_count(label) > 0)
+}
+
+/// Whether one of the variables `pattern` binds is a `var` that a `let`
+/// could not stand for.
+pub(super) fn binding_is_function_scoped(pattern: &BindingPattern, cx: &ConversionContext) -> bool {
+    any_binding(pattern, cx, &|label| cx.is_function_scoped(label))
+}
+
+/// Whether `holds` of the label of one of the variables `pattern` binds.
+fn any_binding(
+    pattern: &BindingPattern,
+    cx: &ConversionContext,
+    holds: &dyn Fn(&str) -> bool,
+) -> bool {
+    match pattern {
+        BindingPattern::BindingIdentifier(ident) => {
+            holds(&cx.identifier_label(ident.span, &ident.name))
+        }
+        BindingPattern::ObjectPattern(object) => {
+            object.properties.iter().any(|property| any_binding(&property.value, cx, holds))
+                || object.rest.as_ref().is_some_and(|rest| any_binding(&rest.argument, cx, holds))
+        }
+        BindingPattern::ArrayPattern(array) => {
+            array.elements.iter().flatten().any(|element| any_binding(element, cx, holds))
+                || array.rest.as_ref().is_some_and(|rest| any_binding(&rest.argument, cx, holds))
+        }
+        BindingPattern::AssignmentPattern(assignment) => any_binding(&assignment.left, cx, holds),
+    }
+}
+
+/// The label of a variable declaration.
+///
+/// As written, the keyword: `ConstDeclaration`, `LetDeclaration`,
+/// `VarDeclaration`. In canonical mode the keyword is style where it says
+/// no more than the code does: a `let` or `var` that is never assigned to
+/// again is the `const` `prefer-const` would make it, so the label says
+/// whether the binding is `reassigned` and nothing else. (`using`
+/// declarations keep their keyword: disposal is behavior. So does a `var`
+/// that is `function_scoped`: one a `let` could not stand for.)
+pub(super) fn declaration_label(
+    kind: VariableDeclarationKind,
+    reassigned: bool,
+    function_scoped: bool,
+    cx: &ConversionContext,
+) -> String {
+    let is_plain = match kind {
+        VariableDeclarationKind::Var => !function_scoped,
+        VariableDeclarationKind::Let | VariableDeclarationKind::Const => true,
+        _ => false,
+    };
+    if cx.canonical && is_plain {
+        if reassigned { "LetDeclaration" } else { "ConstDeclaration" }.to_string()
+    } else {
+        format!("{kind:?}Declaration")
+    }
+}
+
+/// Canonical conversion of a declaration statement: one declaration per
+/// declarator, so `let a = 1, b = 2;` and `let a = 1; let b = 2;` are the
+/// same two statements, each lowered the way a declaration of one variable
+/// is (see [`lower_declaration_ternary`] and
+/// [`lower_destructuring_declaration`]).
+fn canonical_variable_declaration_nodes(
+    var_decl: &VariableDeclaration,
+    cx: &ConversionContext,
+) -> Vec<Rc<TreeNode>> {
+    // A `using` declaration is no `let` with two assignments: what it
+    // declares is disposed of.
+    let is_plain = matches!(
+        var_decl.kind,
+        VariableDeclarationKind::Var
+            | VariableDeclarationKind::Let
+            | VariableDeclarationKind::Const
+    );
+    let mut nodes = Vec::with_capacity(var_decl.declarations.len());
+    for declarator in &var_decl.declarations {
+        let ternary = if is_plain { lower_declaration_ternary(declarator, cx) } else { None };
+        if let Some(lowered) = ternary {
+            nodes.extend(lowered);
+        } else if let Some(lowered) = lower_destructuring_declaration(var_decl.kind, declarator, cx)
+        {
+            nodes.extend(lowered);
+        } else {
+            let label = declaration_label(
+                var_decl.kind,
+                binding_is_reassigned(&declarator.id, cx),
+                binding_is_function_scoped(&declarator.id, cx),
+                cx,
+            );
+            let mut node = TreeNode::new(label, "VariableDeclaration");
+            if let Some(declarator_node) = variable_declarator_to_tree_node(declarator, cx) {
+                node.add_child(declarator_node);
+            }
+            nodes.push(Rc::new(node));
+        }
+    }
+    nodes
+}
+
 pub(super) fn variable_declaration_to_tree_node(
     var_decl: &VariableDeclaration,
     cx: &ConversionContext,
 ) -> Option<Rc<TreeNode>> {
-    // Encode `var`/`let`/`const` directly into the label so a `const`
-    // declaration and a `let` declaration of the same shape don't collapse.
-    let label = format!("{:?}Declaration", var_decl.kind);
+    // The keyword is part of the label, so a `const` declaration and one
+    // whose variable is reassigned do not collapse (see
+    // `declaration_label`).
+    let any = |holds: fn(&BindingPattern, &ConversionContext) -> bool| {
+        var_decl.declarations.iter().any(|declarator| holds(&declarator.id, cx))
+    };
+    let label = declaration_label(
+        var_decl.kind,
+        any(binding_is_reassigned),
+        any(binding_is_function_scoped),
+        cx,
+    );
     let mut node = TreeNode::new(label, "VariableDeclaration");
 
     for decl in &var_decl.declarations {
@@ -589,7 +656,7 @@ pub(super) fn function_body_to_tree_node(
     for stmt in &body.statements {
         statements.extend(statement_to_tree_nodes(stmt, cx));
     }
-    Some(block_of(statements, cx))
+    Some(block_ending(statements, cx, Fallthrough::Return))
 }
 
 /// The directive prologue of a function body (`"use strict"`,
@@ -602,15 +669,41 @@ pub(super) fn directive_nodes(body: &FunctionBody) -> Vec<Rc<TreeNode>> {
         .collect()
 }
 
+/// The body of a loop holding `statements`: reaching its end begins the
+/// next iteration.
+pub(super) fn loop_body_of(statements: Vec<Rc<TreeNode>>, cx: &ConversionContext) -> Rc<TreeNode> {
+    block_ending(statements, cx, Fallthrough::Continue)
+}
+
 /// A block holding `statements`, after the canonical statement-list
 /// peepholes.
-pub(super) fn block_of(mut statements: Vec<Rc<TreeNode>>, cx: &ConversionContext) -> Rc<TreeNode> {
-    normalize_statement_nodes(&mut statements, cx);
+pub(super) fn block_of(statements: Vec<Rc<TreeNode>>, cx: &ConversionContext) -> Rc<TreeNode> {
+    block_ending(statements, cx, Fallthrough::Next)
+}
+
+/// [`block_of`] for a block whose end means `fallthrough`.
+pub(super) fn block_ending(
+    mut statements: Vec<Rc<TreeNode>>,
+    cx: &ConversionContext,
+    fallthrough: Fallthrough,
+) -> Rc<TreeNode> {
+    normalize_statement_nodes(&mut statements, cx, fallthrough);
     let mut block = make_node("BlockStatement", "BlockStatement");
     for statement in statements {
         block.add_child(statement);
     }
     Rc::new(block)
+}
+
+/// Canonical-mode conversion of a loop body (see [`loop_body_of`]);
+/// outside canonical mode, the statement as written.
+fn loop_body_to_block_node(stmt: &Statement, cx: &ConversionContext) -> Option<Rc<TreeNode>> {
+    if !cx.canonical {
+        return statement_to_tree_node(stmt, cx);
+    }
+    let mut statements = Vec::new();
+    flatten_statement_into(&mut statements, stmt, cx);
+    Some(loop_body_of(statements, cx))
 }
 
 pub(super) fn block_statement_to_tree_node(
@@ -632,7 +725,17 @@ pub(super) fn variable_declarator_to_tree_node(
     if let Some(pat_node) = binding_pattern_to_tree_node(&decl.id, cx) {
         node.add_child(pat_node);
     }
-    if let Some(init) = &decl.init {
+    // `let x = undefined;` declares what `let x;` does. Not so a `var`
+    // that names a variable which exists already (`function f(x) { var x
+    // = undefined; … }`): its initializer is an assignment that `var x;`
+    // does not make.
+    let resets_nothing =
+        !(decl.kind == VariableDeclarationKind::Var && binding_is_function_scoped(&decl.id, cx));
+    let init = decl
+        .init
+        .as_ref()
+        .filter(|init| !(cx.canonical && resets_nothing && is_undefined_expr(init, cx)));
+    if let Some(init) = init {
         if let Some(init_node) = expression_to_tree_node(init, cx) {
             node.add_child(init_node);
         }

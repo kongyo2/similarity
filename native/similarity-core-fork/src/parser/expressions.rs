@@ -2,23 +2,27 @@
 
 use oxc_ast::ast::{
     Argument, ArrayAssignmentTarget, ArrayExpressionElement, AssignmentOperator, AssignmentTarget,
-    AssignmentTargetMaybeDefault, AssignmentTargetProperty, BinaryOperator, CallExpression,
-    ChainElement, ComputedMemberExpression, Expression, LogicalOperator, ObjectAssignmentTarget,
-    ObjectPropertyKind, PrivateFieldExpression, PropertyKey, SimpleAssignmentTarget, Statement,
-    StaticMemberExpression, UnaryOperator, UpdateOperator,
+    AssignmentTargetMaybeDefault, AssignmentTargetProperty, BinaryExpression, BinaryOperator,
+    CallExpression, ChainElement, ComputedMemberExpression, ConditionalExpression, Expression,
+    LogicalOperator, ObjectAssignmentTarget, ObjectPropertyKind, PrivateFieldExpression,
+    PropertyKey, SimpleAssignmentTarget, Statement, StaticMemberExpression, UnaryOperator,
+    UpdateOperator,
 };
 use oxc_span::GetSpan;
 use std::rc::Rc;
 
 use super::jsx::{jsx_element_to_tree_node, jsx_fragment_to_tree_node};
-use super::lowering::canonical_return_nodes;
+use super::lowering::{canonical_return_nodes, normalize_ternary};
 use super::patterns::formal_parameters_to_tree_nodes;
+use super::peephole::{as_boolean_value, value_outlasts};
 use super::predicates::{
-    boolean_call_argument, classify_nullish_test, is_literal_operand, is_side_effect_free,
-    match_boolean_call, pure_expressions_equal, NullishTest,
+    boolean_call_argument, classify_nullish_test, classify_predicate, function_uses_own_receiver,
+    is_literal_operand, is_side_effect_free, match_boolean_call, pure_expressions_equal,
+    typeof_undefined_operand, NullishTest, Predicate,
 };
 use super::statements::{class_declaration_to_tree_node, function_body_to_tree_node};
 use super::{leaf, make_node, stamp, strip_parentheses, ConversionContext};
+use crate::function_extractor::is_plain_identifier;
 use crate::tree::TreeNode;
 
 /// Canonicalization for expressions whose value is discarded (statement
@@ -47,11 +51,11 @@ pub(super) fn statement_value_expression_to_tree_node(
     expression_to_tree_node(expr, cx)
 }
 
-/// Structural equality for the simple assignment-target shapes that show
-/// up on both sides of `x = x op E` / `this.x = this.x op E`. Used to
-/// decide whether an expanded assignment can contract onto the compound
-/// form; anything more exotic (computed members, chained paths) returns
-/// `false` and keeps the literal shape.
+/// Whether an assignment target and an expression are the same place: a
+/// variable, or a property of a side-effect-free chain (`x`, `this.x`,
+/// `state.user.name`). Used to decide whether `x = x op E` contracts onto
+/// the compound form; anything more exotic (computed members, calls)
+/// returns `false` and keeps the literal shape.
 pub(super) fn assignment_target_matches_expression(
     target: &AssignmentTarget,
     expr: &Expression,
@@ -65,17 +69,37 @@ pub(super) fn assignment_target_matches_expression(
             AssignmentTarget::StaticMemberExpression(member),
             Expression::StaticMemberExpression(expr_member),
         ) => {
-            if member.property.name != expr_member.property.name {
-                return false;
-            }
-            match (strip_parentheses(&member.object), strip_parentheses(&expr_member.object)) {
-                (Expression::ThisExpression(_), Expression::ThisExpression(_)) => true,
-                (Expression::Identifier(a), Expression::Identifier(b)) => a.name == b.name,
-                _ => false,
-            }
+            !member.optional
+                && !expr_member.optional
+                && member.property.name == expr_member.property.name
+                && is_side_effect_free(&member.object)
+                && pure_expressions_equal(&member.object, &expr_member.object)
         }
         _ => false,
     }
+}
+
+/// `target ||= value` (or `&&=`, `??=`), the way the operator itself
+/// converts.
+pub(super) fn logical_assignment_node(
+    operator: LogicalOperator,
+    target: &AssignmentTarget,
+    value: &Expression,
+    cx: &ConversionContext,
+) -> Rc<TreeNode> {
+    let operator = match operator {
+        LogicalOperator::Or => AssignmentOperator::LogicalOr,
+        LogicalOperator::And => AssignmentOperator::LogicalAnd,
+        LogicalOperator::Coalesce => AssignmentOperator::LogicalNullish,
+    };
+    let mut node = TreeNode::new(format!("{operator:?}"), "AssignmentExpression");
+    if let Some(target) = assignment_target_to_tree_node(target, cx) {
+        node.add_child(target);
+    }
+    if let Some(value) = expression_to_tree_node(value, cx) {
+        node.add_child(value);
+    }
+    Rc::new(node)
 }
 
 /// Lower `Object.assign({}, a, {k: v})` into the object-spread literal it
@@ -150,34 +174,44 @@ pub(super) fn nullish_comparison_node(
     Some(Rc::new(node))
 }
 
-/// Convert the *negation* of `expr` to a tree. Equality-family operators
-/// flip to their exact complements (`!(a === b)` ⇔ `a !== b`); `&&`/`||`
-/// distribute via De Morgan (exact under JS truthiness); everything else
-/// keeps a literal `!` wrapper. Ordering comparisons (`<`, `>=`, …) are
-/// deliberately NOT flipped — `!(a < b)` and `a >= b` disagree on NaN.
+/// Convert `!expr` — a boolean — to a tree: the negation of `expr` as a
+/// test (see [`negated_test_to_tree_node`]), made a boolean where it is
+/// not one by construction.
 pub(super) fn negated_expression_to_tree_node(
     expr: &Expression,
     cx: &ConversionContext,
 ) -> Option<Rc<TreeNode>> {
+    negated_test_to_tree_node(expr, cx).map(as_boolean_value)
+}
+
+/// Convert an expression that is truthy exactly when `expr` is falsy.
+/// Equality-family operators flip to their exact complements
+/// (`!(a === b)` ⇔ `a !== b`); `&&`/`||` distribute via De Morgan (exact
+/// under JS truthiness); `!x` cancels (`!!x` is as truthy as `x`);
+/// everything else keeps a literal `!` wrapper. Ordering comparisons (`<`,
+/// `>=`, …) are deliberately NOT flipped — `!(a < b)` and `a >= b`
+/// disagree on NaN.
+pub(super) fn negated_test_to_tree_node(
+    expr: &Expression,
+    cx: &ConversionContext,
+) -> Option<Rc<TreeNode>> {
     let expr = strip_parentheses(expr);
+    match classify_nullish_test(expr, cx) {
+        Some(NullishTest::IsNullish(subject)) => {
+            return nullish_comparison_node(subject, false, cx)
+        }
+        Some(NullishTest::NotNullish(subject)) => {
+            return nullish_comparison_node(subject, true, cx)
+        }
+        None => {}
+    }
+    if let Some(test) = classify_predicate(expr) {
+        let (answer, _) = predicate_answer(&test.predicate, cx)?;
+        return Some(if test.negated { answer } else { logical_not(answer) });
+    }
     if let Expression::BinaryExpression(bin) = expr {
-        let flipped = match bin.operator {
-            BinaryOperator::StrictEquality => Some("StrictInequality"),
-            BinaryOperator::StrictInequality => Some("StrictEquality"),
-            BinaryOperator::Equality => Some("Inequality"),
-            BinaryOperator::Inequality => Some("Equality"),
-            _ => None,
-        };
-        if let Some(label) = flipped {
-            let mut node = make_node(label, "BinaryExpression");
-            let (first, second) = equality_operand_order(&bin.left, &bin.right, cx);
-            if let Some(child) = expression_to_tree_node(first, cx) {
-                node.add_child(child);
-            }
-            if let Some(child) = expression_to_tree_node(second, cx) {
-                node.add_child(child);
-            }
-            return Some(Rc::new(node));
+        if let Some(node) = equality_comparison_node(bin, true, cx) {
+            return Some(node);
         }
     }
     if let Expression::LogicalExpression(log) = expr {
@@ -188,20 +222,102 @@ pub(super) fn negated_expression_to_tree_node(
         };
         if let Some(label) = distributed {
             let mut node = make_node(label, "LogicalExpression");
-            if let Some(child) = negated_expression_to_tree_node(&log.left, cx) {
+            if let Some(child) = negated_test_to_tree_node(&log.left, cx) {
                 node.add_child(child);
             }
-            if let Some(child) = negated_expression_to_tree_node(&log.right, cx) {
+            if let Some(child) = negated_test_to_tree_node(&log.right, cx) {
                 node.add_child(child);
             }
             return Some(Rc::new(node));
         }
     }
-    let mut node = make_node("LogicalNot", "UnaryExpression");
-    if let Some(child) = expression_to_tree_node(expr, cx) {
-        node.add_child(child);
+    if let Expression::UnaryExpression(unary) = expr {
+        if unary.operator == UnaryOperator::LogicalNot {
+            return test_expression_to_tree_node(&unary.argument, cx);
+        }
     }
+    if let Some(inner) = match_boolean_call(expr, cx) {
+        return negated_test_to_tree_node(inner, cx);
+    }
+    expression_to_tree_node(expr, cx).map(logical_not)
+}
+
+/// `!operand`.
+fn logical_not(operand: Rc<TreeNode>) -> Rc<TreeNode> {
+    let mut node = make_node("LogicalNot", "UnaryExpression");
+    node.add_child(operand);
+    Rc::new(node)
+}
+
+/// The expression that answers the question a [`Predicate`] comparison
+/// asks, and whether it is a boolean: `xs.length` (truthy when there is
+/// something), `xs.includes(x)`.
+fn predicate_answer(predicate: &Predicate, cx: &ConversionContext) -> Option<(Rc<TreeNode>, bool)> {
+    match predicate {
+        Predicate::Length(length) => Some((expression_to_tree_node(length, cx)?, false)),
+        Predicate::Includes { object, value } => {
+            let mut member = make_node(".", "StaticMemberExpression");
+            member.add_child(expression_to_tree_node(object, cx)?);
+            member.add_child(leaf("includes", "Identifier"));
+            let mut call = make_node("CallExpression", "CallExpression");
+            call.add_child(Rc::new(member));
+            call.add_child(expression_to_tree_node(value, cx)?);
+            Some((Rc::new(call), true))
+        }
+    }
+}
+
+/// Convert an equality comparison — `None` for any other operator — or,
+/// with `negate`, its exact complement.
+///
+/// A lone literal operand goes second (see [`equality_operand_order`]),
+/// and `typeof x === "undefined"` is the `x === undefined` it tests for
+/// (see [`typeof_undefined_operand`]).
+fn equality_comparison_node(
+    bin: &BinaryExpression,
+    negate: bool,
+    cx: &ConversionContext,
+) -> Option<Rc<TreeNode>> {
+    let (equal, mut strict) = match bin.operator {
+        BinaryOperator::StrictEquality => (true, true),
+        BinaryOperator::StrictInequality => (false, true),
+        BinaryOperator::Equality => (true, false),
+        BinaryOperator::Inequality => (false, false),
+        _ => return None,
+    };
+    let typeof_operand = if cx.canonical { typeof_undefined_operand(bin, cx) } else { None };
+    let (first, second) = if let Some(operand) = typeof_operand {
+        // `typeof` yields a string: the loose comparison is the strict one.
+        strict = true;
+        (expression_to_tree_node(operand, cx), Some(leaf("undefined", "Identifier")))
+    } else {
+        let (first, second) = if cx.canonical {
+            equality_operand_order(&bin.left, &bin.right, cx)
+        } else {
+            (&bin.left, &bin.right)
+        };
+        (expression_to_tree_node(first, cx), expression_to_tree_node(second, cx))
+    };
+    let label = match (equal != negate, strict) {
+        (true, true) => "StrictEquality",
+        (false, true) => "StrictInequality",
+        (true, false) => "Equality",
+        (false, false) => "Inequality",
+    };
+    let mut node = make_node(label, "BinaryExpression");
+    node.add_child(first?);
+    node.add_child(second?);
     Some(Rc::new(node))
+}
+
+/// Convert `!!expr` / `Boolean(expr)` — the boolean that says whether
+/// `expr` is truthy: `expr` as a test, made a boolean where it is not one
+/// by construction (`Boolean(a === b)` is `a === b`).
+pub(super) fn boolean_value_to_tree_node(
+    expr: &Expression,
+    cx: &ConversionContext,
+) -> Option<Rc<TreeNode>> {
+    test_expression_to_tree_node(expr, cx).map(as_boolean_value)
 }
 
 /// Yoda normalization for the symmetric equality operators: when exactly
@@ -220,10 +336,11 @@ pub(super) fn equality_operand_order<'a, 'b>(
     }
 }
 
-/// Boolean-context simplification: strip `!!` pairs and `Boolean(...)`
-/// wrappers from an expression consumed only for its truthiness (an
-/// `if`/`while`/`for`/ternary test). Value positions keep them — there
-/// `!!x` and `x` are different values.
+/// Convert an expression consumed only for its truthiness — the test of
+/// an `if`, a loop or a ternary, the operand of `!`. `!!x` and
+/// `Boolean(x)` are as truthy as `x`, and so are the operands of `&&` and
+/// `||` in such a place: `if (!!a && Boolean(b))` tests `a && b`. Value
+/// positions keep the wrappers — there `!!x` and `x` are different values.
 pub(super) fn test_expression_to_tree_node(
     expr: &Expression,
     cx: &ConversionContext,
@@ -231,25 +348,41 @@ pub(super) fn test_expression_to_tree_node(
     if !cx.canonical {
         return expression_to_tree_node(expr, cx);
     }
-    let mut current = strip_parentheses(expr);
-    loop {
-        if let Expression::UnaryExpression(outer) = current {
-            if outer.operator == UnaryOperator::LogicalNot {
-                if let Expression::UnaryExpression(inner) = strip_parentheses(&outer.argument) {
-                    if inner.operator == UnaryOperator::LogicalNot {
-                        current = strip_parentheses(&inner.argument);
-                        continue;
-                    }
+    let expr = strip_parentheses(expr);
+    match expr {
+        Expression::UnaryExpression(unary) if unary.operator == UnaryOperator::LogicalNot => {
+            negated_test_to_tree_node(&unary.argument, cx)
+        }
+        Expression::LogicalExpression(log) if log.operator != LogicalOperator::Coalesce => {
+            match classify_nullish_test(expr, cx) {
+                Some(NullishTest::IsNullish(subject)) => {
+                    return nullish_comparison_node(subject, true, cx);
                 }
+                Some(NullishTest::NotNullish(subject)) => {
+                    return nullish_comparison_node(subject, false, cx);
+                }
+                None => {}
+            }
+            let mut node = TreeNode::new(format!("{:?}", log.operator), "LogicalExpression");
+            if let Some(left) = test_expression_to_tree_node(&log.left, cx) {
+                node.add_child(left);
+            }
+            if let Some(right) = test_expression_to_tree_node(&log.right, cx) {
+                node.add_child(right);
+            }
+            Some(stamp(Rc::new(node), expr.span()))
+        }
+        _ => {
+            if let Some(test) = classify_predicate(expr) {
+                let (answer, _) = predicate_answer(&test.predicate, cx)?;
+                return Some(if test.negated { logical_not(answer) } else { answer });
+            }
+            match match_boolean_call(expr, cx) {
+                Some(inner) => test_expression_to_tree_node(inner, cx),
+                None => expression_to_tree_node(expr, cx),
             }
         }
-        if let Some(inner) = match_boolean_call(current, cx) {
-            current = strip_parentheses(inner);
-            continue;
-        }
-        break;
     }
-    expression_to_tree_node(current, cx)
 }
 
 pub(super) fn expression_to_tree_node(
@@ -393,31 +526,65 @@ fn convert_expression(expr: &Expression, cx: &ConversionContext) -> Option<Rc<Tr
             Some(Rc::new(node))
         }
         Expression::BinaryExpression(bin_expr) => {
-            let mut node = TreeNode::new(format!("{:?}", bin_expr.operator), "BinaryExpression");
-
-            // Symmetric equality operators put a lone literal operand
-            // second, so Yoda-style `5 === x` matches `x === 5`.
-            let (first, second) = if cx.canonical
-                && matches!(
-                    bin_expr.operator,
-                    BinaryOperator::StrictEquality
-                        | BinaryOperator::StrictInequality
-                        | BinaryOperator::Equality
-                        | BinaryOperator::Inequality
-                ) {
-                equality_operand_order(&bin_expr.left, &bin_expr.right, cx)
-            } else {
-                (&bin_expr.left, &bin_expr.right)
+            if cx.canonical {
+                // `x == undefined` is `x == null`: loose equality cannot
+                // tell the two apart.
+                match classify_nullish_test(expr, cx) {
+                    Some(NullishTest::IsNullish(subject)) => {
+                        return nullish_comparison_node(subject, true, cx);
+                    }
+                    Some(NullishTest::NotNullish(subject)) => {
+                        return nullish_comparison_node(subject, false, cx);
+                    }
+                    None => {}
+                }
+                // `xs.length === 0` is `!xs.length`, `xs.indexOf(x) !== -1`
+                // is `xs.includes(x)`: as a value, the boolean.
+                if let Some(test) = classify_predicate(expr) {
+                    let (answer, is_boolean) = predicate_answer(&test.predicate, cx)?;
+                    return Some(if test.negated {
+                        logical_not(answer)
+                    } else if is_boolean {
+                        answer
+                    } else {
+                        as_boolean_value(answer)
+                    });
+                }
+            }
+            if let Some(node) = equality_comparison_node(bin_expr, false, cx) {
+                return Some(node);
+            }
+            let left = expression_to_tree_node(&bin_expr.left, cx);
+            let right = expression_to_tree_node(&bin_expr.right, cx);
+            // `b > a` is `a < b` read from the other side: the comparison
+            // is shown on `<` / `<=`. The operands change places only when
+            // one of them cannot notice: it does nothing, and the other
+            // one cannot change what it is worth. Evaluating two calls in
+            // the other order is a different program, and so is `x > (x =
+            // 2)` read as `(x = 2) < x`.
+            type Operand = Option<Rc<TreeNode>>;
+            let unnoticed = |quiet: &Expression, value: &Operand, other: &Operand| {
+                is_side_effect_free(quiet)
+                    && value.as_ref().is_some_and(|value| value_outlasts(value, other, cx))
             };
-
-            if let Some(left_node) = expression_to_tree_node(first, cx) {
-                node.add_child(left_node);
+            let mirrored = match bin_expr.operator {
+                BinaryOperator::GreaterThan => Some("LessThan"),
+                BinaryOperator::GreaterEqualThan => Some("LessEqualThan"),
+                _ => None,
             }
-
-            if let Some(right_node) = expression_to_tree_node(second, cx) {
-                node.add_child(right_node);
+            .filter(|_| {
+                cx.canonical
+                    && (unnoticed(&bin_expr.left, &left, &right)
+                        || unnoticed(&bin_expr.right, &right, &left))
+            });
+            let (label, first, second) = match mirrored {
+                Some(label) => (label.to_string(), right, left),
+                None => (format!("{:?}", bin_expr.operator), left, right),
+            };
+            let mut node = TreeNode::new(label, "BinaryExpression");
+            for operand in [first, second].into_iter().flatten() {
+                node.add_child(operand);
             }
-
             Some(Rc::new(node))
         }
         Expression::LogicalExpression(log_expr) => {
@@ -485,6 +652,22 @@ fn convert_expression(expr: &Expression, cx: &ConversionContext) -> Option<Rc<Tr
                     }
                 }
             }
+            // `x = x || y` is `x ||= y` for a target that reads the way
+            // it writes — and likewise `&&`, `??`. (The compound form
+            // skips the assignment when it would change nothing, which
+            // only a setter could tell.)
+            if cx.canonical && assign.operator == AssignmentOperator::Assign {
+                if let Expression::LogicalExpression(logical) = strip_parentheses(&assign.right) {
+                    if assignment_target_matches_expression(&assign.left, &logical.left) {
+                        return Some(logical_assignment_node(
+                            logical.operator,
+                            &assign.left,
+                            &logical.right,
+                            cx,
+                        ));
+                    }
+                }
+            }
             // Operator (=, +=, -=, etc.) directly distinguishes assignment
             // shapes that would otherwise look identical.
             let mut node = TreeNode::new(format!("{:?}", assign.operator), "AssignmentExpression");
@@ -532,6 +715,13 @@ fn convert_expression(expr: &Expression, cx: &ConversionContext) -> Option<Rc<Tr
                 let test = strip_parentheses(&cond.test);
                 let consequent = strip_parentheses(&cond.consequent);
                 let alternate = strip_parentheses(&cond.alternate);
+                // `c ? true : false` is the boolean `c` stands for, and
+                // `c ? false : true` its negation.
+                match boolean_literal_branches(cond) {
+                    Some((true, false)) => return boolean_value_to_tree_node(test, cx),
+                    Some((false, true)) => return negated_expression_to_tree_node(test, cx),
+                    _ => {}
+                }
                 // Nullish-defaulting ternaries contract onto `??`:
                 //   `x == null ? d : x` ⇔ `x != null ? x : d` ⇔ `x ?? d`.
                 match classify_nullish_test(test, cx) {
@@ -585,7 +775,22 @@ fn convert_expression(expr: &Expression, cx: &ConversionContext) -> Option<Rc<Tr
                 }
             }
             let mut node = make_node("ConditionalExpression", "ConditionalExpression");
-            if let Some(test_node) = test_expression_to_tree_node(&cond.test, cx) {
+            if cx.canonical {
+                // A negated test shows its positive form, branches
+                // swapped: `!c ? a : b` is `c ? b : a`.
+                let normalized = normalize_ternary(cond, cx);
+                if let Some(test_node) = normalized.render_test() {
+                    node.add_child(test_node);
+                }
+                if let Some(cons_node) = expression_to_tree_node(normalized.consequent, cx) {
+                    node.add_child(cons_node);
+                }
+                if let Some(alt_node) = expression_to_tree_node(normalized.alternate, cx) {
+                    node.add_child(alt_node);
+                }
+                return Some(Rc::new(node));
+            }
+            if let Some(test_node) = expression_to_tree_node(&cond.test, cx) {
                 node.add_child(test_node);
             }
             if let Some(cons_node) = expression_to_tree_node(&cond.consequent, cx) {
@@ -736,6 +941,26 @@ fn convert_expression(expr: &Expression, cx: &ConversionContext) -> Option<Rc<Tr
             Some(Rc::new(node))
         }
         Expression::FunctionExpression(func) => {
+            // An anonymous `function` that never looks at its own `this`
+            // or `arguments` is the arrow `prefer-arrow-callback` would
+            // make it.
+            if cx.canonical
+                && !func.generator
+                && func.id.is_none()
+                && !function_uses_own_receiver(func)
+            {
+                let label = if func.r#async { "AsyncArrowFunction" } else { "ArrowFunction" };
+                let mut node = make_node(label, "ArrowFunctionExpression");
+                for parameter in formal_parameters_to_tree_nodes(&func.params, cx) {
+                    node.add_child(parameter);
+                }
+                if let Some(body) =
+                    func.body.as_ref().and_then(|b| function_body_to_tree_node(b, cx))
+                {
+                    node.add_child(body);
+                }
+                return Some(Rc::new(node));
+            }
             let label = if func.r#async {
                 if func.generator {
                     "AsyncGeneratorFunctionExpression"
@@ -770,8 +995,25 @@ fn convert_expression(expr: &Expression, cx: &ConversionContext) -> Option<Rc<Tr
     }
 }
 
-/// `object.property` / `object?.property`.
+/// `object.property` / `object?.property`, read.
 pub(super) fn static_member_node(
+    mem: &StaticMemberExpression,
+    cx: &ConversionContext,
+) -> Rc<TreeNode> {
+    // `Number.parseInt` and `Number.parseFloat` are the globals `parseInt`
+    // and `parseFloat` — the same function objects.
+    if cx.canonical && !mem.optional && is_global(&mem.object, "Number", cx) {
+        if let name @ ("parseInt" | "parseFloat") = mem.property.name.as_str() {
+            return leaf(name, "Identifier");
+        }
+    }
+    static_member_target_node(mem, cx)
+}
+
+/// `object.property` as written. This is also the target of an assignment
+/// or update: `Number.parseInt = f` sets a property of `Number`, where
+/// `parseInt = f` sets the global.
+pub(super) fn static_member_target_node(
     mem: &StaticMemberExpression,
     cx: &ConversionContext,
 ) -> Rc<TreeNode> {
@@ -874,13 +1116,12 @@ pub(super) fn call_expression_node(call: &CallExpression, cx: &ConversionContext
         // `Boolean(x)` ⇔ `!!x` — same value for every input. Canonical
         // form is the double negation.
         if let Some(argument) = boolean_call_argument(call, cx) {
-            let mut inner = make_node("LogicalNot", "UnaryExpression");
-            if let Some(child) = expression_to_tree_node(argument, cx) {
-                inner.add_child(child);
+            if let Some(node) = boolean_value_to_tree_node(argument, cx) {
+                return node;
             }
-            let mut outer = make_node("LogicalNot", "UnaryExpression");
-            outer.add_child(Rc::new(inner));
-            return Rc::new(outer);
+        }
+        if let Some(node) = lower_builtin_call(call, cx) {
+            return node;
         }
     }
     let mut node =
@@ -894,6 +1135,94 @@ pub(super) fn call_expression_node(call: &CallExpression, cx: &ConversionContext
         }
     }
     Rc::new(node)
+}
+
+/// Whether `expr` is the global `name`: an identifier spelled that way
+/// which the fragment does not declare.
+fn is_global(expr: &Expression, name: &str, cx: &ConversionContext) -> bool {
+    matches!(
+        strip_parentheses(expr),
+        Expression::Identifier(ident) if ident.name == name && !cx.is_locally_bound(ident.span)
+    )
+}
+
+/// Calls of builtins that newer syntax or a newer builtin spells directly:
+///
+///   * `Math.pow(a, b)` — `a ** b` (`prefer-exponentiation-operator`);
+///   * `Object.prototype.hasOwnProperty.call(o, k)`, also through `{}` or
+///     `Object` itself — `Object.hasOwn(o, k)` (`prefer-object-has-own`).
+fn lower_builtin_call(call: &CallExpression, cx: &ConversionContext) -> Option<Rc<TreeNode>> {
+    if call.optional {
+        return None;
+    }
+    let Expression::StaticMemberExpression(callee) = strip_parentheses(&call.callee) else {
+        return None;
+    };
+    if callee.optional {
+        return None;
+    }
+    let plain_arguments = |count: usize| -> Option<Vec<&Expression>> {
+        (call.arguments.len() == count)
+            .then(|| call.arguments.iter().map(Argument::as_expression).collect())
+            .flatten()
+    };
+    match callee.property.name.as_str() {
+        "pow" if is_global(&callee.object, "Math", cx) => {
+            let arguments = plain_arguments(2)?;
+            // `Math.pow(2n, 3n)` throws where `2n ** 3n` is `8n`.
+            let is_bigint = |argument: &&Expression| {
+                matches!(strip_parentheses(argument), Expression::BigIntLiteral(_))
+            };
+            if arguments.iter().any(is_bigint) {
+                return None;
+            }
+            let mut node = make_node("Exponential", "BinaryExpression");
+            node.add_child(expression_to_tree_node(arguments[0], cx)?);
+            node.add_child(expression_to_tree_node(arguments[1], cx)?);
+            Some(Rc::new(node))
+        }
+        "call" => {
+            // <Object.prototype | {} | Object>.hasOwnProperty.call(o, k)
+            let Expression::StaticMemberExpression(method) = strip_parentheses(&callee.object)
+            else {
+                return None;
+            };
+            if method.optional || method.property.name.as_str() != "hasOwnProperty" {
+                return None;
+            }
+            let holds_the_method = match strip_parentheses(&method.object) {
+                Expression::ObjectExpression(object) => object.properties.is_empty(),
+                Expression::StaticMemberExpression(prototype) => {
+                    !prototype.optional
+                        && prototype.property.name.as_str() == "prototype"
+                        && is_global(&prototype.object, "Object", cx)
+                }
+                holder => is_global(holder, "Object", cx),
+            };
+            if !holds_the_method {
+                return None;
+            }
+            let arguments = plain_arguments(2)?;
+            let mut member = make_node(".", "StaticMemberExpression");
+            member.add_child(leaf("Object", "Identifier"));
+            member.add_child(leaf("hasOwn", "Identifier"));
+            let mut node = make_node("CallExpression", "CallExpression");
+            node.add_child(Rc::new(member));
+            node.add_child(expression_to_tree_node(arguments[0], cx)?);
+            node.add_child(expression_to_tree_node(arguments[1], cx)?);
+            Some(Rc::new(node))
+        }
+        _ => None,
+    }
+}
+
+/// `true` / `false` in both branches of a ternary: the two values.
+pub(super) fn boolean_literal_branches(cond: &ConditionalExpression) -> Option<(bool, bool)> {
+    let literal = |expr: &Expression| match strip_parentheses(expr) {
+        Expression::BooleanLiteral(literal) => Some(literal.value),
+        _ => None,
+    };
+    Some((literal(&cond.consequent)?, literal(&cond.alternate)?))
 }
 
 pub(super) fn argument_to_tree_node(
@@ -962,18 +1291,19 @@ pub(super) fn object_property_to_tree_node(
 /// time. `{ [id]: value }` reads the variable `id` for its key and
 /// `{ id: value }` does not, yet both keys convert to an identifier named
 /// `id`; the label keeps the two members apart. A literal in brackets
-/// (`{ ["id"]: value }`) is the static key it spells.
+/// (`{ ["id"]: value }`) is the static key it spells — but for
+/// `{ ["__proto__"]: value }`, a property of that name, where the plain
+/// key sets the prototype.
 pub(super) fn member_label(
     static_label: &'static str,
     key: &PropertyKey,
     computed: bool,
 ) -> &'static str {
-    let is_literal_key = matches!(
-        key,
-        PropertyKey::StringLiteral(_)
-            | PropertyKey::NumericLiteral(_)
-            | PropertyKey::BigIntLiteral(_)
-    );
+    let is_literal_key = match key {
+        PropertyKey::StringLiteral(text) => text.value != "__proto__",
+        PropertyKey::NumericLiteral(_) | PropertyKey::BigIntLiteral(_) => true,
+        _ => false,
+    };
     if computed && !is_literal_key {
         "ComputedProperty"
     } else {
@@ -987,6 +1317,17 @@ pub(super) fn property_key_to_tree_node(
 ) -> Option<Rc<TreeNode>> {
     match key {
         PropertyKey::StaticIdentifier(ident) => Some(leaf(ident.name.as_str(), "Identifier")),
+        // `{ "name": value }` is `{ name: value }`: whether the key of a
+        // member is quoted is the formatter's choice (`quote-props`).
+        // (`object["name"]` stays apart from `object.name`: under
+        // `noPropertyAccessFromIndexSignature` the brackets say the key is
+        // data, and twins that differ in such a key are parameterizable
+        // duplicates like any that differ in a literal.)
+        PropertyKey::StringLiteral(text)
+            if cx.canonical && is_plain_identifier(text.value.as_str()) =>
+        {
+            Some(leaf(text.value.as_str(), "Identifier"))
+        }
         PropertyKey::PrivateIdentifier(ident) => {
             Some(leaf(&format!("#{}", ident.name.as_str()), "PrivateIdentifier"))
         }
@@ -1006,7 +1347,7 @@ pub(super) fn assignment_target_to_tree_node(
         AssignmentTarget::ObjectAssignmentTarget(object) => {
             object_assignment_target_node(object, cx)
         }
-        AssignmentTarget::StaticMemberExpression(mem) => static_member_node(mem, cx),
+        AssignmentTarget::StaticMemberExpression(mem) => static_member_target_node(mem, cx),
         AssignmentTarget::ComputedMemberExpression(mem) => element_access_node(mem, cx),
         AssignmentTarget::PrivateFieldExpression(mem) => private_field_node(mem, cx),
         _ => leaf("AssignmentTarget", "AssignmentTarget"),
@@ -1126,7 +1467,7 @@ pub(super) fn simple_assignment_target_to_tree_node(
         SimpleAssignmentTarget::AssignmentTargetIdentifier(ident) => {
             leaf(&cx.identifier_label(ident.span, &ident.name), "Identifier")
         }
-        SimpleAssignmentTarget::StaticMemberExpression(mem) => static_member_node(mem, cx),
+        SimpleAssignmentTarget::StaticMemberExpression(mem) => static_member_target_node(mem, cx),
         SimpleAssignmentTarget::ComputedMemberExpression(mem) => element_access_node(mem, cx),
         SimpleAssignmentTarget::PrivateFieldExpression(mem) => private_field_node(mem, cx),
         _ => leaf("SimpleAssignmentTarget", "SimpleAssignmentTarget"),

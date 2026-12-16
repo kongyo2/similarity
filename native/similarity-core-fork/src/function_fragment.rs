@@ -6,15 +6,10 @@
 //! convert to the same tree whether they were written as a declaration, an
 //! arrow, a method or an object member.
 
-use std::rc::Rc;
-
 use crate::function_extractor::{
     is_plain_identifier, FunctionDefinition, FunctionType, MethodKind, SourceForm,
 };
-use crate::parser::{
-    parse_and_convert_to_tree_canonical, parse_and_convert_to_tree_canonical_with_aliases,
-};
-use crate::tree::TreeNode;
+use crate::parser::{parse_canonical_views, CanonicalViews};
 
 /// The comparison fragment of a function and the top-level binding it
 /// declares, which is what a self-alias resolves to.
@@ -329,22 +324,20 @@ pub(crate) fn parse_function_for_comparison(
     filename: &str,
     func: &FunctionDefinition,
     source: &str,
-) -> Result<Rc<TreeNode>, String> {
+) -> Result<CanonicalViews, String> {
     let fragment = build_normalized_fragment(func, source);
     let parsed = match &func.self_alias {
         // The fragment declares the function under one binding; the other
         // name it is reachable under resolves to the same declaration.
-        Some(alias) => parse_and_convert_to_tree_canonical_with_aliases(
-            filename,
-            &fragment.text,
-            &[(alias.clone(), fragment.binding)],
-        ),
-        None => parse_and_convert_to_tree_canonical(filename, &fragment.text),
+        Some(alias) => {
+            parse_canonical_views(filename, &fragment.text, &[(alias.clone(), fragment.binding)])
+        }
+        None => parse_canonical_views(filename, &fragment.text, &[]),
     };
     parsed.or_else(|error| {
         // Fall back to the declaration as written, so an edge case the
         // normalizer breaks still compares.
         let standalone = standalone_source(func, source).ok_or(error)?;
-        parse_and_convert_to_tree_canonical(filename, &standalone.text)
+        parse_canonical_views(filename, &standalone.text, &[])
     })
 }

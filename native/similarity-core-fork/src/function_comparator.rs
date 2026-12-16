@@ -5,7 +5,9 @@ use std::rc::Rc;
 
 use crate::apted::{PreparedTree, SymbolTable};
 use crate::function_atoms::{dependent_statements_permuted, AtomSets, BodyStatements};
-use crate::function_extractor::{extract_functions, FunctionDefinition};
+#[cfg(test)]
+use crate::function_extractor::extract_functions;
+use crate::function_extractor::FunctionDefinition;
 use crate::function_fragment::parse_function_for_comparison;
 use crate::tree::TreeNode;
 use crate::tsed::{prepared_tsed, prepared_tsed_with_threshold, TSEDOptions};
@@ -27,17 +29,49 @@ impl SimilarityResult {
     }
 }
 
-/// A function ready to be compared: its canonical tree, the same tree
-/// prepared for the edit distance, and what the scoring layers read off
-/// it. Each of those is the same for every pair the function takes part
-/// in, so it is computed once — the scoring layers' the first time a pair
-/// gets far enough to need it.
-struct ComparableFunction<'a> {
-    func: &'a FunctionDefinition,
+/// One canonical tree of a function, the same tree prepared for the edit
+/// distance, and what the scoring layers read off it. Each of those is the
+/// same for every pair the function takes part in, so it is computed once
+/// — the scoring layers' the first time a pair gets far enough to need it.
+struct View {
     tree: Rc<TreeNode>,
     prepared: PreparedTree,
     atoms: OnceCell<AtomSets>,
     body_statements: OnceCell<Option<BodyStatements>>,
+}
+
+impl View {
+    fn of(tree: Rc<TreeNode>, symbols: &mut SymbolTable) -> Self {
+        Self {
+            prepared: symbols.prepare(&tree),
+            tree,
+            atoms: OnceCell::new(),
+            body_statements: OnceCell::new(),
+        }
+    }
+
+    /// The size the token cutoff is measured on: the nodes of the tree.
+    fn token_count(&self) -> u32 {
+        u32::try_from(self.prepared.len()).unwrap_or(u32::MAX)
+    }
+
+    fn atoms(&self) -> &AtomSets {
+        self.atoms.get_or_init(|| AtomSets::of(&self.tree))
+    }
+
+    fn body_statements(&self) -> Option<&BodyStatements> {
+        self.body_statements.get_or_init(|| BodyStatements::of(&self.tree)).as_ref()
+    }
+}
+
+/// A function ready to be compared.
+struct ComparableFunction<'a> {
+    func: &'a FunctionDefinition,
+    /// The canonical tree.
+    view: View,
+    /// The function with the loops that fill an array left as loops, when
+    /// it has one (see [`crate::parser::CanonicalViews`]).
+    with_loops: Option<View>,
     yields_promise: OnceCell<bool>,
 }
 
@@ -50,23 +84,19 @@ impl<'a> ComparableFunction<'a> {
         source: &str,
         symbols: &mut SymbolTable,
     ) -> Result<Self, String> {
-        let tree = parse_function_for_comparison(filename, func, source)?;
+        let views = parse_function_for_comparison(filename, func, source)?;
         Ok(Self {
             func,
-            prepared: symbols.prepare(&tree),
-            tree,
-            atoms: OnceCell::new(),
-            body_statements: OnceCell::new(),
+            view: View::of(views.tree, symbols),
+            with_loops: views.with_loops.map(|tree| View::of(tree, symbols)),
             yields_promise: OnceCell::new(),
         })
     }
 
-    fn atoms(&self) -> &AtomSets {
-        self.atoms.get_or_init(|| AtomSets::of(&self.tree))
-    }
-
-    fn body_statements(&self) -> Option<&BodyStatements> {
-        self.body_statements.get_or_init(|| BodyStatements::of(&self.tree)).as_ref()
+    /// The views the function is compared in: its canonical tree, and
+    /// the one that keeps its loops where it has one.
+    fn views(&self) -> impl Iterator<Item = &View> {
+        std::iter::once(&self.view).chain(&self.with_loops)
     }
 
     /// Whether the function visibly hands its callers a promise without
@@ -75,17 +105,18 @@ impl<'a> ComparableFunction<'a> {
     /// `new Promise(…)` or a `Promise.*(…)` call.
     fn yields_promise(&self) -> bool {
         self.func.declares_promise_return
-            || *self
-                .yields_promise
-                .get_or_init(|| fragment_awaits(&self.tree) || fragment_returns_promise(&self.tree))
+            || *self.yields_promise.get_or_init(|| {
+                fragment_awaits(&self.view.tree) || fragment_returns_promise(&self.view.tree)
+            })
     }
 }
 
-/// Compare similarity between two functions.
+/// The similarity of two functions, each parsed from its own source.
 ///
 /// # Errors
 ///
 /// Returns an error when either function cannot be parsed on its own.
+#[cfg(test)]
 pub fn compare_functions(
     func1: &FunctionDefinition,
     func2: &FunctionDefinition,
@@ -93,34 +124,18 @@ pub fn compare_functions(
     source2: &str,
     options: &TSEDOptions,
 ) -> Result<f64, String> {
-    compare_functions_with_threshold(func1, func2, source1, source2, options, 0.0)
-}
-
-/// Variant that allows callers to provide a similarity threshold so the
-/// edit-distance computation can give up early when the result is provably
-/// below `threshold`. For such pairs the returned similarity is `0.0`, so
-/// callers should still apply their own `>= threshold` check before
-/// recording the pair.
-///
-/// # Errors
-///
-/// Returns an error when either function cannot be parsed on its own.
-pub fn compare_functions_with_threshold(
-    func1: &FunctionDefinition,
-    func2: &FunctionDefinition,
-    source1: &str,
-    source2: &str,
-    options: &TSEDOptions,
-    threshold: f64,
-) -> Result<f64, String> {
     let mut symbols = SymbolTable::new();
     let left = ComparableFunction::parse("func1.ts", func1, source1, &mut symbols)?;
     let right = ComparableFunction::parse("func2.ts", func2, source2, &mut symbols)?;
-    Ok(score_pair(&left, &right, &symbols, options, threshold))
+    Ok(score_pair(&left, &right, &symbols, options, 0.0))
 }
 
-/// The similarity of two functions prepared by `symbols`.
-#[allow(clippy::cast_precision_loss)]
+/// The similarity of two functions prepared by `symbols`: that of their
+/// canonical trees, or — where one of them fills an array in a loop — that
+/// of the trees with such loops left as loops, when those are closer.
+/// Either function may keep its loops next to the other one's calls: one
+/// of two loops may be a call in the other function already, while its
+/// other loop is none in this one.
 fn score_pair(
     left: &ComparableFunction,
     right: &ComparableFunction,
@@ -128,8 +143,33 @@ fn score_pair(
     options: &TSEDOptions,
     threshold: f64,
 ) -> f64 {
-    let size1 = left.prepared.len() as f64;
-    let size2 = right.prepared.len() as f64;
+    // A view below the token cutoff is not compared: the cutoff holds for
+    // the trees that are scored, whichever view let the function in.
+    let fits =
+        |view: &&View| options.min_tokens.is_none_or(|minimum| view.token_count() >= minimum);
+    let mut similarity = 0.0f64;
+    for left_view in left.views().filter(fits) {
+        for right_view in right.views().filter(fits) {
+            similarity = similarity
+                .max(score_views(left, left_view, right, right_view, symbols, options, threshold));
+        }
+    }
+    similarity
+}
+
+/// The similarity of one view of each of two functions.
+#[allow(clippy::cast_precision_loss)]
+fn score_views(
+    left: &ComparableFunction,
+    left_view: &View,
+    right: &ComparableFunction,
+    right_view: &View,
+    symbols: &SymbolTable,
+    options: &TSEDOptions,
+    threshold: f64,
+) -> f64 {
+    let size1 = left_view.prepared.len() as f64;
+    let size2 = right_view.prepared.len() as f64;
     // Pre-filter by size ratio. The minimum edit distance is at least
     // `|size1 - size2| * min(delete_cost, insert_cost)` (one tree has to
     // consume the size gap via deletes or inserts at that per-op rate),
@@ -168,8 +208,8 @@ fn score_pair(
         // costliest step of a scan, ran to the end for every pair sharing
         // little more than half its nodes.)
         let sim = prepared_tsed_with_threshold(
-            &left.prepared,
-            &right.prepared,
+            &left_view.prepared,
+            &right_view.prepared,
             symbols,
             options,
             threshold,
@@ -179,7 +219,7 @@ fn score_pair(
         }
         sim
     } else {
-        prepared_tsed(&left.prepared, &right.prepared, symbols, options)
+        prepared_tsed(&left_view.prepared, &right_view.prepared, symbols, options)
     };
 
     // Apply line-count size penalty for short functions if enabled. This is a
@@ -233,7 +273,7 @@ fn score_pair(
     // twins differing only in data constants are parameterizable
     // duplicates (the corpus's F-P02 precedent).
     if similarity > 0.6 {
-        let difference = left.atoms().difference(right.atoms());
+        let difference = left_view.atoms().difference(right_view.atoms());
         if difference.control > 0 {
             similarity = similarity.min(0.72);
         } else if difference.missing_in_left > 0 && difference.missing_in_right > 0 {
@@ -267,7 +307,7 @@ fn score_pair(
     // pair gets a distinctness multiplier; independent statements (two
     // unrelated `const`s swapped) reorder freely and stay untouched.
     if similarity >= 0.8
-        && dependent_statements_permuted(left.body_statements(), right.body_statements())
+        && dependent_statements_permuted(left_view.body_statements(), right_view.body_statements())
     {
         similarity *= 0.85;
     }
@@ -431,11 +471,12 @@ pub fn find_similar_function_pairs(
             else {
                 continue;
             };
-            // The token gate is measured on the tree that gets compared,
-            // so the gate and the score agree.
+            // The token gate is measured on the trees that get compared,
+            // so the gate and the score agree: a function is in when one
+            // of its views is large enough, and only such views are
+            // scored (see `score_pair`).
             if let Some(min_tokens) = options.min_tokens {
-                let tree_size = u32::try_from(function.prepared.len()).unwrap_or(u32::MAX);
-                if tree_size < min_tokens {
+                if !function.views().any(|view| view.token_count() >= min_tokens) {
                     continue;
                 }
             }
@@ -486,11 +527,13 @@ pub fn find_similar_function_pairs(
 }
 
 /// A file that could not be analyzed, with the reason.
+#[cfg(test)]
 pub type SkippedFile = (String, String);
 
 /// [`find_similar_function_pairs`] over `(path, source text)` pairs: the
 /// functions are extracted first, and the files that cannot be analyzed
 /// are returned next to the pairs. Pairs carry their two file paths.
+#[cfg(test)]
 #[must_use]
 pub fn find_similar_functions_in_files(
     files: &[(String, String)],
@@ -532,6 +575,7 @@ pub fn find_similar_functions_in_files(
 /// # Errors
 ///
 /// Returns an error when the file cannot be analyzed.
+#[cfg(test)]
 pub fn find_similar_functions_in_file(
     filename: &str,
     source_text: &str,
@@ -550,6 +594,7 @@ pub fn find_similar_functions_in_file(
 /// Find similar functions across files (cross-file pairs only; same-file
 /// pairs are the domain of [`find_similar_functions_in_file`]). Files that
 /// cannot be analyzed are skipped.
+#[cfg(test)]
 #[must_use]
 pub fn find_similar_functions_across_files(
     files: &[(String, String)],

@@ -11,7 +11,7 @@ fn canonical_tree(source: &str) -> Rc<TreeNode> {
 }
 
 fn structural_options() -> APTEDOptions {
-    APTEDOptions { rename_cost: 0.3, compare_values: false, ..Default::default() }
+    APTEDOptions { rename_cost: 0.3, delete_cost: 1.0, insert_cost: 1.0 }
 }
 
 fn assert_canonically_equal(source1: &str, source2: &str) {
@@ -129,10 +129,36 @@ fn prepend_fold_does_not_contract() {
 }
 
 #[test]
-fn logical_assignment_does_not_contract() {
-    assert_canonically_distinct(
+fn logical_assignment_contracts_onto_its_operator() {
+    assert_canonically_equal(
         "function f(x: boolean, y: boolean) { x = x && y; return x; }",
         "function f(x: boolean, y: boolean) { x &&= y; return x; }",
+    );
+    assert_canonically_equal(
+        "function f(o: { tags?: string[] }) { o.tags = o.tags ?? []; return o; }",
+        "function f(o: { tags?: string[] }) { o.tags ??= []; return o; }",
+    );
+    // The guarded assignment is the same statement.
+    assert_canonically_equal(
+        "function f(o: { label?: string }) { if (!o.label) { o.label = 'none'; } return o; }",
+        "function f(o: { label?: string }) { o.label ||= 'none'; return o; }",
+    );
+    assert_canonically_equal(
+        "function f(o: { label?: string }) { if (o.label == null) o.label = 'none'; return o; }",
+        "function f(o: { label?: string }) { o.label ??= 'none'; return o; }",
+    );
+    assert_canonically_equal(
+        "function f(cache: Map<string, number> | null) { cache || (cache = new Map()); return cache; }",
+        "function f(cache: Map<string, number> | null) { cache ||= new Map(); return cache; }",
+    );
+    // Another operator, or another variable, is another statement.
+    assert_canonically_distinct(
+        "function f(x: boolean, y: boolean) { x = x && y; return x; }",
+        "function f(x: boolean, y: boolean) { x ||= y; return x; }",
+    );
+    assert_canonically_distinct(
+        "function f(x: boolean, y: boolean, z: boolean) { x = y && z; return x; }",
+        "function f(x: boolean, y: boolean, z: boolean) { x &&= z; return x; }",
     );
 }
 
@@ -622,6 +648,57 @@ fn index_loop_equals_for_of() {
     handle(item);
   }
 }",
+    );
+}
+
+#[test]
+fn an_index_that_only_reads_the_element_is_the_loop_over_the_elements() {
+    // `prefer-for-of`: the element needs no name of its own.
+    assert_canonically_equal(
+        "function f(items: string[]) { for (let i = 0; i < items.length; i++) { handle(items[i]); } }",
+        "function f(items: string[]) { for (const item of items) { handle(item); } }",
+    );
+    // However often it is read.
+    assert_canonically_equal(
+        "function f(rows: Row[], out: string[]) { for (let i = 0; i < rows.length; i++) { if (rows[i].ok) { out.push(rows[i].name); } } }",
+        "function f(rows: Row[], out: string[]) { for (const row of rows) { if (row.ok) { out.push(row.name); } } }",
+    );
+    // Writing the element needs the index…
+    assert_canonically_distinct(
+        "function f(xs: number[]) { for (let i = 0; i < xs.length; i++) { xs[i] = xs[i] * 2; } }",
+        "function f(xs: number[]) { for (const x of xs) { use(x * 2); } }",
+    );
+    assert_canonically_distinct(
+        "function f(xs: number[]) { for (let i = 0; i < xs.length; i++) { xs[i]++; } }",
+        "function f(xs: number[]) { for (let x of xs) { x++; } }",
+    );
+    // …in whatever way it is written: as the target of a destructuring,
+    // with a default, as its rest, or as the variable of an inner loop.
+    assert_canonically_distinct(
+        "function f(xs: number[], pair: number[]) { for (let i = 0; i < xs.length; i++) { [xs[i]] = pair; } }",
+        "function f(xs: number[], pair: number[]) { for (let x of xs) { [x] = pair; } }",
+    );
+    assert_canonically_distinct(
+        "function f(xs: number[], pair: number[]) { for (let i = 0; i < xs.length; i++) { [xs[i] = 0] = pair; } }",
+        "function f(xs: number[], pair: number[]) { for (let x of xs) { [x = 0] = pair; } }",
+    );
+    assert_canonically_distinct(
+        "function f(xs: number[][], all: number[]) { for (let i = 0; i < xs.length; i++) { [...xs[i]] = all; } }",
+        "function f(xs: number[][], all: number[]) { for (let x of xs) { [...x] = all; } }",
+    );
+    assert_canonically_distinct(
+        "function f(xs: number[], ys: number[]) { for (let i = 0; i < xs.length; i++) { for (xs[i] of ys) { use(ys); } } }",
+        "function f(xs: number[], ys: number[]) { for (let x of xs) { for (x of ys) { use(ys); } } }",
+    );
+    // Writing a property of the element is reading the element.
+    assert_canonically_equal(
+        "function f(rows: Row[]) { for (let i = 0; i < rows.length; i++) { rows[i].seen = true; } }",
+        "function f(rows: Row[]) { for (const row of rows) { row.seen = true; } }",
+    );
+    // …and so does reading another array at the same position.
+    assert_canonically_distinct(
+        "function f(xs: number[], ys: number[]) { for (let i = 0; i < xs.length; i++) { use(xs[i], ys[i]); } }",
+        "function f(xs: number[], ys: number[]) { for (const x of xs) { use(x, ys[0]); } }",
     );
 }
 
@@ -1181,4 +1258,894 @@ fn converted_nodes_know_the_source_they_come_from() {
     assert_eq!(text_of("ObjectProperty"), ["sum", "rate"]);
     assert_eq!(text_of("ForOfStatement").len(), 1);
     assert!(text_of("ForOfStatement")[0].starts_with("for (const row of rows) {"));
+}
+
+// ---------------------------------------------------------------------
+// 0.10.0 — equivalences from the behavior-preserving rewrites catalogued
+// in the clone-robustness literature (SCT, CloneGen) and in the lint
+// rules that apply them.
+// ---------------------------------------------------------------------
+
+#[test]
+fn a_declaration_of_several_variables_is_several_declarations() {
+    assert_canonically_equal(
+        "function f(rows: number[]) { let total = 0, count = 0; for (const row of rows) { total += row; count += 1; } return total / count; }",
+        "function f(rows: number[]) { let total = 0; let count = 0; for (const row of rows) { total += row; count += 1; } return total / count; }",
+    );
+}
+
+#[test]
+fn the_declaration_keyword_says_only_whether_the_variable_is_reassigned() {
+    assert_canonically_equal(
+        "function f(user: { name: string }) { let label = user.name.trim(); var size = label.length; return label + size; }",
+        "function f(user: { name: string }) { const label = user.name.trim(); const size = label.length; return label + size; }",
+    );
+    assert_canonically_equal(
+        "function f(xs: number[]) { let n = 0; for (let x of xs) { n += x; } return n; }",
+        "function f(xs: number[]) { var n = 0; for (const x of xs) { n += x; } return n; }",
+    );
+    // A variable that is assigned again is not a constant.
+    assert_canonically_distinct(
+        "function f(a: number) { let x = a * 2; x = x + 1; return x; }",
+        "function f(a: number) { const x = a * 2; const y = x + 1; return y; }",
+    );
+}
+
+#[test]
+fn a_declaration_joins_the_assignment_that_initializes_it() {
+    assert_canonically_equal(
+        "function f(rows: number[]) { let total; let count; total = 0; count = rows.length; for (const row of rows) { total += row; } return total / count; }",
+        "function f(rows: number[]) { let total = 0; const count = rows.length; for (const row of rows) { total += row; } return total / count; }",
+    );
+    assert_canonically_equal(
+        "function f(a: number) { let x = undefined; x = a + 1; return x * 2; }",
+        "function f(a: number) { const x = a + 1; return x * 2; }",
+    );
+    // Not when the variable is read before, or by, the assignment.
+    assert_canonically_distinct(
+        "function f(a: number, log: (v: unknown) => void) { let x; log(x); x = a; return x; }",
+        "function f(a: number, log: (v: unknown) => void) { log(undefined); const x = a; return x; }",
+    );
+}
+
+#[test]
+fn for_each_over_a_pattern_is_for_of_over_the_pattern() {
+    assert_canonically_equal(
+        "function f(entries: [string, number][], out: string[]) { entries.forEach(([key, value]) => { out.push(key + value); }); }",
+        "function f(entries: [string, number][], out: string[]) { for (const [key, value] of entries) { out.push(key + value); } }",
+    );
+    assert_canonically_equal(
+        "function f(rows: { id: string }[], out: string[]) { rows.forEach(({ id }) => out.push(id)); }",
+        "function f(rows: { id: string }[], out: string[]) { for (const { id } of rows) { out.push(id); } }",
+    );
+}
+
+#[test]
+fn a_return_in_a_for_each_callback_is_the_continue_of_the_loop() {
+    let callback = "function f(rows: { ok: boolean; id: string }[], out: string[]) { rows.forEach((row) => { if (!row.ok) { return; } out.push(row.id); }); }";
+    assert_canonically_equal(
+        callback,
+        "function f(rows: { ok: boolean; id: string }[], out: string[]) { for (const row of rows) { if (!row.ok) { continue; } out.push(row.id); } }",
+    );
+    // A `return` in the loop ends the function, not the iteration.
+    assert_canonically_distinct(
+        callback,
+        "function f(rows: { ok: boolean; id: string }[], out: string[]) { for (const row of rows) { if (!row.ok) { return; } out.push(row.id); } }",
+    );
+}
+
+#[test]
+fn for_each_callbacks_that_are_no_loop_body_stay_calls() {
+    // A returned value is no loop statement.
+    assert_canonically_distinct(
+        "function f(rows: number[], out: number[]) { rows.forEach((row) => { if (row < 0) { return out.push(0); } out.push(row); }); }",
+        "function f(rows: number[], out: number[]) { for (const row of rows) { if (row < 0) { continue; } out.push(row); } }",
+    );
+    // A `return` inside a loop of the callback leaves both loops.
+    assert_canonically_distinct(
+        "function f(rows: number[][], out: number[]) { rows.forEach((row) => { for (const cell of row) { if (cell < 0) { return; } out.push(cell); } }); }",
+        "function f(rows: number[][], out: number[]) { for (const row of rows) { for (const cell of row) { if (cell < 0) { continue; } out.push(cell); } } }",
+    );
+    // A `function` callback has a `this` of its own.
+    assert_canonically_distinct(
+        "function f(this: { out: number[] }, rows: number[]) { rows.forEach(function (row) { this.out.push(row); }); }",
+        "function f(this: { out: number[] }, rows: number[]) { for (const row of rows) { this.out.push(row); } }",
+    );
+}
+
+#[test]
+fn a_short_circuit_statement_is_an_if() {
+    assert_canonically_equal(
+        "function f(done: (() => void) | undefined, ready: boolean, init: () => void) { ready || init(); done && done(); }",
+        "function f(done: (() => void) | undefined, ready: boolean, init: () => void) { if (!ready) { init(); } if (done) { done(); } }",
+    );
+    assert_canonically_equal(
+        "function f(ok: boolean, yes: () => void, no: () => void) { ok ? yes() : no(); }",
+        "function f(ok: boolean, yes: () => void, no: () => void) { if (ok) { yes(); } else { no(); } }",
+    );
+    // As a value the operator keeps its meaning.
+    assert_canonically_distinct(
+        "function f(a: number, b: () => number) { const v = a && b(); return v; }",
+        "function f(a: number, b: () => number) { let v; if (a) { v = b(); } return v; }",
+    );
+}
+
+#[test]
+fn a_boolean_spelled_as_two_branches_is_the_boolean() {
+    assert_canonically_equal(
+        "function f(a: number, b: number) { if (a === b) { return true; } return false; }",
+        "function f(a: number, b: number) { return a === b; }",
+    );
+    assert_canonically_equal(
+        "function f(a: number, b: number) { if (a === b) { return false; } else { return true; } }",
+        "function f(a: number, b: number) { return a !== b; }",
+    );
+    assert_canonically_equal(
+        "function f(a: number, b: number) { return a > b ? true : false; }",
+        "function f(a: number, b: number) { return a > b; }",
+    );
+    assert_canonically_equal(
+        "function f(xs: number[], x: number) { const missing = xs.some((y) => y === x) ? false : true; return missing; }",
+        "function f(xs: number[], x: number) { const missing = !xs.some((y) => y === x); return missing; }",
+    );
+    assert_canonically_equal(
+        "function f(o: { ok: boolean }, n: number) { if (n > 0) { o.ok = true; } else { o.ok = false; } }",
+        "function f(o: { ok: boolean }, n: number) { o.ok = n > 0; }",
+    );
+    // A value that is no boolean becomes one: `x ? true : false` is `!!x`.
+    assert_canonically_equal(
+        "function f(x: string) { return x ? true : false; }",
+        "function f(x: string) { return !!x; }",
+    );
+    assert_canonically_distinct(
+        "function f(x: string) { return x ? true : false; }",
+        "function f(x: string) { return x; }",
+    );
+    // The same value on both sides is no boolean of the test.
+    assert_canonically_distinct(
+        "function f(a: number) { if (a > 0) { return true; } return true; }",
+        "function f(a: number) { return a > 0; }",
+    );
+}
+
+#[test]
+fn a_guard_clause_is_the_nested_conditional() {
+    // Fowler's "replace nested conditional with guard clauses".
+    assert_canonically_equal(
+        "function f(cache: Map<string, number>, key: string, emit: (v: number) => void) { const hit = cache.get(key); if (hit === undefined) { return; } emit(hit); cache.delete(key); }",
+        "function f(cache: Map<string, number>, key: string, emit: (v: number) => void) { const hit = cache.get(key); if (hit !== undefined) { emit(hit); cache.delete(key); } }",
+    );
+    assert_canonically_equal(
+        "function f(a: boolean, b: boolean, x: () => void, y: () => void) { if (!a) return; x(); if (!b) return; y(); }",
+        "function f(a: boolean, b: boolean, x: () => void, y: () => void) { if (a) { x(); if (b) { y(); } } }",
+    );
+    // In a loop the guard continues.
+    assert_canonically_equal(
+        "function f(orders: { paid: boolean; total: number }[]) { let sum = 0; for (const order of orders) { if (!order.paid) { continue; } sum += order.total; } return sum; }",
+        "function f(orders: { paid: boolean; total: number }[]) { let sum = 0; for (const order of orders) { if (order.paid) { sum += order.total; } } return sum; }",
+    );
+    // An `if`/`else` at the end is a guard that returns.
+    assert_canonically_equal(
+        "function f(ok: boolean, work: () => void, log: (m: string) => void) { if (ok) { work(); log('done'); } else { log('skipped'); } }",
+        "function f(ok: boolean, work: () => void, log: (m: string) => void) { if (!ok) { log('skipped'); return; } work(); log('done'); }",
+    );
+    // A `return` at the very end says nothing.
+    assert_canonically_equal(
+        "function f(log: (m: string) => void) { log('a'); log('b'); return; }",
+        "function f(log: (m: string) => void) { log('a'); log('b'); }",
+    );
+}
+
+#[test]
+fn a_conditional_that_is_not_last_is_no_guard() {
+    assert_canonically_distinct(
+        "function f(c: boolean, a: () => void, b: () => void) { if (c) { a(); } b(); }",
+        "function f(c: boolean, a: () => void, b: () => void) { if (!c) { return; } a(); b(); }",
+    );
+    // Leaving the loop is not leaving the iteration.
+    assert_canonically_distinct(
+        "function f(xs: number[], use: (x: number) => void) { for (const x of xs) { if (x > 0) { use(x); } } }",
+        "function f(xs: number[], use: (x: number) => void) { for (const x of xs) { if (!(x > 0)) { return; } use(x); } }",
+    );
+    assert_canonically_distinct(
+        "function f(xs: number[], use: (x: number) => void) { for (const x of xs) { if (x > 0) { use(x); } } }",
+        "function f(xs: number[], use: (x: number) => void) { for (const x of xs) { if (!(x > 0)) { break; } use(x); } }",
+    );
+}
+
+#[test]
+fn the_single_jump_is_the_guard_whatever_the_test() {
+    // The long branch stays at the level of the function.
+    assert_canonically_equal(
+        "function f(x: number | null, g: (n: number) => number) { if (x === null) { throw new Error('missing'); } const y = g(x); return y * 2; }",
+        "function f(x: number | null, g: (n: number) => number) { if (x !== null) { const y = g(x); return y * 2; } throw new Error('missing'); }",
+    );
+    assert_canonically_equal(
+        "function f(x: number | null, g: (n: number) => number) { if (x !== null) { const y = g(x); return y * 2; } else { throw new Error('missing'); } }",
+        "function f(x: number | null, g: (n: number) => number) { if (x === null) throw new Error('missing'); const y = g(x); return y * 2; }",
+    );
+    // Between two jumps the positive test decides, as before.
+    assert_canonically_equal(
+        "function f(a: number, b: number) { if (a !== b) { return 'diff'; } return 'same'; }",
+        "function f(a: number, b: number) { if (a === b) { return 'same'; } return 'diff'; }",
+    );
+    // …also when the negation is spread over a condition.
+    assert_canonically_equal(
+        "function f(a: boolean, b: boolean) { if (!a || !b) { return 'no'; } return 'yes'; }",
+        "function f(a: boolean, b: boolean) { if (a && b) { return 'yes'; } return 'no'; }",
+    );
+}
+
+#[test]
+fn nested_conditions_are_one_condition() {
+    assert_canonically_equal(
+        "function f(a: boolean, b: boolean, run: () => void, log: () => void) { if (a) { if (b) { run(); } } log(); }",
+        "function f(a: boolean, b: boolean, run: () => void, log: () => void) { if (a && b) { run(); } log(); }",
+    );
+    // An inner `else` belongs to the inner test alone.
+    assert_canonically_distinct(
+        "function f(a: boolean, b: boolean, run: () => void, other: () => void, log: () => void) { if (a) { if (b) { run(); } else { other(); } } log(); }",
+        "function f(a: boolean, b: boolean, run: () => void, other: () => void, log: () => void) { if (a && b) { run(); } else { other(); } log(); }",
+    );
+}
+
+#[test]
+fn guards_that_do_the_same_are_one_guard() {
+    assert_canonically_equal(
+        "function f(s: string | null, max: number) { if (s === null) { return 'invalid'; } if (s.length > max) { return 'invalid'; } return s.trim(); }",
+        "function f(s: string | null, max: number) { if (s === null || s.length > max) { return 'invalid'; } return s.trim(); }",
+    );
+    assert_canonically_equal(
+        "function f(a: boolean, b: boolean, run: () => void, log: () => void) { if (a) { run(); } else if (b) { run(); } log(); }",
+        "function f(a: boolean, b: boolean, run: () => void, log: () => void) { if (a || b) { run(); } log(); }",
+    );
+    assert_canonically_distinct(
+        "function f(s: string | null, max: number) { if (s === null) { return 'missing'; } if (s.length > max) { return 'too long'; } return s.trim(); }",
+        "function f(s: string | null, max: number) { if (s === null || s.length > max) { return 'missing'; } return s.trim(); }",
+    );
+}
+
+#[test]
+fn a_length_compared_with_zero_is_its_truthiness() {
+    assert_canonically_equal(
+        "function f(queue: string[], backlog: string[]) { if (!queue.length) { return 'idle'; } return backlog.length ? 'busy' : 'free'; }",
+        "function f(queue: string[], backlog: string[]) { if (queue.length === 0) { return 'idle'; } return backlog.length > 0 ? 'busy' : 'free'; }",
+    );
+    assert_canonically_equal(
+        "function f(seen: Set<string>) { const empty = seen.size === 0; return empty; }",
+        "function f(seen: Set<string>) { const empty = !seen.size; return empty; }",
+    );
+    assert_canonically_equal(
+        "function f(xs: number[]) { return 0 < xs.length; }",
+        "function f(xs: number[]) { return xs.length !== 0; }",
+    );
+    // Another bound, or another property, is another test.
+    assert_canonically_distinct(
+        "function f(xs: number[]) { return xs.length > 1; }",
+        "function f(xs: number[]) { return xs.length > 0; }",
+    );
+    assert_canonically_distinct(
+        "function f(o: { count: number }) { return o.count === 0; }",
+        "function f(o: { count: number }) { return !o.count; }",
+    );
+}
+
+#[test]
+fn typeof_undefined_is_the_comparison_with_undefined() {
+    assert_canonically_equal(
+        "function f(value: number | undefined, fallback: number) { if (typeof value === 'undefined') { return fallback; } return value; }",
+        "function f(value: number | undefined, fallback: number) { if (value === undefined) { return fallback; } return value; }",
+    );
+    assert_canonically_equal(
+        "function f(o: { limit?: number }) { return typeof o.limit != 'undefined' ? o.limit : 10; }",
+        "function f(o: { limit?: number }) { return o.limit !== undefined ? o.limit : 10; }",
+    );
+    // A global may not exist at all: `typeof` is how to ask.
+    assert_canonically_distinct(
+        "function f() { return typeof window === 'undefined'; }",
+        "function f() { return window === undefined; }",
+    );
+}
+
+#[test]
+fn index_of_against_not_found_is_includes() {
+    assert_canonically_equal(
+        "function f(allowed: string[], name: string) { if (allowed.indexOf(name) === -1) { return 'unknown'; } return name.indexOf('admin') >= 0 ? 'admin' : 'user'; }",
+        "function f(allowed: string[], name: string) { if (!allowed.includes(name)) { return 'unknown'; } return name.includes('admin') ? 'admin' : 'user'; }",
+    );
+    assert_canonically_equal(
+        "function f(xs: number[], x: number) { return xs.indexOf(x) !== -1; }",
+        "function f(xs: number[], x: number) { return xs.includes(x); }",
+    );
+    // A position is not a membership test.
+    assert_canonically_distinct(
+        "function f(xs: number[], x: number) { return xs.indexOf(x) > 0; }",
+        "function f(xs: number[], x: number) { return xs.includes(x); }",
+    );
+}
+
+#[test]
+fn undefined_spelled_out_is_undefined_left_out() {
+    assert_canonically_equal(
+        "function f(map: Map<string, string>, key: string) { if (!map.has(key)) { return undefined; } return map.get(key); }",
+        "function f(map: Map<string, string>, key: string) { if (!map.has(key)) { return; } return map.get(key); }",
+    );
+    assert_canonically_equal(
+        "function f(a: number) { let seen = undefined; if (a > 0) { seen = a; } return seen; }",
+        "function f(a: number) { let seen; if (a > 0) { seen = a; } return seen; }",
+    );
+}
+
+#[test]
+fn a_quoted_key_is_the_key() {
+    assert_canonically_equal(
+        "function f(accept: string, token: string) { return { 'accept': accept, 'authorization': token, 'x-type': 1 }; }",
+        "function f(accept: string, token: string) { return { accept: accept, authorization: token, 'x-type': 1 }; }",
+    );
+    // A key that is no identifier stays a string.
+    assert_canonically_distinct(
+        "function f(v: string) { return { 'content-type': v }; }",
+        "function f(v: string) { return { contentType: v }; }",
+    );
+    // Reading through brackets names the key as data; it is not the
+    // member access.
+    assert_canonically_distinct(
+        "function f(row: Record<string, string>) { return row['db_name']; }",
+        "function f(row: Record<string, string>) { return row.db_name; }",
+    );
+}
+
+#[test]
+fn a_comparison_reads_the_same_from_either_side() {
+    assert_canonically_equal(
+        "function f(items: number[], limit: number) { const kept = []; for (const item of items) { if (item < limit) { kept.push(item); } } return kept; }",
+        "function f(items: number[], limit: number) { const kept = []; for (const item of items) { if (limit > item) { kept.push(item); } } return kept; }",
+    );
+    assert_canonically_equal(
+        "function f(n: number, cap: number) { return 0 < n && cap >= n; }",
+        "function f(n: number, cap: number) { return n > 0 && n <= cap; }",
+    );
+    assert_canonically_distinct(
+        "function f(a: number, b: number) { return a < b; }",
+        "function f(a: number, b: number) { return a > b; }",
+    );
+    // Two calls are made in the order they are written.
+    assert_canonically_distinct(
+        "function f(a: () => number, b: () => number) { return a() > b(); }",
+        "function f(a: () => number, b: () => number) { return b() < a(); }",
+    );
+}
+
+#[test]
+fn builtins_with_two_spellings_are_one() {
+    assert_canonically_equal(
+        "function f(base: number, exponent: number) { return Math.pow(base, 2) * Math.pow(10, exponent); }",
+        "function f(base: number, exponent: number) { return base ** 2 * 10 ** exponent; }",
+    );
+    assert_canonically_equal(
+        "function f(a: string, b: string) { return Number.parseInt(a, 10) + Number.parseFloat(b); }",
+        "function f(a: string, b: string) { return parseInt(a, 10) + parseFloat(b); }",
+    );
+    assert_canonically_equal(
+        "function f(o: object, k: string) { return Object.prototype.hasOwnProperty.call(o, k); }",
+        "function f(o: object, k: string) { return Object.hasOwn(o, k); }",
+    );
+    assert_canonically_equal(
+        "function f(o: object, k: string) { return {}.hasOwnProperty.call(o, k); }",
+        "function f(o: object, k: string) { return Object.hasOwn(o, k); }",
+    );
+    // A local of the same name is not the builtin.
+    assert_canonically_distinct(
+        "function f(Math: { pow(a: number, b: number): number }, x: number) { return Math.pow(x, 2); }",
+        "function f(Math: { pow(a: number, b: number): number }, x: number) { return x ** 2; }",
+    );
+    // `o.hasOwnProperty(k)` asks the object, which may answer for itself.
+    assert_canonically_distinct(
+        "function f(o: object, k: string) { return o.hasOwnProperty(k); }",
+        "function f(o: object, k: string) { return Object.hasOwn(o, k); }",
+    );
+}
+
+#[test]
+fn an_anonymous_function_without_a_receiver_is_an_arrow() {
+    assert_canonically_equal(
+        "function f(users: { name: string; age: number }[]) { return users.filter(function (user) { return user.age >= 18; }).map(function (user) { return user.name; }); }",
+        "function f(users: { name: string; age: number }[]) { return users.filter((user) => user.age >= 18).map((user) => user.name); }",
+    );
+    // `this` and `arguments` are the function's own.
+    assert_canonically_distinct(
+        "function f(this: { min: number }, ages: number[]) { return ages.filter(function (age) { return age >= this.min; }); }",
+        "function f(this: { min: number }, ages: number[]) { return ages.filter((age) => age >= this.min); }",
+    );
+    assert_canonically_distinct(
+        "function f(run: (g: () => number) => number) { return run(function () { return arguments.length; }); }",
+        "function f(run: (g: () => number) => number) { return run(() => arguments.length); }",
+    );
+}
+
+#[test]
+fn a_ternary_shows_its_positive_test() {
+    assert_canonically_equal(
+        "function f(c: boolean, a: number, b: number, use: (n: number) => void) { use(!c ? a : b); }",
+        "function f(c: boolean, a: number, b: number, use: (n: number) => void) { use(c ? b : a); }",
+    );
+    assert_canonically_equal(
+        "function f(x: string, y: string, use: (n: number) => void) { use(x !== y ? 1 : 2); }",
+        "function f(x: string, y: string, use: (n: number) => void) { use(x === y ? 2 : 1); }",
+    );
+    assert_canonically_distinct(
+        "function f(c: boolean, a: number, b: number, use: (n: number) => void) { use(!c ? a : b); }",
+        "function f(c: boolean, a: number, b: number, use: (n: number) => void) { use(c ? a : b); }",
+    );
+}
+
+#[test]
+fn truthiness_reaches_through_logical_operators_in_a_test() {
+    assert_canonically_equal(
+        "function f(a: string, b: string, run: () => void, log: () => void) { if (!!a && Boolean(b)) { run(); } log(); }",
+        "function f(a: string, b: string, run: () => void, log: () => void) { if (a && b) { run(); } log(); }",
+    );
+    assert_canonically_equal(
+        "function f(a: number, b: number) { return !!(a === b); }",
+        "function f(a: number, b: number) { return a === b; }",
+    );
+    assert_canonically_equal(
+        "function f(x: string | null) { return x == undefined ? 'none' : x; }",
+        "function f(x: string | null) { return x == null ? 'none' : x; }",
+    );
+    // As a value `!!a` is a boolean and `a` is not.
+    assert_canonically_distinct(
+        "function f(a: string) { const v = !!a; return v; }",
+        "function f(a: string) { const v = a; return v; }",
+    );
+}
+
+#[test]
+fn a_result_variable_is_the_result_returned_where_it_is_known() {
+    assert_canonically_equal(
+        "function f(o: { vip: boolean; total: number }, base: number) { let fee; if (o.vip) { fee = 0; } else if (o.total > 100) { fee = base / 2; } else { fee = base; } return fee; }",
+        "function f(o: { vip: boolean; total: number }, base: number) { if (o.vip) { return 0; } if (o.total > 100) { return base / 2; } return base; }",
+    );
+    assert_canonically_equal(
+        "function f(user: { name: string; nick?: string }) { let label = user.name; if (user.nick) { label = user.nick; } return label; }",
+        "function f(user: { name: string; nick?: string }) { if (user.nick) { return user.nick; } return user.name; }",
+    );
+    assert_canonically_equal(
+        "function f(n: number, max: number) { const bounded = n > max ? max : n; return bounded; }",
+        "function f(n: number, max: number) { return n > max ? max : n; }",
+    );
+    // An initial value that must be computed first stays where it is.
+    assert_canonically_distinct(
+        "function f(next: () => string, user: { nick?: string }) { let label = next(); if (user.nick) { label = user.nick; } return label; }",
+        "function f(next: () => string, user: { nick?: string }) { if (user.nick) { return user.nick; } return next(); }",
+    );
+    // A branch that reads the variable needs it.
+    assert_canonically_distinct(
+        "function f(a: number, c: boolean) { let x = a; if (c) { x = x + 1; } return x; }",
+        "function f(a: number, c: boolean) { if (c) { return a; } return a; }",
+    );
+}
+
+#[test]
+fn a_counting_while_is_the_for_loop() {
+    assert_canonically_equal(
+        "function f(grid: number[][], n: number) { let trace = 0; let i = 0; while (i < n) { trace += grid[i][i]; i++; } return trace; }",
+        "function f(grid: number[][], n: number) { let trace = 0; for (let i = 0; i < n; i++) { trace += grid[i][i]; } return trace; }",
+    );
+    // …and through it, the loop over the elements.
+    assert_canonically_equal(
+        "function f(xs: number[], use: (x: number) => void) { let i = 0; while (i < xs.length) { const x = xs[i]; use(x); i += 1; } }",
+        "function f(xs: number[], use: (x: number) => void) { for (const x of xs) { use(x); } }",
+    );
+    // A `continue` would skip the step.
+    assert_canonically_distinct(
+        "function f(xs: number[], use: (x: number) => void) { let i = 0; while (i < xs.length) { if (xs[i] < 0) { continue; } use(xs[i]); i++; } }",
+        "function f(xs: number[], use: (x: number) => void) { for (let i = 0; i < xs.length; i++) { if (xs[i] < 0) { continue; } use(xs[i]); } }",
+    );
+}
+
+#[test]
+fn a_loop_that_checks_last_is_do_while() {
+    assert_canonically_equal(
+        "function f(read: () => string | null, out: string[]) { let line; do { line = read(); out.push(String(line)); } while (line !== null); }",
+        "function f(read: () => string | null, out: string[]) { let line; while (true) { line = read(); out.push(String(line)); if (line === null) break; } }",
+    );
+    // The body of `while` may not run at all.
+    assert_canonically_distinct(
+        "function f(read: () => string | null, out: string[]) { let line = null; do { line = read(); out.push(String(line)); } while (line !== null); }",
+        "function f(read: () => string | null, out: string[]) { let line = null; while (line !== null) { line = read(); out.push(String(line)); } }",
+    );
+}
+
+#[test]
+fn exclusive_cases_have_no_order() {
+    assert_canonically_equal(
+        "function f(kind: string) { switch (kind) { case 'small': return 1; case 'medium': return 5; case 'large': return 10; default: return 0; } }",
+        "function f(kind: string) { switch (kind) { case 'large': return 10; case 'small': return 1; case 'medium': return 5; default: return 0; } }",
+    );
+    assert_canonically_equal(
+        "function f(code: number) { if (code === 404) { return 'missing'; } if (code === 500) { return 'broken'; } return 'ok'; }",
+        "function f(code: number) { if (code === 500) { return 'broken'; } if (code === 404) { return 'missing'; } return 'ok'; }",
+    );
+    // Tests that are no comparison of one value with literals run in
+    // order.
+    assert_canonically_distinct(
+        "function f(a: number, b: number) { if (a > 0) { return 'a'; } if (b > 0) { return 'b'; } return 'none'; }",
+        "function f(a: number, b: number) { if (b > 0) { return 'b'; } if (a > 0) { return 'a'; } return 'none'; }",
+    );
+}
+
+#[test]
+fn a_computation_used_once_is_the_computation_in_place() {
+    assert_canonically_equal(
+        "function f(price: number, qty: number, rate: number) { const subtotal = price * qty; const tax = subtotal * rate; const total = subtotal + tax; return total; }",
+        "function f(price: number, qty: number, rate: number) { const subtotal = price * qty; return subtotal + subtotal * rate; }",
+    );
+    // A call runs where it is written.
+    assert_canonically_distinct(
+        "function f(next: () => number, log: (n: number) => void) { const a = next(); log(1); return a + 1; }",
+        "function f(next: () => number, log: (n: number) => void) { log(1); return next() + 1; }",
+    );
+    // A value read before a loop is not the value read inside it.
+    assert_canonically_distinct(
+        "function f(n: number, xs: number[]) { const limit = n * 2; let hits = 0; for (const x of xs) { n += 1; if (x < limit) { hits += 1; } } return hits; }",
+        "function f(n: number, xs: number[]) { let hits = 0; for (const x of xs) { n += 1; if (x < n * 2) { hits += 1; } } return hits; }",
+    );
+}
+
+#[test]
+fn a_sequence_statement_is_its_statements() {
+    assert_canonically_equal(
+        "function f(a: () => void, b: () => void) { a(), b(); }",
+        "function f(a: () => void, b: () => void) { a(); b(); }",
+    );
+}
+
+// ---------------------------------------------------------------------
+// Rewrites that move code must not move it past what changes its value.
+// ---------------------------------------------------------------------
+
+#[test]
+fn a_test_nested_in_a_test_is_converted_once() {
+    // The complement of a test used to be converted from the source next
+    // to the test itself, at every level: sixty levels took 2^60 steps.
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut test = String::from("x");
+        for _ in 0..60 {
+            test = format!("({test} ? a : b)");
+        }
+        let source = format!("function f(x: any, a: any, b: any) {{ return {test} ? 1 : 2; }}");
+        let _ = sender.send(canonical_tree(&source).subtree_size());
+    });
+    let size = receiver
+        .recv_timeout(std::time::Duration::from_secs(20))
+        .expect("a nested test is converted in time linear in its depth");
+    assert!(size < 1_000, "{size} nodes for sixty nested tests");
+}
+
+#[test]
+fn a_result_is_not_returned_past_a_write_to_what_it_reads() {
+    // The initial value is read before the write.
+    assert_canonically_distinct(
+        "function f(x: number, c: boolean) { let result = x; x = 2; if (c) { result = 3; } return result; }",
+        "function f(x: number, c: boolean) { x = 2; if (c) { return 3; } return x; }",
+    );
+    // A call in between can change a property.
+    assert_canonically_distinct(
+        "function f(list: number[], item: number, c: boolean) { let size = list.length; list.push(item); if (c) { size = 0; } return size; }",
+        "function f(list: number[], item: number, c: boolean) { list.push(item); if (c) { return 0; } return list.length; }",
+    );
+    // So can the test itself, and it can step a local.
+    assert_canonically_distinct(
+        "function f(queue: Queue) { let size = queue.size; if (queue.flush()) { size = 0; } return size; }",
+        "function f(queue: Queue) { if (queue.flush()) { return 0; } return queue.size; }",
+    );
+    assert_canonically_distinct(
+        "function f(x: number) { let result = x; if (x++ > 3) { result = 0; } return result; }",
+        "function f(x: number) { if (x++ > 3) { return 0; } return x; }",
+    );
+    // A call can run a function that assigns to the local.
+    assert_canonically_distinct(
+        "function f(c: boolean) { let seen = 0; const bump = () => { seen += 1; }; let result = seen; bump(); if (c) { result = -1; } return result; }",
+        "function f(c: boolean) { let seen = 0; const bump = () => { seen += 1; }; bump(); if (c) { return -1; } return seen; }",
+    );
+    assert_canonically_distinct(
+        "function f(c: boolean) { let seen = 0; class Counter { count = (seen += 1); } let result = seen; new Counter(); if (c) { result = -1; } return result; }",
+        "function f(c: boolean) { let seen = 0; class Counter { count = (seen += 1); } new Counter(); if (c) { return -1; } return seen; }",
+    );
+    // A loop head without a declaration assigns to its variable.
+    assert_canonically_distinct(
+        "function f(x: number, xs: number[], c: boolean) { let result = x; for (x of xs) {} if (c) { result = 3; } return result; }",
+        "function f(x: number, xs: number[], c: boolean) { for (x of xs) {} if (c) { return 3; } return x; }",
+    );
+    // A `delete` is a write as well.
+    assert_canonically_distinct(
+        "function f(user: User, c: boolean) { let name = user.name; delete user.name; if (c) { name = ''; } return name; }",
+        "function f(user: User, c: boolean) { delete user.name; if (c) { return ''; } return user.name; }",
+    );
+}
+
+#[test]
+fn a_result_is_returned_past_what_cannot_change_it() {
+    // A literal, whatever runs in between.
+    assert_canonically_equal(
+        "function f(user: User) { let label = 'guest'; audit(user); if (isAdmin(user)) { label = 'admin'; } return label; }",
+        "function f(user: User) { audit(user); if (isAdmin(user)) { return 'admin'; } return 'guest'; }",
+    );
+    // A local that only this function assigns to, and not in between.
+    assert_canonically_equal(
+        "function f(base: number, user: User) { let fee = base; if (isVip(user)) { fee = 0; } return fee; }",
+        "function f(base: number, user: User) { if (isVip(user)) { return 0; } return base; }",
+    );
+    assert_canonically_equal(
+        "function f(items: Item[], user: User) { let total = 0; for (const item of items) { total += item.price; } let due = total; if (isVip(user)) { due = 0; } return due; }",
+        "function f(items: Item[], user: User) { let total = 0; for (const item of items) { total += item.price; } if (isVip(user)) { return 0; } return total; }",
+    );
+    // A property, past tests that change nothing.
+    assert_canonically_equal(
+        "function f(user: User) { let label = user.name; if (user.nick) { label = user.nick; } return label; }",
+        "function f(user: User) { if (user.nick) { return user.nick; } return user.name; }",
+    );
+}
+
+#[test]
+fn a_comparison_is_not_mirrored_past_a_write_to_its_operand() {
+    assert_canonically_distinct(
+        "function f(x: number) { return x > (x = 2); }",
+        "function f(x: number) { return (x = 2) < x; }",
+    );
+    assert_canonically_distinct(
+        "function f(x: number) { return x++ >= x; }",
+        "function f(x: number) { return x <= x++; }",
+    );
+    // A call can change a property, and a variable of the module.
+    assert_canonically_distinct(
+        "function f(queue: Queue) { return queue.flush() > queue.size; }",
+        "function f(queue: Queue) { return queue.size < queue.flush(); }",
+    );
+    assert_canonically_distinct(
+        "function f() { return nextId() > lastId; }",
+        "function f() { return lastId < nextId(); }",
+    );
+    // And a local that a function of this one assigns to.
+    assert_canonically_distinct(
+        "function f() { let seen = 0; const bump = () => { seen += 1; return seen; }; return bump() > seen; }",
+        "function f() { let seen = 0; const bump = () => { seen += 1; return seen; }; return seen < bump(); }",
+    );
+}
+
+#[test]
+fn a_comparison_is_mirrored_when_no_operand_can_notice() {
+    assert_canonically_equal(
+        "function f(xs: number[]) { return count(xs) > 0; }",
+        "function f(xs: number[]) { return 0 < count(xs); }",
+    );
+    assert_canonically_equal(
+        "function f(deadline: number) { return now() >= deadline; }",
+        "function f(deadline: number) { return deadline <= now(); }",
+    );
+    assert_canonically_equal(
+        "function f(a: Box, c: number) { return a.size > c + 1; }",
+        "function f(a: Box, c: number) { return c + 1 < a.size; }",
+    );
+    assert_canonically_equal(
+        "function f(a: Box, b: Box) { return a.size >= b.size; }",
+        "function f(a: Box, b: Box) { return b.size <= a.size; }",
+    );
+    // A local this function assigns to elsewhere: the call cannot.
+    assert_canonically_equal(
+        "function f(xs: number[]) { let limit = 0; for (const x of xs) { limit += x; } return measure(xs) > limit; }",
+        "function f(xs: number[]) { let limit = 0; for (const x of xs) { limit += x; } return limit < measure(xs); }",
+    );
+}
+
+#[test]
+fn an_element_read_in_a_function_keeps_the_index_loop() {
+    // `() => xs[i]` reads what the array holds when it is called; `() =>
+    // x` holds the element of the pass that made it.
+    assert_canonically_distinct(
+        "function f(xs: number[], callbacks: Array<() => number>) { for (let i = 0; i < xs.length; i++) { callbacks.push(() => xs[i]); } }",
+        "function f(xs: number[], callbacks: Array<() => number>) { for (const x of xs) { callbacks.push(() => x); } }",
+    );
+    assert_canonically_distinct(
+        "function f(xs: number[], out: Reader[]) { for (let i = 0; i < xs.length; i++) { use(xs[i]); out.push({ read() { return xs[i]; } }); } }",
+        "function f(xs: number[], out: Reader[]) { for (const x of xs) { use(x); out.push({ read() { return x; } }); } }",
+    );
+    // A function that does not mention the index changes nothing.
+    assert_canonically_equal(
+        "function f(xs: number[], log: Log) { for (let i = 0; i < xs.length; i++) { log.later(() => log.flush()); use(xs[i]); } }",
+        "function f(xs: number[], log: Log) { for (const x of xs) { log.later(() => log.flush()); use(x); } }",
+    );
+}
+
+// ---------------------------------------------------------------------
+// Spellings that are one thing only where they stand.
+// ---------------------------------------------------------------------
+
+#[test]
+fn a_builtin_alias_is_a_read() {
+    assert_canonically_equal(
+        "function f(s: string) { return Number.parseInt(s, 10); }",
+        "function f(s: string) { return parseInt(s, 10); }",
+    );
+    // Assigned to, one is a property of `Number` and the other the global.
+    assert_canonically_distinct(
+        "function f(g: typeof parseInt) { Number.parseInt = g; }",
+        "function f(g: typeof parseInt) { parseInt = g; }",
+    );
+}
+
+#[test]
+fn math_pow_of_bigints_stays_a_call() {
+    // `Math.pow(2n, 3n)` throws.
+    assert_canonically_distinct(
+        "function f() { return Math.pow(2n, 3n); }",
+        "function f() { return 2n ** 3n; }",
+    );
+    assert_canonically_equal(
+        "function f(a: number) { return Math.pow(a, 2); }",
+        "function f(a: number) { return a ** 2; }",
+    );
+}
+
+#[test]
+fn a_computed_proto_key_is_a_property() {
+    assert_canonically_distinct(
+        "function f(p: object) { return { __proto__: p }; }",
+        r#"function f(p: object) { return { ["__proto__"]: p }; }"#,
+    );
+    // Quoted without brackets, it sets the prototype like the plain key.
+    assert_canonically_equal(
+        "function f(p: object) { return { __proto__: p }; }",
+        r#"function f(p: object) { return { "__proto__": p }; }"#,
+    );
+    assert_canonically_equal(
+        r#"function f(v: number) { return { ["id"]: v }; }"#,
+        "function f(v: number) { return { id: v }; }",
+    );
+}
+
+#[test]
+fn an_index_loop_that_reads_no_element_or_writes_one_keeps_its_index() {
+    // Counting to the length is not visiting the elements: a string has
+    // more code units than characters.
+    assert_canonically_distinct(
+        "function f(s: string) { for (let i = 0; i < s.length; i++) { tick(); } }",
+        "function f(s: string) { for (const c of s) { tick(); } }",
+    );
+    // The loop variable holds the element from before the write.
+    assert_canonically_distinct(
+        "function f(xs: number[]) { for (let i = 0; i < xs.length; i++) { xs[0] = 9; use(xs[i]); } }",
+        "function f(xs: number[]) { for (const x of xs) { xs[0] = 9; use(x); } }",
+    );
+    assert_canonically_distinct(
+        "function f(xs: number[]) { for (let i = 0; i < xs.length; i++) { use(xs[i]); xs.length = 0; } }",
+        "function f(xs: number[]) { for (const x of xs) { use(x); xs.length = 0; } }",
+    );
+    // A write into what an element holds is no write into the list.
+    assert_canonically_equal(
+        "function f(xs: Item[]) { for (let i = 0; i < xs.length; i++) { xs[i].seen = true; } }",
+        "function f(xs: Item[]) { for (const x of xs) { x.seen = true; } }",
+    );
+}
+
+#[test]
+fn a_value_is_not_inlined_past_a_call_that_can_change_it() {
+    assert_canonically_distinct(
+        "function f() { let x = 1; const bump = () => { x++; }; const y = x + 1; return [bump(), y]; }",
+        "function f() { let x = 1; const bump = () => { x++; }; return [bump(), x + 1]; }",
+    );
+    assert_canonically_equal(
+        "function f(x: number) { const y = x + 1; return [log(), y]; }",
+        "function f(x: number) { return [log(), x + 1]; }",
+    );
+    // The callback of a `forEach` runs during that call and never after
+    // it: the loop it is shown as and the loop as written stay one.
+    assert_canonically_equal(
+        "function f(items: Item[], rate: number) { let total = 0; items.forEach((item) => { total += item.price; }); const due = total * rate; return format(due); }",
+        "function f(items: Item[], rate: number) { let total = 0; for (const item of items) { total += item.price; } return format(total * rate); }",
+    );
+    assert_canonically_equal(
+        "function f(items: Item[]) { let total = 0; items.forEach((item) => { total += item.price; }); return limit() > total; }",
+        "function f(items: Item[]) { let total = 0; for (const item of items) { total += item.price; } return total < limit(); }",
+    );
+}
+
+#[test]
+fn a_captured_counter_stays_outside_the_loop() {
+    // The `while` has one `i` for every function made in it, `for (let i
+    // …)` one per pass.
+    assert_canonically_distinct(
+        "function f(n: number) { let i = 0; while (i < n) { save(() => i); i++; } }",
+        "function f(n: number) { for (let i = 0; i < n; i++) { save(() => i); } }",
+    );
+    assert_canonically_equal(
+        "function f(n: number) { let i = 0; while (i < n) { save(i); i++; } }",
+        "function f(n: number) { for (let i = 0; i < n; i++) { save(i); } }",
+    );
+}
+
+#[test]
+fn a_boolean_assignment_finds_its_object_before_the_value() {
+    // `test()` may replace `state.current`: the `if` writes to the new
+    // object, the assignment to the one it found first.
+    assert_canonically_distinct(
+        "function f(state: State) { if (test()) { state.current.flag = true; } else { state.current.flag = false; } }",
+        "function f(state: State) { state.current.flag = Boolean(test()); }",
+    );
+    // A local, `this`, or a test that changes nothing.
+    assert_canonically_equal(
+        "function f(state: State) { if (test()) { state.flag = true; } else { state.flag = false; } }",
+        "function f(state: State) { state.flag = Boolean(test()); }",
+    );
+    assert_canonically_equal(
+        "function f(this: Box) { if (test()) { this.ready = true; } else { this.ready = false; } }",
+        "function f(this: Box) { this.ready = Boolean(test()); }",
+    );
+    assert_canonically_equal(
+        "function f(state: State, ok: unknown) { if (ok) { state.current.flag = true; } else { state.current.flag = false; } }",
+        "function f(state: State, ok: unknown) { state.current.flag = Boolean(ok); }",
+    );
+}
+
+#[test]
+fn a_var_that_a_let_could_not_stand_for_keeps_its_keyword() {
+    // Read above its declaration.
+    assert_canonically_distinct(
+        "function f() { use(x); var x = 1; }",
+        "function f() { use(x); let x = 1; }",
+    );
+    // One variable for every pass of the loop.
+    assert_canonically_distinct(
+        "function f(n: number) { for (var i = 0; i < n; i++) { later(() => use(i)); } }",
+        "function f(n: number) { for (let i = 0; i < n; i++) { later(() => use(i)); } }",
+    );
+    assert_canonically_distinct(
+        "function f(xs: number[]) { for (const x of xs) { var y = x * 2; later(() => use(y)); } }",
+        "function f(xs: number[]) { for (const x of xs) { const y = x * 2; later(() => use(y)); } }",
+    );
+    // Without an initializer it keeps the value of the pass before.
+    assert_canonically_distinct(
+        "function f(xs: number[]) { for (const x of xs) { var seen; if (seen) { use(x); } seen = true; } }",
+        "function f(xs: number[]) { for (const x of xs) { let seen; if (seen) { use(x); } seen = true; } }",
+    );
+    // Any other `var` is the `let` or `const` it could be.
+    assert_canonically_equal(
+        "function f(xs: number[]) { for (var x of xs) { var y = x * 2; use(y); } }",
+        "function f(xs: number[]) { for (const x of xs) { const y = x * 2; use(y); } }",
+    );
+    assert_canonically_equal(
+        "function f(xs: number[]) { for (const x of xs) { var y = undefined; if (x) { y = x; } use(y); } }",
+        "function f(xs: number[]) { for (const x of xs) { let y; if (x) { y = x; } use(y); } }",
+    );
+    assert_canonically_equal(
+        "function f(xs: number[]) { var total = 0; for (var i = 0; i < xs.length; i += 2) { total += xs[i]; } return total; }",
+        "function f(xs: number[]) { let total = 0; for (let i = 0; i < xs.length; i += 2) { total += xs[i]; } return total; }",
+    );
+    assert_canonically_equal(
+        "function f(a: number) { var b = a * 2; return () => b; }",
+        "function f(a: number) { const b = a * 2; return () => b; }",
+    );
+    // `var x = undefined` assigns: to a parameter here.
+    assert_canonically_distinct(
+        "function f(x: number) { var x = undefined; return x; }",
+        "function f(x: number) { var x; return x; }",
+    );
+    assert_canonically_equal(
+        "function f() { let x = undefined; x = g(); return x; }",
+        "function f() { let x; x = g(); return x; }",
+    );
+}
+
+#[test]
+fn a_using_declaration_is_no_let_with_two_assignments() {
+    assert_canonically_distinct(
+        "function f(c: boolean) { using a = open(), b = c ? openA() : openB(); use(a, b); }",
+        "function f(c: boolean) { using a = open(); let b; if (c) { b = openA(); } else { b = openB(); } use(a, b); }",
+    );
+    assert_canonically_distinct(
+        "function f(c: boolean) { using b = c ? openA() : openB(); use(b); }",
+        "function f(c: boolean) { let b; if (c) { b = openA(); } else { b = openB(); } use(b); }",
+    );
 }

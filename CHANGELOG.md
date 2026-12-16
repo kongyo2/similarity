@@ -1,5 +1,269 @@
 # Changelog
 
+## 0.10.0 — 2026-12-16
+
+A release about code that was rewritten without being changed. The
+literature on the robustness of clone detectors catalogues the rewrites
+that keep what a function does — the 51 operators of SCT, the 15 of
+CloneGen, the refactorings plagiarism detectors are hardened against — and
+lint rules apply the same rewrites one at a time. Every one that applies
+to TypeScript was written out as a pair and run through the engine. Where
+it saw two functions it now sees one: a guard clause and the condition it
+replaces, a single exit and early returns, the boolean and predicate
+idioms, declarations and loops in each of their forms, a type alias and
+the interface it is. The opposite direction was checked with it: a copy
+that does one thing more must stay next to its original, also when only
+one of the two is an idiom the engine rewrites. 57 new ground-truth pairs
+pin the release (corpus now **423 pairs**); the v0.9.0 engine gets 37 of
+them wrong, v0.10.0 classifies all 423 correctly.
+
+No option, report field or symbol name changes. Scores do: the pairs of
+the families below join the report, and of the pairs nine codebases
+reported before, 12 leave it (see *Real-world effect*).
+
+### Detection accuracy
+
+Scores are v0.9.0 → v0.10.0 for the corpus pair named.
+
+- **Functions — guard clauses** (recall): `if (!hit) return; use(hit);` at
+  the end of a function is `if (hit) { use(hit); }`, a `continue` guard is
+  the loop body inside the condition, an `if`/`else` that ends a function
+  is the guard that returns early, and two guards in a row are the nested
+  conditions and the one conjunction (0.00–0.10 → 1.000; XF-P62 – XF-P65).
+  A guard that hands a value on stays a guard, shown on its positive test
+  unless one side only bails out. A condition that is not the last
+  statement is no guard — the rest runs either way — and a guard that
+  skips an element is not one that stops the loop (XF-N52, XF-N53).
+- **Functions — the same statements inside a condition** (recall): a body
+  and the same body inside `if (enabled) { … }` or `try { … }` shared
+  nothing, because the alignment went level by level: every statement was
+  deleted here and inserted there. A run of statements now matches the
+  statements an `if` or a `try` holds on the other side, at the price of
+  the wrapper alone (0.000 → 0.870; XF-P66).
+- **Functions — boolean idioms**: `if (c) return true; return false;` is
+  `return c`, `c ? true : false` is the boolean `c` stands for and
+  `c ? false : true` its negation (0.213 and 0.000 → 1.000; XF-P67,
+  XF-P68). Returning `x` is not returning whether `x` is truthy (XF-N54).
+- **Functions — declarations**: `let a = 1, b = 2` is two declarations, a
+  `let` that is never assigned again is the `const`, a declaration split
+  from its value (`let x; x = v;`) is the declaration with it, and a
+  computation over locals reads the same extracted into a variable and
+  in place (0.553 → 0.972, 0.068 → 1.000; XF-P69, XF-P70). A call moved
+  past another call is another order of effects, not an inlined variable
+  (XF-N55), and a value that reads a variable some nested function
+  assigns to stays where it is next to a call. A `var` is the `let` or
+  `const` it could be unless a `let` could not stand for it: read above
+  its declaration, declared twice, or declared in a loop and held by a
+  function (one variable for all passes, not one each). A `using`
+  declaration is never a `let` with two assignments.
+- **Functions — statements written as expressions**: `ready && start()`
+  is `if (ready) start()`, a ternary of two calls in statement position
+  is the `if`/`else`, and `x ||= v`, `x = x || v` and `if (!x) x = v` are
+  one statement, as are the `&&=` and `??=` forms (0.016 and 0.132 →
+  1.000; XF-P71, XF-P73). `&&=` keeps a falsy value where `||=` replaces
+  it (XF-N56). v0.9.0 kept `x = x || v` apart from `x ||= v` on purpose —
+  the compound form skips the assignment when it would change nothing,
+  which only a setter can tell; that caveat is accepted now, like the one
+  about getters.
+- **Functions — `forEach`** (precision and recall): a `return` in the
+  callback is the loop's `continue`, and a callback that destructures its
+  element is the loop over destructured entries (0.007 → 1.000; XF-P74).
+  The callback's body used to be copied into the loop as it was: a
+  function that skips an element and the one that returns at it scored
+  1.000 (now 0.184; XF-N57). A `function` callback that uses its own
+  `this` or `arguments` is left as the call it is.
+- **Functions — loops**: `for (init; test; step)` is the `while` that
+  steps its own counter (a counter that a function made in the loop
+  holds on to stays declared outside it), `do { … } while (c)` is
+  `while (true)` that checks last, and an index that does nothing but read the element —
+  `use(xs[i])`, with no `const x = xs[i]` — is the loop over the elements
+  (0.153, 0.488 and 0.181 → 1.000; XF-P75, XF-P76, XF-P88). A `while` may
+  not run its body at all, and writing `xs[i]` needs the index (XF-N58,
+  XF-N67). So does a function made in the loop: `() => xs[i]` reads what
+  the array holds when it is called. A loop that never reads the element
+  only counts, and one that writes into the list (`xs[0] = 9`) reads
+  what it wrote: both keep their index.
+- **Functions — predicates**: `xs.length > 0`, `xs.length !== 0` and
+  `xs.length` in a test are one question, as are `=== 0` and
+  `!xs.length`, for `.size` too (0.035 → 1.000; XF-P77) — and
+  `xs.length > 1` is another one, which v0.9.0 took for the same up to a
+  literal (0.969 → 0.141; XF-N59). `xs.indexOf(x) !== -1` is
+  `xs.includes(x)`, the two percent-decoders of nest (0.637 → 1.000;
+  XF-P72) — up to `NaN` and to `undefined` in an array with holes, as
+  for the lint rule that rewrites one into the other —, `indexOf(x) > 0` is not (XF-N60). `typeof x === "undefined"`
+  is `x === undefined` for a value the function declares, not for a
+  global, where it asks whether the name exists (0.750 → 1.000; XF-P78,
+  XF-N61). `limit > n` is `n < limit` (0.690 → 1.000; XF-P79), and
+  `x == undefined` is `x == null`. A comparison keeps its sides where one
+  operand can change what the other is worth: `x > (x = 2)`, or a call
+  next to a property or a variable of the module.
+- **Functions — operands that have an order** (precision): `a - b` and
+  `b - a`, `a / b` and `b / a`, `a < b` and `b < a` are two renames apart
+  in the tree and scored 0.947. The operation with its operands the other
+  way round counts as one the other function lacks (0.703; XF-N63,
+  XF-N62).
+- **Functions — builtins under two names**: `Math.pow(a, b)` is `a ** b`
+  (not for BigInt literals, where `Math.pow` throws), `Number.parseInt`
+  and `Number.parseFloat` are the globals where they are read, and
+  `Object.prototype.hasOwnProperty.call(o, k)` — also through `{}` — is
+  `Object.hasOwn(o, k)` (0.264 → 1.000; XF-P80).
+- **Functions — callbacks**: an anonymous `function` that uses neither
+  its own `this` nor `arguments`, `super` or `new.target` is the arrow
+  (0.947 → 1.000; XF-P81).
+- **Functions — one exit or several**: a result variable assigned in
+  every branch and returned at the end is the branches returning, and a
+  default overwritten under a condition is the conditional return (0.042
+  and 0.101 → 1.000; XF-P82, XF-P83). A default computed by a call runs
+  before the test, not only when the test fails (XF-N64), and a default
+  read before something that can change it — `let size = list.length;
+  list.push(item); …` — is not the value read afterwards.
+- **Functions — branches without an order**: the cases of a `switch`
+  that each end in a jump, and guards that compare one value with
+  different literals, are the same in any order; guards with one outcome
+  are the guard on their disjunction (0.722 and 0.149 → 1.000; XF-P85,
+  XF-P86). Guards with different outcomes are no disjunction, and an
+  inner `else` answers the inner test alone (XF-N65, XF-N66).
+- **Functions — spellings**: `{ "accept": a }` is `{ accept: a }`,
+  `return undefined` is `return`, `let x = undefined` is `let x` (0.720 →
+  1.000; XF-P87). `{ ["__proto__"]: p }` stays a property next to the
+  key that sets the prototype, and `var x = undefined` an assignment
+  next to `var x`. `row["db_name"]` stays apart from `row.db_name`: the
+  brackets say the key is data, and twins that differ in such a key are
+  reported like any that differ in a literal — typeorm's per-driver
+  lookups (0.902 as before; XF-P84).
+- **Functions — a copy that does one thing more** (recall): a loop that
+  fills an array is the `.map` or `.filter` call it amounts to, so the
+  loop and a hand-written call are one function. Its copy with one more
+  statement in the loop is no method call, and next to a `.map` its loop
+  shared nothing with the original: a function and its copy that also
+  logs scored 0.000–0.081. A function with such a loop keeps a second
+  canonical tree in which the loop stays a loop, and a pair is scored on
+  whichever views bring the two closer — either function in either view,
+  since a loop of one may be a call in the other already (0.902 and
+  0.869; XF-P89, XF-P90). `minTokens` holds for each view that is scored.
+  A copy whose loop stops early is still another function (XF-N68).
+- **Types — aliases of a shape**: `type Guard = (v: unknown) => boolean`
+  is `interface Guard { (v: unknown): boolean }` — the type guard
+  redux-toolkit declares three times — and a constructor type the
+  construct signature; `Record<string, V>` is `{ [key: string]: V }`, as
+  a member's type (both are the reference there, compared argument by
+  argument: dictionaries of users and of orders stay apart) and as the
+  whole alias — in a file that neither declares nor imports a `Record`
+  of its own; `Base & { … }` is the
+  interface that extends `Base` (0.01–0.30 → 0.97–0.99; XT-P31 – XT-P33).
+  A function type with type parameters of its own keeps its text, and so
+  does an intersection whose object types declare one member twice
+  (`{ id: string } & { id?: string }` requires `id`, whichever comes
+  last). Callables that take other types, dictionaries of other values and the
+  same members on another base stay apart (XT-N34 – XT-N36).
+
+Tried and dropped: inlining a call kept in a single-use constant into the
+statement that uses it (`const user = await load(id); return
+format(user);`). Whether a constant is inlined depends on how often and
+where it is used, so a copy that also logs it, or reads it in another
+order, lands on another tree; three labeled pairs fell apart. Left apart
+as before: `x == null ? undefined : x.y` and `x?.y`, an accumulating
+loop and `reduce`, `.then().catch()` and `try`/`await`, a loop over
+`Object.keys` and one over `Object.entries`.
+
+### Performance
+
+- The search for statements inside a wrapper compares statements of one
+  kind only, skips wrappers that hold no statement of a kind the other
+  list has, and does not start inside itself. Unrestricted, it made
+  function mode 2.7 times slower on typeorm; with the three rules it
+  reports the same pairs at the same scores.
+- A second canonical tree is built only for a function in which a loop
+  was rewritten to a method call.
+- Engine time over the nine codebases below, best of five runs: 23.2 s
+  on v0.9.0, 21.9 s on v0.10.0. date-fns, which is thousands of small
+  functions, takes 0.47 s instead of 0.42 s; the others are level or
+  faster.
+
+### Internals
+
+- The Rust core exports what the entry point calls and nothing else. Its
+  modules were public, so the compiler took every function for used;
+  private, it found what nothing reaches. Gone are the difference reports
+  of type and class comparison (missing, extra and mismatched members,
+  built for every compared pair and read by nothing), the normalization
+  options the product never moved, the `readonly`, `generics`, `abstract`
+  and `private` flags that were extracted and compared nowhere, a
+  flat-cost mode of the tree distance no caller set, and five functions
+  without a caller. Helpers only the unit tests call are compiled for
+  tests only. Reports are the same, byte for byte, on the corpus and the
+  nine codebases.
+- `tests/fixtures` (22 sample files and expected similarities no test
+  read) and `scripts/baseline-metrics.ts`, their one consumer, are
+  removed, with the `metrics:baseline` script.
+- The core crate no longer depends on `serde`.
+
+### Weights
+
+- The APTED operation weights (rename 0.3, delete 1.0, insert 1.0) keep
+  423/423 under every setting in rename 0.2–0.4 × delete/insert 0.8–1.0.
+  At rename 0.5 one pair of this release falls to 0.756: typeorm's
+  per-driver lookups (XF-P84), twins that differ in a query string and a
+  bracketed column name, whose literals a dearer rename prices higher.
+  The closest negative is still XF-N36 at rename 0.2 (0.797 against the
+  0.8 threshold).
+
+### Real-world effect
+
+Default settings, pairs reported by v0.9.0 → v0.10.0 and the engine's
+time (best of five), on snapshots of 2026-12-16:
+
+| Target | functions | types | classes | overlap | time |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| date-fns core `src` (1,658 files) | 3,148 → 3,148 | 2,038 → 2,038 | 10 → 10 | 10,744 → 10,744 | 0.42 s → 0.47 s |
+| drizzle-orm `src` (448 files) | 3,457 → 3,461 | 1,001 → 1,001 | 185 → 185 | 15,170 → 15,170 | 4.3 s → 3.9 s |
+| redux-toolkit `src` (233 files) | 23 → 23 | 76 → 78 | 1 → 1 | 280 → 280 | 0.65 s → 0.48 s |
+| remeda `src` (579 files) | 26 → 26 | 44 → 44 | 0 → 0 | 94 → 94 | 0.30 s → 0.28 s |
+| vue core `packages` (449 files) | 45 → 45 | 21 → 21 | 0 → 0 | 813 → 813 | 1.4 s → 1.3 s |
+| nest `packages` (1,108 files) | 797 → 800 | 172 → 179 | 288 → 288 | 3,026 → 3,026 | 4.1 s → 3.9 s |
+| typeorm `src` (496 files) | 4,031 → 4,049 | 52 → 53 | 109 → 109 | 34,418 → 34,418 | 6.7 s → 6.6 s |
+| excalidraw `packages` (727 files) | 159 → 159 | 96 → 107 | 0 → 0 | 5,526 → 5,526 | 4.2 s → 4.1 s |
+| TanStack query `packages` (732 files) | 703 → 709 | 397 → 397 | 69 → 69 | 1,677 → 1,677 | 1.1 s → 0.89 s |
+
+- **New function pairs** (43): nest's `safeDecode` and `decodeSegment`,
+  one written with `indexOf`, one with `includes` (1.000), its three
+  `getGlobalMetadata` methods and the `applyVersionFilter` of its Express
+  and Node adapters; typeorm's `renameColumn` across eight drivers,
+  `createView` across seven, and the `ManyToOne` and `OneToOne`
+  decorators (0.980); the `onConnected`, `onQueryClientChanged` and
+  `applyOptions` methods of TanStack's Lit controllers; the
+  `SelectBuilder` constructor of drizzle's SQLite dialect against those
+  of the four others, which assign `withList` inside a condition; and
+  codemod fixtures of TanStack that differ in a quoted key and its bare
+  spelling (1.000).
+- **Function pairs that left** (12): typeorm's three `dropPrimaryKey`
+  pairs, whose guards leave with `return` in one driver and with
+  `return Promise.resolve()` in the other — a bare exit and a value now
+  take different normal forms — and its `createSchema`/`dropSchema` and
+  `filterByTarget`/`filterIndices` (0.81–0.86 before); nest's
+  `ParseUUIDPipe` constructor against three other pipes (0.816 before);
+  one pair of remeda's test helpers (0.811 before); and three pairs
+  between the input and the output of TanStack's `cacheTime` → `gcTime`
+  codemod: a quoted key is the property it names now, and functions that
+  set different properties are no twins that differ in a string.
+- **New type pairs** (21): redux-toolkit's `TypeGuard` interface with the
+  `MatchFunction` and `Matcher` aliases; nest's
+  `interface PlainLiteralObject { [key: string]: any }`, declared twice,
+  with three `Record<string, any>` aliases declared elsewhere; in
+  excalidraw, ten pairs between its `{ x, y }` point aliases and the
+  branded `GlobalCoord`/`LocalCoord` (an intersection of two object types
+  has its members now, 0.80–0.81) and one pair of callback aliases,
+  compared as the call signatures they are.
+- Classes and overlap fragments are reported as before everywhere, and
+  date-fns and vue pair for pair.
+
+### Accuracy
+
+| Engine | Corpus | Wrong labels | Error rate | Accuracy |
+| --- | --- | ---: | ---: | ---: |
+| v0.9.0 | 423 pairs | 37 / 423 | 8.75% | 91.25% |
+| v0.10.0 | 423 pairs | 0 / 423 | 0.00% | 100.00% |
+
 ## 0.9.0 — 2026-11-10
 
 A release about what the engine did not look at, and about how long it

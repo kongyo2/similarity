@@ -11,7 +11,9 @@ use oxc_span::{GetSpan, Span};
 
 use crate::ignore_directive::has_ignore_directive_above;
 use crate::module_scope::{module_qualifier, qualified_name};
-use crate::source::{slice, with_checked_program, LineIndex};
+#[cfg(test)]
+use crate::source::with_checked_program;
+use crate::source::{slice, LineIndex};
 
 #[derive(Debug, Clone)]
 pub struct FunctionDefinition {
@@ -165,6 +167,7 @@ pub enum SourceForm {
 ///
 /// Returns an error when the file cannot be analyzed: syntax errors, or
 /// nesting beyond the limits of [`crate::source`].
+#[cfg(test)]
 pub fn extract_functions(
     filename: &str,
     source_text: &str,

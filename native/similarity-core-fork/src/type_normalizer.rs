@@ -11,9 +11,6 @@ pub struct NormalizedType {
     /// Property name → normalized type annotation.
     pub properties: HashMap<String, String>,
     pub optional_properties: HashSet<String>,
-    pub readonly_properties: HashSet<String>,
-    /// The whole shape as one normalized string.
-    pub signature: String,
     /// The declaration's name without its namespace qualifier.
     pub original_name: String,
     pub kind: TypeKind,
@@ -22,98 +19,56 @@ pub struct NormalizedType {
     pub extends: Vec<String>,
 }
 
-#[derive(Debug, Clone)]
-pub struct NormalizationOptions {
-    pub ignore_property_order: bool,
-    pub ignore_optional_modifiers: bool,
-    pub ignore_readonly_modifiers: bool,
-    pub normalize_type_names: bool,
-}
-
-impl Default for NormalizationOptions {
-    fn default() -> Self {
-        Self {
-            ignore_property_order: true,
-            ignore_optional_modifiers: false,
-            ignore_readonly_modifiers: true,
-            normalize_type_names: true,
-        }
-    }
-}
-
-/// Normalize a type definition for comparison
-pub fn normalize_type(type_def: &TypeDefinition, options: &NormalizationOptions) -> NormalizedType {
+/// Normalize a type definition for comparison: every annotation in its
+/// one spelling, members by name (their order and their `readonly`
+/// modifiers are not part of the shape that is compared).
+pub fn normalize_type(type_def: &TypeDefinition) -> NormalizedType {
     let mut properties = HashMap::new();
     let mut optional_properties = HashSet::new();
-    let mut readonly_properties = HashSet::new();
 
     // Process each property. Names keep their case — lowercasing used to
     // merge `Name` and `name` into one map slot, silently dropping a
     // property.
     for prop in &type_def.properties {
         let normalized_prop_name = prop.name.trim().to_string();
-        let mut normalized_type = if options.normalize_type_names {
-            normalize_type_name(&prop.type_annotation)
-        } else {
-            prop.type_annotation.clone()
-        };
+        let mut normalized_type = normalize_type_name(&prop.type_annotation);
 
         // `x: T | undefined` and `x?: T` are the same contract for
         // ordinary TypeScript configurations: strip a top-level
         // `undefined` union arm and record optionality instead, so both
         // spellings normalize identically.
         let mut effective_optional = prop.optional;
-        if options.normalize_type_names {
-            let arms = split_top_level(&normalized_type, '|');
-            if arms.len() > 1 && arms.iter().any(|arm| arm.trim() == "undefined") {
-                let kept: Vec<String> = arms
-                    .into_iter()
-                    .map(|arm| arm.trim().to_string())
-                    .filter(|arm| arm != "undefined")
-                    .collect();
-                if !kept.is_empty() {
-                    normalized_type = kept.join(" | ");
-                    effective_optional = true;
-                }
+        let arms = split_top_level(&normalized_type, '|');
+        if arms.len() > 1 && arms.iter().any(|arm| arm.trim() == "undefined") {
+            let kept: Vec<String> = arms
+                .into_iter()
+                .map(|arm| arm.trim().to_string())
+                .filter(|arm| arm != "undefined")
+                .collect();
+            if !kept.is_empty() {
+                normalized_type = kept.join(" | ");
+                effective_optional = true;
             }
         }
 
-        properties.insert(normalized_prop_name.clone(), normalized_type);
-
-        if effective_optional && !options.ignore_optional_modifiers {
+        if effective_optional {
             optional_properties.insert(normalized_prop_name.clone());
         }
-
-        if prop.readonly && !options.ignore_readonly_modifiers {
-            readonly_properties.insert(normalized_prop_name);
-        }
+        properties.insert(normalized_prop_name, normalized_type);
     }
-
-    // Generate normalized signature
-    let signature = generate_type_signature(
-        &properties,
-        &optional_properties,
-        &readonly_properties,
-        options.ignore_property_order,
-    );
 
     // Heritage type arguments are annotations too: `extends Box<A | B>` and
     // `extends Box<B | A>` are one base, and in `A<T, U> extends Box<T | U>`
     // vs `B<U, T> extends Box<T | U>` positional substitution leaves the
     // arms in different orders until they are normalized.
-    let mut extends: Vec<String> = if options.normalize_type_names {
-        type_def.extends.iter().map(|base| normalize_type_name(base)).collect()
-    } else {
-        type_def.extends.clone()
-    };
+    let mut extends: Vec<String> =
+        type_def.extends.iter().map(|base| normalize_type_name(base)).collect();
     extends.sort();
     extends.dedup();
 
     NormalizedType {
         properties,
         optional_properties,
-        readonly_properties,
-        signature,
         // Namespace qualifiers stay out of name similarity: `Legacy.Options`
         // vs `Options` is the same name, and two unrelated declarations in
         // the same namespace must not read as lexically related because
@@ -375,44 +330,6 @@ fn is_balanced(text: &str) -> bool {
         previous = ch;
     }
     depth == 0
-}
-
-/// Generate a normalized signature for the type
-fn generate_type_signature(
-    properties: &HashMap<String, String>,
-    optional_properties: &HashSet<String>,
-    readonly_properties: &HashSet<String>,
-    ignore_order: bool,
-) -> String {
-    let mut prop_entries: Vec<(&String, &String)> = properties.iter().collect();
-
-    if ignore_order {
-        prop_entries.sort_by(|a, b| a.0.cmp(b.0));
-    }
-
-    let prop_strings: Vec<String> = prop_entries
-        .iter()
-        .map(|(name, type_annotation)| {
-            let mut prop_str = String::new();
-
-            if readonly_properties.contains(*name) {
-                prop_str.push_str("readonly ");
-            }
-
-            prop_str.push_str(name);
-
-            if optional_properties.contains(*name) {
-                prop_str.push('?');
-            }
-
-            prop_str.push_str(": ");
-            prop_str.push_str(type_annotation);
-
-            prop_str
-        })
-        .collect();
-
-    format!("{{ {} }}", prop_strings.join("; "))
 }
 
 /// Calculate similarity between two property names using Levenshtein distance
@@ -835,8 +752,10 @@ pub(crate) trait Similarities<'a> {
 }
 
 /// Computes every similarity when asked.
+#[cfg(test)]
 pub(crate) struct Computed;
 
+#[cfg(test)]
 impl<'a> Similarities<'a> for Computed {
     fn of_types(&mut self, type1: &'a str, type2: &'a str) -> f64 {
         calculate_type_similarity(type1, type2)
@@ -889,7 +808,6 @@ pub struct PropertyMatch {
     pub prop1: String,
     pub prop2: String,
     pub name_similarity: f64,
-    pub type_similarity: f64,
     pub overall_similarity: f64,
 }
 
@@ -904,6 +822,7 @@ pub struct PropertyMatch {
 ///
 /// Optionality disagreement discounts a match's quality: `x: T` and
 /// `x?: T` are different contracts.
+#[cfg(test)]
 pub fn find_property_matches(type1: &NormalizedType, type2: &NormalizedType) -> Vec<PropertyMatch> {
     find_property_matches_with(type1, type2, &mut Computed)
 }
@@ -944,7 +863,6 @@ pub(crate) fn find_property_matches_with<'a>(
                 prop1: prop1.clone(),
                 prop2: prop1.clone(),
                 name_similarity: 1.0,
-                type_similarity,
                 overall_similarity,
             });
         }
@@ -1015,7 +933,6 @@ pub(crate) fn find_property_matches_with<'a>(
                 prop1: prop1.clone(),
                 prop2: prop2.clone(),
                 name_similarity,
-                type_similarity: 1.0,
                 overall_similarity,
             });
         }
@@ -1034,20 +951,18 @@ mod tests {
     use super::*;
     use crate::type_extractor::{PropertyDefinition, TypeDefinition, TypeKind};
 
-    fn create_test_type(name: &str, properties: Vec<(&str, &str, bool, bool)>) -> TypeDefinition {
+    fn create_test_type(name: &str, properties: Vec<(&str, &str, bool)>) -> TypeDefinition {
         TypeDefinition {
             name: name.to_string(),
             kind: TypeKind::Interface,
             properties: properties
                 .into_iter()
-                .map(|(name, type_annotation, optional, readonly)| PropertyDefinition {
+                .map(|(name, type_annotation, optional)| PropertyDefinition {
                     name: name.to_string(),
                     type_annotation: type_annotation.to_string(),
                     optional,
-                    readonly,
                 })
                 .collect(),
-            generics: Vec::new(),
             extends: Vec::new(),
             start_line: 1,
             end_line: 10,
@@ -1061,20 +976,19 @@ mod tests {
         let type_def = create_test_type(
             "User",
             vec![
-                ("id", "string", false, false),
-                ("name", "string", false, false),
-                ("age", "number", true, false),
-                ("email", "string", false, true),
+                ("id", "string", false),
+                ("name", "string", false),
+                ("age", "number", true),
+                ("email", "string", false),
             ],
         );
 
-        let options = NormalizationOptions::default();
-        let normalized = normalize_type(&type_def, &options);
+        let normalized = normalize_type(&type_def);
 
         assert_eq!(normalized.original_name, "User");
         assert_eq!(normalized.properties.len(), 4);
-        assert_eq!(normalized.optional_properties.len(), 1); // "age" is optional, and ignore_optional_modifiers is false by default
-        assert!(normalized.readonly_properties.is_empty()); // ignore_readonly_modifiers is true by default
+        // Only "age" is optional.
+        assert_eq!(normalized.optional_properties.len(), 1);
     }
 
     #[test]
@@ -1146,35 +1060,23 @@ mod tests {
     fn index_signatures_never_pair_with_concrete_properties() {
         // XT-N12 shape: an open string-keyed map vs a single concrete
         // boolean member. The rename-tolerant phase must not unify them.
-        let flags =
-            create_test_type("FeatureFlags", vec![("[index: string]", "boolean", false, false)]);
-        let toggle = create_test_type("FeatureToggle", vec![("enabled", "boolean", false, false)]);
-        let options = NormalizationOptions::default();
-        let matches = find_property_matches(
-            &normalize_type(&flags, &options),
-            &normalize_type(&toggle, &options),
-        );
+        let flags = create_test_type("FeatureFlags", vec![("[index: string]", "boolean", false)]);
+        let toggle = create_test_type("FeatureToggle", vec![("enabled", "boolean", false)]);
+        let matches = find_property_matches(&normalize_type(&flags), &normalize_type(&toggle));
         assert!(matches.is_empty(), "index signature must not match a concrete property");
 
         // Two identically-keyed index signatures still match (phase 1).
-        let toggles =
-            create_test_type("ToggleMap", vec![("[index: string]", "boolean", false, false)]);
-        let matches = find_property_matches(
-            &normalize_type(&flags, &options),
-            &normalize_type(&toggles, &options),
-        );
+        let toggles = create_test_type("ToggleMap", vec![("[index: string]", "boolean", false)]);
+        let matches = find_property_matches(&normalize_type(&flags), &normalize_type(&toggles));
         assert_eq!(matches.len(), 1);
 
         // Different key domains are different contracts even when the
         // value types agree: `[index: string]` admits every string key,
         // `[index: number]` only numeric ones — the rename-tolerant
         // phase must not unify them either.
-        let numeric_keys =
-            create_test_type("SlotMap", vec![("[index: number]", "boolean", false, false)]);
-        let matches = find_property_matches(
-            &normalize_type(&flags, &options),
-            &normalize_type(&numeric_keys, &options),
-        );
+        let numeric_keys = create_test_type("SlotMap", vec![("[index: number]", "boolean", false)]);
+        let matches =
+            find_property_matches(&normalize_type(&flags), &normalize_type(&numeric_keys));
         assert!(matches.is_empty(), "string-keyed and number-keyed index signatures must not pair");
     }
 
@@ -1297,32 +1199,23 @@ mod tests {
 
     #[test]
     fn rename_matches_need_shape_evidence() {
-        let options = NormalizationOptions::default();
         // One renamed property carries no evidence at all (XT-N16).
-        let start = create_test_type("LSServerStart", vec![("version", "string", false, false)]);
-        let error = create_test_type(
-            "LSConnectionError",
-            vec![("resultingAction", "string", false, false)],
-        );
-        let matches = find_property_matches(
-            &normalize_type(&start, &options),
-            &normalize_type(&error, &options),
-        );
+        let start = create_test_type("LSServerStart", vec![("version", "string", false)]);
+        let error =
+            create_test_type("LSConnectionError", vec![("resultingAction", "string", false)]);
+        let matches = find_property_matches(&normalize_type(&start), &normalize_type(&error));
         assert!(matches.is_empty(), "a single renamed property must not pair: {matches:?}");
 
         // Two members: half credit.
         let package = create_test_type(
             "PackageInfo",
-            vec![("name", "string", false, false), ("version", "string", false, false)],
+            vec![("name", "string", false), ("version", "string", false)],
         );
         let marker = create_test_type(
             "KindMarkerInfo",
-            vec![("name", "string", false, false), ("value", "string", false, false)],
+            vec![("name", "string", false), ("value", "string", false)],
         );
-        let matches = find_property_matches(
-            &normalize_type(&package, &options),
-            &normalize_type(&marker, &options),
-        );
+        let matches = find_property_matches(&normalize_type(&package), &normalize_type(&marker));
         let renamed =
             matches.iter().find(|m| m.prop1 == "version").expect("version pairs with value");
         assert!(
@@ -1334,24 +1227,13 @@ mod tests {
         // Three members: full rename credit (the XT-P04 skeleton).
         let address = create_test_type(
             "ShippingAddress",
-            vec![
-                ("street", "string", false, false),
-                ("city", "string", false, false),
-                ("zip", "string", false, false),
-            ],
+            vec![("street", "string", false), ("city", "string", false), ("zip", "string", false)],
         );
         let location = create_test_type(
             "MailingLocation",
-            vec![
-                ("line", "string", false, false),
-                ("town", "string", false, false),
-                ("postal", "string", false, false),
-            ],
+            vec![("line", "string", false), ("town", "string", false), ("postal", "string", false)],
         );
-        let matches = find_property_matches(
-            &normalize_type(&address, &options),
-            &normalize_type(&location, &options),
-        );
+        let matches = find_property_matches(&normalize_type(&address), &normalize_type(&location));
         assert_eq!(matches.len(), 3);
         assert!(matches.iter().all(|m| (m.overall_similarity - 0.95).abs() < 1e-9));
     }
@@ -1359,27 +1241,24 @@ mod tests {
     #[test]
     fn any_typed_markers_never_pair_by_rename() {
         // XT-N15 shape: brand interfaces exist to be distinct.
-        let options = NormalizationOptions::default();
         let expression = create_test_type(
             "ExpressionBase",
             vec![
-                ("_expressionBrand", "any", false, false),
-                ("pos", "number", false, false),
-                ("end", "number", false, false),
+                ("_expressionBrand", "any", false),
+                ("pos", "number", false),
+                ("end", "number", false),
             ],
         );
         let statement = create_test_type(
             "StatementBase",
             vec![
-                ("_statementBrand", "any", false, false),
-                ("pos", "number", false, false),
-                ("end", "number", false, false),
+                ("_statementBrand", "any", false),
+                ("pos", "number", false),
+                ("end", "number", false),
             ],
         );
-        let matches = find_property_matches(
-            &normalize_type(&expression, &options),
-            &normalize_type(&statement, &options),
-        );
+        let matches =
+            find_property_matches(&normalize_type(&expression), &normalize_type(&statement));
         assert_eq!(matches.len(), 2, "only the exact-name members pair: {matches:?}");
     }
 

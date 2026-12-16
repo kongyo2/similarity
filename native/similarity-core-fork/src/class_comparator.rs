@@ -18,7 +18,6 @@ pub struct NormalizedClass {
     /// silently overwrite the other.
     pub properties: HashMap<String, NormalizedProperty>,
     pub methods: HashMap<String, NormalizedMethod>,
-    pub constructor_signature: String,
     pub constructor_wiring: Vec<(String, String)>,
     pub extends: Option<String>,
     pub implements: Vec<String>,
@@ -47,31 +46,6 @@ pub struct ClassComparisonResult {
     pub similarity: f64,
     pub structural_similarity: f64,
     pub naming_similarity: f64,
-    pub differences: ClassDifferences,
-}
-
-#[derive(Debug, Clone)]
-pub struct ClassDifferences {
-    pub missing_properties: Vec<String>,
-    pub extra_properties: Vec<String>,
-    pub missing_methods: Vec<String>,
-    pub extra_methods: Vec<String>,
-    pub property_type_mismatches: Vec<PropertyMismatch>,
-    pub method_signature_mismatches: Vec<MethodMismatch>,
-}
-
-#[derive(Debug, Clone)]
-pub struct PropertyMismatch {
-    pub name: String,
-    pub type1: String,
-    pub type2: String,
-}
-
-#[derive(Debug, Clone)]
-pub struct MethodMismatch {
-    pub name: String,
-    pub signature1: String,
-    pub signature2: String,
 }
 
 #[derive(Debug, Clone)]
@@ -136,12 +110,6 @@ pub fn normalize_class(class: &ClassDefinition) -> NormalizedClass {
         })
         .collect();
 
-    let constructor_signature = if class.constructor_params.is_empty() {
-        "()".to_string()
-    } else {
-        format!("({})", class.constructor_params.join(", "))
-    };
-
     // `implements A, B` and `implements B, A` promise the same contract.
     let mut implements = class.implements.clone();
     implements.sort();
@@ -151,7 +119,6 @@ pub fn normalize_class(class: &ClassDefinition) -> NormalizedClass {
         name: class.name.clone(),
         properties,
         methods,
-        constructor_signature,
         constructor_wiring: class.constructor_wiring.clone(),
         extends: class.extends.clone(),
         implements,
@@ -274,6 +241,7 @@ fn normalized_signature_overlap(sig1: &str, sig2: &str) -> f64 {
     }
 }
 
+#[cfg(test)]
 #[must_use]
 pub fn compare_classes(
     class1: &ClassDefinition,
@@ -296,7 +264,7 @@ pub fn compare_normalized_classes(
     let naming_similarity =
         calculate_name_similarity(unqualified_name(&class1.name), unqualified_name(&class2.name));
 
-    let (structural_similarity, differences) = calculate_structural_similarity(class1, class2);
+    let structural_similarity = calculate_structural_similarity(class1, class2);
 
     // Combined similarity (weighted average). Structural evidence
     // dominates, mirroring the type comparator's 0.85/0.15 rebalance: a
@@ -307,7 +275,7 @@ pub fn compare_normalized_classes(
     // same-name/different-body lookalikes, so naming adds little there.
     let similarity = 0.15 * naming_similarity + 0.85 * structural_similarity;
 
-    ClassComparisonResult { similarity, structural_similarity, naming_similarity, differences }
+    ClassComparisonResult { similarity, structural_similarity, naming_similarity }
 }
 
 fn calculate_name_similarity(name1: &str, name2: &str) -> f64 {
@@ -456,13 +424,7 @@ fn wiring_mismatches(
 }
 
 #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
-fn calculate_structural_similarity(
-    class1: &NormalizedClass,
-    class2: &NormalizedClass,
-) -> (f64, ClassDifferences) {
-    let mut missing_properties = Vec::new();
-    let mut extra_properties = Vec::new();
-    let mut property_type_mismatches = Vec::new();
+fn calculate_structural_similarity(class1: &NormalizedClass, class2: &NormalizedClass) -> f64 {
     // class1 field → class2 field, for the constructor-wiring check.
     let mut field_pairing: HashMap<String, String> = HashMap::new();
 
@@ -504,11 +466,6 @@ fn calculate_structural_similarity(
         } else {
             // Same name, different type — partial match.
             property_score += 1.4 * modifier_factor;
-            property_type_mismatches.push(PropertyMismatch {
-                name: prop1.name.clone(),
-                type1: prop1.type_annotation.clone(),
-                type2: prop2.type_annotation.clone(),
-            });
         }
         if !prop1.is_static && !prop2.is_static {
             field_pairing.insert(prop1.name.clone(), prop2.name.clone());
@@ -572,23 +529,12 @@ fn calculate_structural_similarity(
                 if !prop1.is_static && !prop2.is_static {
                     field_pairing.insert(prop1.name.clone(), prop2.name.clone());
                 }
-                continue;
             }
-        }
-        missing_properties.push((*name1).to_string());
-    }
-    for name2 in &leftovers_class2 {
-        if !leftover_consumed_class2.contains(name2) {
-            extra_properties.push((*name2).to_string());
         }
     }
 
     // Check methods — same two-phase matching strategy so renamed methods
     // (e.g. `findById` → `lookupById`) still register as related.
-    let mut missing_methods = Vec::new();
-    let mut extra_methods = Vec::new();
-    let mut method_signature_mismatches = Vec::new();
-
     let method_total_count = (class1.methods.len() + class2.methods.len()) as f64;
     let mut method_score = 0.0;
     let mut method_matched_in_class1: HashSet<&str> = HashSet::new();
@@ -606,13 +552,6 @@ fn calculate_structural_similarity(
             || normalized1.rename_tolerant_signature == normalized2.rename_tolerant_signature;
         let credit = if signatures_agree { 2.0 } else { 1.4 };
         method_score += credit * agreement;
-        if !signatures_agree || agreement < 1.0 {
-            method_signature_mismatches.push(MethodMismatch {
-                name: normalized1.method.name.clone(),
-                signature1: normalized1.signature.clone(),
-                signature2: normalized2.signature.clone(),
-            });
-        }
         method_matched_in_class1.insert(key1);
         method_matched_in_class2.insert(key2);
     }
@@ -683,14 +622,7 @@ fn calculate_structural_similarity(
                 let method2 = &class2.methods[name2].method;
                 method_score += 2.0 * score * method_agreement_factor(method1, method2);
                 method_leftover_consumed.insert(name2);
-                continue;
             }
-        }
-        missing_methods.push((*name1).to_string());
-    }
-    for name2 in &method_leftovers_class2 {
-        if !method_leftover_consumed.contains(name2) {
-            extra_methods.push((*name2).to_string());
         }
     }
 
@@ -721,7 +653,7 @@ fn calculate_structural_similarity(
     let total_elements = member_count + unmatched_implements as f64 + 2.0 * miswired as f64;
     let matched_elements = property_score + method_score;
 
-    let structural_similarity = if total_elements > 0.0 {
+    if total_elements > 0.0 {
         let mut ratio = (matched_elements / total_elements).min(1.0);
         // A single member carries about as much evidence as none: `class
         // Foo { x = 1 }` and `class Bar { x = 1 }` agree on one field and
@@ -750,18 +682,7 @@ fn calculate_structural_similarity(
         } else {
             0.3
         }
-    };
-
-    let differences = ClassDifferences {
-        missing_properties,
-        extra_properties,
-        missing_methods,
-        extra_methods,
-        property_type_mismatches,
-        method_signature_mismatches,
-    };
-
-    (structural_similarity, differences)
+    }
 }
 
 /// Compare every pair of classes and return those at or above `threshold`,
@@ -1355,8 +1276,13 @@ export class DraftStore {
 ",
         );
         assert!(result.similarity < 0.8, "got {}", result.similarity);
-        assert_eq!(result.differences.missing_properties, vec!["static current"]);
-        assert_eq!(result.differences.missing_methods, vec!["static create"]);
+        // The three instance members match; the two static ones have no
+        // partner: 6 of 8 elements.
+        assert!(
+            (result.structural_similarity - 0.75).abs() < 1e-9,
+            "got {}",
+            result.structural_similarity
+        );
     }
 
     #[test]
