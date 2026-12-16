@@ -652,6 +652,34 @@ fn index_loop_equals_for_of() {
 }
 
 #[test]
+fn an_index_that_only_reads_the_element_is_the_loop_over_the_elements() {
+    // `prefer-for-of`: the element needs no name of its own.
+    assert_canonically_equal(
+        "function f(items: string[]) { for (let i = 0; i < items.length; i++) { handle(items[i]); } }",
+        "function f(items: string[]) { for (const item of items) { handle(item); } }",
+    );
+    // However often it is read.
+    assert_canonically_equal(
+        "function f(rows: Row[], out: string[]) { for (let i = 0; i < rows.length; i++) { if (rows[i].ok) { out.push(rows[i].name); } } }",
+        "function f(rows: Row[], out: string[]) { for (const row of rows) { if (row.ok) { out.push(row.name); } } }",
+    );
+    // Writing the element needs the index…
+    assert_canonically_distinct(
+        "function f(xs: number[]) { for (let i = 0; i < xs.length; i++) { xs[i] = xs[i] * 2; } }",
+        "function f(xs: number[]) { for (const x of xs) { use(x * 2); } }",
+    );
+    assert_canonically_distinct(
+        "function f(xs: number[]) { for (let i = 0; i < xs.length; i++) { xs[i]++; } }",
+        "function f(xs: number[]) { for (let x of xs) { x++; } }",
+    );
+    // …and so does reading another array at the same position.
+    assert_canonically_distinct(
+        "function f(xs: number[], ys: number[]) { for (let i = 0; i < xs.length; i++) { use(xs[i], ys[i]); } }",
+        "function f(xs: number[], ys: number[]) { for (const x of xs) { use(x, ys[0]); } }",
+    );
+}
+
+#[test]
 fn index_loop_using_index_elsewhere_keeps_its_shape() {
     assert_canonically_distinct(
         r"function f(items: string[]) {

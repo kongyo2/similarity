@@ -27,6 +27,7 @@
 import { classAndScenarioCases } from "./cases/classes-and-scenarios.js";
 import { functionNegativeCases } from "./cases/functions-negative.js";
 import { functionPositiveCases } from "./cases/functions-positive.js";
+import { rewriteCatalogueCases } from "./cases/rewrite-catalogue.js";
 import { syntaxCoverageCases } from "./cases/syntax-coverage.js";
 import { typeCases } from "./cases/types.js";
 
@@ -1777,4 +1778,5 @@ export const benchCases: BenchCase[] = [
   ...typeCases,
   ...classAndScenarioCases,
   ...syntaxCoverageCases,
+  ...rewriteCatalogueCases,
 ];

@@ -1950,3 +1950,109 @@ export function flushIfEnabled(queue: string[], out: string[], trace: (m: string
     );
     assert!(wrapped >= 0.8, "got {wrapped}");
 }
+
+#[test]
+fn a_loop_that_fills_an_array_stays_near_its_copy_with_one_more_statement() {
+    let options = TSEDOptions { min_lines: 1, ..Default::default() };
+    let compare = |code: &str| {
+        let functions = extract_functions("test.ts", code).unwrap();
+        compare_functions(&functions[0], &functions[1], code, code, &options).unwrap()
+    };
+    let original = r#"
+export function toRows(orders: Order[], rate: number, limit: number): Row[] {
+    if (orders.length > limit) {
+        throw new RangeError("too many orders: " + orders.length);
+    }
+    const rows: Row[] = [];
+    for (const order of orders) {
+        rows.push({ id: order.id, net: order.total, gross: order.total * rate, due: order.due });
+    }
+    rows.sort((a, b) => a.due - b.due);
+    return rows;
+}
+"#;
+    // The first loop is a `.map` call, the second — it also logs — is
+    // none. As the call and the loop they shared next to nothing; as two
+    // loops they differ by the one statement.
+    let extended = compare(&format!(
+        "{original}{}",
+        r#"
+export function toLoggedRows(entries: Order[], factor: number, max: number): Row[] {
+    if (entries.length > max) {
+        throw new RangeError("too many orders: " + entries.length);
+    }
+    const out: Row[] = [];
+    for (const entry of entries) {
+        out.push({ id: entry.id, net: entry.total, gross: entry.total * factor, due: entry.due });
+        console.log("row", entry.id);
+    }
+    out.sort((a, b) => a.due - b.due);
+    return out;
+}
+"#
+    ));
+    assert!(extended >= 0.8, "got {extended}");
+
+    // A loop that stops early is no copy of one that does not.
+    let stopped = compare(&format!(
+        "{original}{}",
+        r#"
+export function toRowsUntilVoid(entries: Order[], factor: number, max: number): Row[] {
+    if (entries.length > max) {
+        throw new RangeError("too many orders: " + entries.length);
+    }
+    const out: Row[] = [];
+    for (const entry of entries) {
+        if (entry.voided) break;
+        out.push({ id: entry.id, net: entry.total, gross: entry.total * factor, due: entry.due });
+    }
+    out.sort((a, b) => a.due - b.due);
+    return out;
+}
+"#
+    ));
+    assert!(stopped < 0.8, "got {stopped}");
+
+    // The same holds for the guarded push `.filter` stands for.
+    let guarded = compare(
+        r"
+export function activeAdults(users: User[], min: number): User[] {
+    const kept: User[] = [];
+    for (const user of users) {
+        if (user.active && user.age >= min && user.name.length > 0) {
+            kept.push(user);
+        }
+    }
+    return kept;
+}
+export function auditedActiveAdults(people: User[], floor: number): User[] {
+    const selected: User[] = [];
+    for (const person of people) {
+        if (person.active && person.age >= floor && person.name.length > 0) {
+            selected.push(person);
+            audit(person.name);
+        }
+    }
+    return selected;
+}
+",
+    );
+    assert!(guarded >= 0.8, "got {guarded}");
+
+    // The loop and the call it amounts to are still one function.
+    let spelled = compare(
+        r"
+export function labels(items: Item[]): string[] {
+    const out: string[] = [];
+    for (const item of items) {
+        out.push(item.name.trim() + item.suffix);
+    }
+    return out;
+}
+export function labelsMapped(entries: Item[]): string[] {
+    return entries.map((entry) => entry.name.trim() + entry.suffix);
+}
+",
+    );
+    assert!((spelled - 1.0).abs() < 1e-9, "got {spelled}");
+}

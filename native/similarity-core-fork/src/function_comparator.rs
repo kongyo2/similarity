@@ -29,17 +29,44 @@ impl SimilarityResult {
     }
 }
 
-/// A function ready to be compared: its canonical tree, the same tree
-/// prepared for the edit distance, and what the scoring layers read off
-/// it. Each of those is the same for every pair the function takes part
-/// in, so it is computed once — the scoring layers' the first time a pair
-/// gets far enough to need it.
-struct ComparableFunction<'a> {
-    func: &'a FunctionDefinition,
+/// One canonical tree of a function, the same tree prepared for the edit
+/// distance, and what the scoring layers read off it. Each of those is the
+/// same for every pair the function takes part in, so it is computed once
+/// — the scoring layers' the first time a pair gets far enough to need it.
+struct View {
     tree: Rc<TreeNode>,
     prepared: PreparedTree,
     atoms: OnceCell<AtomSets>,
     body_statements: OnceCell<Option<BodyStatements>>,
+}
+
+impl View {
+    fn of(tree: Rc<TreeNode>, symbols: &mut SymbolTable) -> Self {
+        Self {
+            prepared: symbols.prepare(&tree),
+            tree,
+            atoms: OnceCell::new(),
+            body_statements: OnceCell::new(),
+        }
+    }
+
+    fn atoms(&self) -> &AtomSets {
+        self.atoms.get_or_init(|| AtomSets::of(&self.tree))
+    }
+
+    fn body_statements(&self) -> Option<&BodyStatements> {
+        self.body_statements.get_or_init(|| BodyStatements::of(&self.tree)).as_ref()
+    }
+}
+
+/// A function ready to be compared.
+struct ComparableFunction<'a> {
+    func: &'a FunctionDefinition,
+    /// The canonical tree.
+    view: View,
+    /// The function with the loops that fill an array left as loops, when
+    /// it has one (see [`crate::parser::CanonicalViews`]).
+    with_loops: Option<View>,
     yields_promise: OnceCell<bool>,
 }
 
@@ -52,23 +79,18 @@ impl<'a> ComparableFunction<'a> {
         source: &str,
         symbols: &mut SymbolTable,
     ) -> Result<Self, String> {
-        let tree = parse_function_for_comparison(filename, func, source)?;
+        let views = parse_function_for_comparison(filename, func, source)?;
         Ok(Self {
             func,
-            prepared: symbols.prepare(&tree),
-            tree,
-            atoms: OnceCell::new(),
-            body_statements: OnceCell::new(),
+            view: View::of(views.tree, symbols),
+            with_loops: views.with_loops.map(|tree| View::of(tree, symbols)),
             yields_promise: OnceCell::new(),
         })
     }
 
-    fn atoms(&self) -> &AtomSets {
-        self.atoms.get_or_init(|| AtomSets::of(&self.tree))
-    }
-
-    fn body_statements(&self) -> Option<&BodyStatements> {
-        self.body_statements.get_or_init(|| BodyStatements::of(&self.tree)).as_ref()
+    /// The function as its loops: the second view, or the only one.
+    fn loops(&self) -> &View {
+        self.with_loops.as_ref().unwrap_or(&self.view)
     }
 
     /// Whether the function visibly hands its callers a promise without
@@ -77,13 +99,13 @@ impl<'a> ComparableFunction<'a> {
     /// `new Promise(…)` or a `Promise.*(…)` call.
     fn yields_promise(&self) -> bool {
         self.func.declares_promise_return
-            || *self
-                .yields_promise
-                .get_or_init(|| fragment_awaits(&self.tree) || fragment_returns_promise(&self.tree))
+            || *self.yields_promise.get_or_init(|| {
+                fragment_awaits(&self.view.tree) || fragment_returns_promise(&self.view.tree)
+            })
     }
 }
 
-/// Compare similarity between two functions.
+/// The similarity of two functions, each parsed from its own source.
 ///
 /// # Errors
 ///
@@ -102,8 +124,9 @@ pub fn compare_functions(
     Ok(score_pair(&left, &right, &symbols, options, 0.0))
 }
 
-/// The similarity of two functions prepared by `symbols`.
-#[allow(clippy::cast_precision_loss)]
+/// The similarity of two functions prepared by `symbols`: that of their
+/// canonical trees, or — where one of them fills an array in a loop — that
+/// of the trees with such loops left as loops, when those are closer.
 fn score_pair(
     left: &ComparableFunction,
     right: &ComparableFunction,
@@ -111,8 +134,34 @@ fn score_pair(
     options: &TSEDOptions,
     threshold: f64,
 ) -> f64 {
-    let size1 = left.prepared.len() as f64;
-    let size2 = right.prepared.len() as f64;
+    let similarity = score_views(left, &left.view, right, &right.view, symbols, options, threshold);
+    if left.with_loops.is_none() && right.with_loops.is_none() {
+        return similarity;
+    }
+    similarity.max(score_views(
+        left,
+        left.loops(),
+        right,
+        right.loops(),
+        symbols,
+        options,
+        threshold,
+    ))
+}
+
+/// The similarity of one view of each of two functions.
+#[allow(clippy::cast_precision_loss)]
+fn score_views(
+    left: &ComparableFunction,
+    left_view: &View,
+    right: &ComparableFunction,
+    right_view: &View,
+    symbols: &SymbolTable,
+    options: &TSEDOptions,
+    threshold: f64,
+) -> f64 {
+    let size1 = left_view.prepared.len() as f64;
+    let size2 = right_view.prepared.len() as f64;
     // Pre-filter by size ratio. The minimum edit distance is at least
     // `|size1 - size2| * min(delete_cost, insert_cost)` (one tree has to
     // consume the size gap via deletes or inserts at that per-op rate),
@@ -151,8 +200,8 @@ fn score_pair(
         // costliest step of a scan, ran to the end for every pair sharing
         // little more than half its nodes.)
         let sim = prepared_tsed_with_threshold(
-            &left.prepared,
-            &right.prepared,
+            &left_view.prepared,
+            &right_view.prepared,
             symbols,
             options,
             threshold,
@@ -162,7 +211,7 @@ fn score_pair(
         }
         sim
     } else {
-        prepared_tsed(&left.prepared, &right.prepared, symbols, options)
+        prepared_tsed(&left_view.prepared, &right_view.prepared, symbols, options)
     };
 
     // Apply line-count size penalty for short functions if enabled. This is a
@@ -216,7 +265,7 @@ fn score_pair(
     // twins differing only in data constants are parameterizable
     // duplicates (the corpus's F-P02 precedent).
     if similarity > 0.6 {
-        let difference = left.atoms().difference(right.atoms());
+        let difference = left_view.atoms().difference(right_view.atoms());
         if difference.control > 0 {
             similarity = similarity.min(0.72);
         } else if difference.missing_in_left > 0 && difference.missing_in_right > 0 {
@@ -250,7 +299,7 @@ fn score_pair(
     // pair gets a distinctness multiplier; independent statements (two
     // unrelated `const`s swapped) reorder freely and stay untouched.
     if similarity >= 0.8
-        && dependent_statements_permuted(left.body_statements(), right.body_statements())
+        && dependent_statements_permuted(left_view.body_statements(), right_view.body_statements())
     {
         similarity *= 0.85;
     }
@@ -417,7 +466,7 @@ pub fn find_similar_function_pairs(
             // The token gate is measured on the tree that gets compared,
             // so the gate and the score agree.
             if let Some(min_tokens) = options.min_tokens {
-                let tree_size = u32::try_from(function.prepared.len()).unwrap_or(u32::MAX);
+                let tree_size = u32::try_from(function.view.prepared.len()).unwrap_or(u32::MAX);
                 if tree_size < min_tokens {
                     continue;
                 }

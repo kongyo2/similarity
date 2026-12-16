@@ -51,6 +51,7 @@ mod tests;
 
 use oxc_ast::ast::{Expression, Program};
 use oxc_span::Span;
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -69,12 +70,23 @@ pub(crate) struct ConversionContext {
     /// Canonical name → number of assignments to the symbol after its
     /// declaration; empty for a literal conversion.
     writes: HashMap<Rc<str>, u32>,
+    /// Whether a loop that fills an array is shown as the `.map` /
+    /// `.filter` call it amounts to (see `peephole::rewrite_push_loop`).
+    array_methods: Cell<bool>,
+    /// Whether the conversion met such a loop.
+    met_array_loop: Cell<bool>,
 }
 
 impl ConversionContext {
     /// A conversion that mirrors the source.
     fn literal() -> Self {
-        Self { canonical: false, renames: RenameMap::new(), writes: HashMap::new() }
+        Self {
+            canonical: false,
+            renames: RenameMap::new(),
+            writes: HashMap::new(),
+            array_methods: Cell::new(false),
+            met_array_loop: Cell::new(false),
+        }
     }
 
     /// A canonicalizing conversion of `program`. Each `(alias, binding)`
@@ -82,7 +94,13 @@ impl ConversionContext {
     /// top-level declaration `binding`.
     fn canonical(program: &Program, aliases: &[(String, String)]) -> Self {
         let symbols = rename::build_rename_map(program, aliases);
-        Self { canonical: true, renames: symbols.renames, writes: symbols.writes }
+        Self {
+            canonical: true,
+            renames: symbols.renames,
+            writes: symbols.writes,
+            array_methods: Cell::new(true),
+            met_array_loop: Cell::new(false),
+        }
     }
 
     /// How often the symbol canonically named `label` is assigned to after
@@ -137,31 +155,54 @@ pub fn parse_and_convert_to_tree_canonical(
     filename: &str,
     source_text: &str,
 ) -> Result<Rc<TreeNode>, String> {
-    parse_and_convert_to_tree_canonical_with_aliases(filename, source_text, &[])
+    parse_canonical_views(filename, source_text, &[]).map(|views| views.tree)
 }
 
-/// [`parse_and_convert_to_tree_canonical`] for a fragment whose top-level
-/// function is also reachable under other names: each `(alias, binding)`
-/// pair makes free references spelled `alias` resolve to the fragment's
-/// top-level declaration `binding`, so they alpha-rename together with it.
+/// The canonical trees of one fragment.
+pub struct CanonicalViews {
+    /// The canonical tree: a loop that fills an array is the `.map` or
+    /// `.filter` call it amounts to.
+    pub tree: Rc<TreeNode>,
+    /// The same fragment with those loops left as the loops they are —
+    /// only when it has one.
+    ///
+    /// The method call is what such a loop and a hand-written call have
+    /// in common, and what the loop and a copy of it with one more
+    /// statement in its body do not: the copy is no method call, and next
+    /// to a `.map` its loop shares nothing with the original. Left as
+    /// loops, the two differ by that one statement.
+    pub with_loops: Option<Rc<TreeNode>>,
+}
+
+/// [`parse_and_convert_to_tree_canonical`] with both views of the
+/// fragment (see [`CanonicalViews`]), for a fragment whose top-level
+/// function may also be reachable under other names: each `(alias,
+/// binding)` pair makes free references spelled `alias` resolve to the
+/// fragment's top-level declaration `binding`, so they alpha-rename
+/// together with it.
 ///
 /// # Errors
 ///
 /// Returns an error if the code has syntax errors.
-pub fn parse_and_convert_to_tree_canonical_with_aliases(
+pub fn parse_canonical_views(
     filename: &str,
     source_text: &str,
     aliases: &[(String, String)],
-) -> Result<Rc<TreeNode>, String> {
+) -> Result<CanonicalViews, String> {
     with_program(filename, source_text, |program| {
-        let tree = program_to_tree(program, &ConversionContext::canonical(program, aliases));
+        let cx = ConversionContext::canonical(program, aliases);
         // Structural rewrites (push-loop → map, temp-return elimination,
         // index-loop → for-of) can drop symbols entirely, which would
         // leave gaps in the declaration-ordered `§N` numbering and make
         // otherwise-identical trees differ by ordinal. Renumber by first
         // occurrence in the FINAL tree so the numbering only depends on
         // the shape being compared.
-        rename::relabel_canonical_ordinals(&tree)
+        let tree = rename::relabel_canonical_ordinals(&program_to_tree(program, &cx));
+        let with_loops = cx.met_array_loop.get().then(|| {
+            cx.array_methods.set(false);
+            rename::relabel_canonical_ordinals(&program_to_tree(program, &cx))
+        });
+        CanonicalViews { tree, with_loops }
     })
 }
 

@@ -35,7 +35,9 @@ pub(super) fn single_declarator(node: &TreeNode) -> Option<(&Rc<TreeNode>, Optio
 }
 
 /// Rewrite `for (let i = 0; i < xs.length; i += 1) { const x = xs[i]; … }`
-/// (with `i` unused elsewhere) into `for (const x of xs) { … }`. All the
+/// (with `i` unused elsewhere) into `for (const x of xs) { … }` — and the
+/// loop whose index does nothing but read the element (`use(xs[i])`) into
+/// the same loop over the elements (`prefer-for-of`). All the
 /// index-stepping spellings (`i++`, `++i`, `i += 1`, `i = i + 1`) already
 /// canonicalized onto the compound form before this runs.
 pub(super) fn rewrite_index_loop(node: &Rc<TreeNode>) -> Option<Rc<TreeNode>> {
@@ -81,36 +83,91 @@ pub(super) fn rewrite_index_loop(node: &Rc<TreeNode>) -> Option<Rc<TreeNode>> {
     if body.kind != "BlockStatement" || body.children.is_empty() {
         return None;
     }
+    let is_element_read = |access: &TreeNode| {
+        access.label == "[]"
+            && access.children.len() == 2
+            && access.children[0].structurally_equals(iterated)
+            && access.children[1].label == index_label
+            && access.children[1].kind == "Identifier"
+    };
+    let for_of = |declaration_label: &str, binding: Rc<TreeNode>, statements: Vec<Rc<TreeNode>>| {
+        let mut for_node = make_node("ForOfStatement", "ForOfStatement");
+        let mut decl = make_node(declaration_label, "VariableDeclaration");
+        let mut declarator = make_node("VariableDeclarator", "VariableDeclarator");
+        declarator.add_child(binding);
+        decl.add_child(Rc::new(declarator));
+        for_node.add_child(Rc::new(decl));
+        for_node.add_child(Rc::clone(iterated));
+        for_node.add_child(block_node(statements));
+        Rc::new(for_node)
+    };
+
+    // The element has a name: it becomes the loop variable, declared the
+    // way the element was — a body that reassigns it still does.
     let first = &body.children[0];
-    let (element_binding, element_init) = single_declarator(first)?;
-    let element_init = element_init?;
-    if element_init.label != "[]"
-        || element_init.children.len() != 2
-        || !element_init.children[0].structurally_equals(iterated)
-        || element_init.children[1].label != index_label
-        || element_init.children[1].kind != "Identifier"
+    if let Some((element_binding, Some(element_init))) = single_declarator(first) {
+        if is_element_read(element_init)
+            && !body.children[1..].iter().any(|stmt| tree_mentions_identifier(stmt, &index_label))
+        {
+            return Some(for_of(
+                &first.label,
+                Rc::clone(element_binding),
+                body.children[1..].to_vec(),
+            ));
+        }
+    }
+
+    // The element has no name: the index takes its place wherever it
+    // reads the element, which must be all it does.
+    let element = leaf(&index_label, "Identifier");
+    let statements: Option<Vec<Rc<TreeNode>>> = body
+        .children
+        .iter()
+        .map(|stmt| element_reads_replaced(stmt, &is_element_read, &index_label, &element))
+        .collect();
+    Some(for_of("ConstDeclaration", leaf(&index_label, "BindingIdentifier"), statements?))
+}
+
+/// `node` with every read of the iterated element (`xs[i]`, as told by
+/// `is_element_read`) replaced by `element` — or `None` when the index is
+/// used for anything else: on its own, or to write the element
+/// (`xs[i] = v`, `xs[i]++`, `delete xs[i]`).
+fn element_reads_replaced(
+    node: &Rc<TreeNode>,
+    is_element_read: &dyn Fn(&TreeNode) -> bool,
+    index_label: &str,
+    element: &Rc<TreeNode>,
+) -> Option<Rc<TreeNode>> {
+    if is_element_read(node) {
+        return Some(Rc::clone(element));
+    }
+    if (node.kind == "Identifier" || node.kind == "BindingIdentifier") && node.label == index_label
     {
         return None;
     }
-    if body.children[1..].iter().any(|stmt| tree_mentions_identifier(stmt, &index_label)) {
-        return None;
+    if node.children.is_empty() {
+        return Some(Rc::clone(node));
     }
-
-    let mut for_node = make_node("ForOfStatement", "ForOfStatement");
-    // The loop variable is declared the way the element was: a body that
-    // reassigns it still does.
-    let mut decl = make_node(&first.label, "VariableDeclaration");
-    let mut declarator = make_node("VariableDeclarator", "VariableDeclarator");
-    declarator.add_child(Rc::clone(element_binding));
-    decl.add_child(Rc::new(declarator));
-    for_node.add_child(Rc::new(decl));
-    for_node.add_child(Rc::clone(iterated));
-    let mut block = make_node("BlockStatement", "BlockStatement");
-    for stmt in &body.children[1..] {
-        block.add_child(Rc::clone(stmt));
+    // What a node writes to is not read: its first child, for an
+    // assignment or a step; anything, for a `delete` or a destructuring.
+    let writes_first = matches!(node.kind, "AssignmentExpression" | "UpdateExpression");
+    let writes_any = (node.kind == "UnaryExpression" && node.label == "Delete")
+        || matches!(
+            node.kind,
+            "ArrayAssignmentTarget"
+                | "ObjectAssignmentTarget"
+                | "AssignmentTargetProperty"
+                | "ForStatementLeft"
+        );
+    let mut fresh = make_node(&node.label, node.kind);
+    fresh.source_span = node.source_span;
+    for (position, child) in node.children.iter().enumerate() {
+        if (writes_any || (writes_first && position == 0)) && is_element_read(child) {
+            return None;
+        }
+        fresh.add_child(element_reads_replaced(child, is_element_read, index_label, element)?);
     }
-    for_node.add_child(Rc::new(block));
-    Some(Rc::new(for_node))
+    Some(Rc::new(fresh))
 }
 
 /// Rewrite the accumulate-into-array idiom onto its method form:
@@ -1504,11 +1561,16 @@ pub(super) fn normalize_statement_nodes(
     inline_single_use_constants(nodes);
     let mut index = 0;
     while index + 1 < nodes.len() {
-        if let Some(replacement) = rewrite_push_loop(&nodes[index], &nodes[index + 1]) {
-            nodes[index] = replacement;
-            nodes.remove(index + 1);
-        } else {
-            index += 1;
+        let method_call = rewrite_push_loop(&nodes[index], &nodes[index + 1]);
+        if method_call.is_some() {
+            cx.met_array_loop.set(true);
+        }
+        match method_call {
+            Some(replacement) if cx.array_methods.get() => {
+                nodes[index] = replacement;
+                nodes.remove(index + 1);
+            }
+            _ => index += 1,
         }
     }
     sort_reorderable_declarations(nodes);
