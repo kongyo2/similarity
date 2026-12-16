@@ -9,6 +9,18 @@ use std::rc::Rc;
 use super::RenameMap;
 use crate::tree::TreeNode;
 
+/// What a canonical conversion knows about the symbols of its fragment.
+pub(super) struct FragmentSymbols {
+    /// Span → canonical name, for every declaration of and reference to a
+    /// symbol the fragment declares.
+    pub(super) renames: RenameMap,
+    /// Canonical name → how often the symbol is assigned to after its
+    /// declaration (`x = …`, `x += …`, `x++`, a destructuring or loop head
+    /// that targets it). A binding that is never written again is a
+    /// constant whatever keyword declared it.
+    pub(super) writes: HashMap<Rc<str>, u32>,
+}
+
 /// Alpha-renaming map: every symbol *declared inside* the parsed fragment
 /// (parameters, local `let`/`const`/`var` bindings, inner function/class
 /// names, catch bindings, the fragment's own top-level name) is assigned a
@@ -31,7 +43,7 @@ use crate::tree::TreeNode;
 /// reachable under both names, but the comparison fragment can only
 /// declare one of them. A free reference spelled like the other name is
 /// the function itself, so it shares the binding's canonical name.
-pub(super) fn build_rename_map(program: &Program, aliases: &[(String, String)]) -> RenameMap {
+pub(super) fn build_rename_map(program: &Program, aliases: &[(String, String)]) -> FragmentSymbols {
     let semantic = SemanticBuilder::new().build(program).semantic;
     let scoping = semantic.scoping();
     let nodes = semantic.nodes();
@@ -43,8 +55,13 @@ pub(super) fn build_rename_map(program: &Program, aliases: &[(String, String)]) 
     });
 
     let mut map = RenameMap::new();
+    let mut writes = HashMap::new();
     for (ordinal, symbol_id) in symbols.into_iter().enumerate() {
         let canonical: Rc<str> = Rc::from(format!("§{ordinal}"));
+        let write_count =
+            scoping.get_resolved_references(symbol_id).filter(|reference| reference.is_write());
+        writes
+            .insert(Rc::clone(&canonical), u32::try_from(write_count.count()).unwrap_or(u32::MAX));
         let declaration = scoping.symbol_span(symbol_id);
         map.insert((declaration.start, declaration.end), Rc::clone(&canonical));
         // `var total = 0; … var total = 1;` declares one symbol twice; the
@@ -79,7 +96,7 @@ pub(super) fn build_rename_map(program: &Program, aliases: &[(String, String)]) 
             }
         }
     }
-    map
+    FragmentSymbols { renames: map, writes }
 }
 
 /// Rebuild the tree, renumbering every `§N` token (in identifier-carrying

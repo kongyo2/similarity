@@ -6,8 +6,9 @@ use std::rc::Rc;
 
 use super::expressions::expression_to_tree_node;
 use super::patterns::formal_parameters_to_tree_nodes;
+use super::peephole::Fallthrough;
 use super::statements::{
-    append_statement_to_list, block_of, directive_nodes, function_body_to_tree_node,
+    append_statement_to_list, block_ending, directive_nodes, function_body_to_tree_node,
     statement_to_tree_nodes,
 };
 use super::{leaf, make_node, stamp, ConversionContext};
@@ -84,7 +85,7 @@ pub(super) fn constructor_body_to_tree_node(
     let insert_at =
         statements.iter().position(|stmt| node_is_super_call(stmt)).map_or(0, |index| index + 1);
     statements.splice(insert_at..insert_at, synthesized);
-    Some(block_of(statements, cx))
+    Some(block_ending(statements, cx, Fallthrough::Return))
 }
 
 /// `super(…);` in statement position (already converted).

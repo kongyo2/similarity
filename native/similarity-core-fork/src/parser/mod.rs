@@ -66,19 +66,30 @@ pub(crate) struct ConversionContext {
     canonical: bool,
     /// The fragment's alpha-renaming; empty for a literal conversion.
     renames: RenameMap,
+    /// Canonical name → number of assignments to the symbol after its
+    /// declaration; empty for a literal conversion.
+    writes: HashMap<Rc<str>, u32>,
 }
 
 impl ConversionContext {
     /// A conversion that mirrors the source.
     fn literal() -> Self {
-        Self { canonical: false, renames: RenameMap::new() }
+        Self { canonical: false, renames: RenameMap::new(), writes: HashMap::new() }
     }
 
     /// A canonicalizing conversion of `program`. Each `(alias, binding)`
     /// pair makes free references spelled `alias` resolve to the program's
     /// top-level declaration `binding`.
     fn canonical(program: &Program, aliases: &[(String, String)]) -> Self {
-        Self { canonical: true, renames: rename::build_rename_map(program, aliases) }
+        let symbols = rename::build_rename_map(program, aliases);
+        Self { canonical: true, renames: symbols.renames, writes: symbols.writes }
+    }
+
+    /// How often the symbol canonically named `label` is assigned to after
+    /// its declaration. A label that names no symbol of the fragment — a
+    /// free identifier — counts as written: nothing is known about it.
+    fn write_count(&self, label: &str) -> u32 {
+        self.writes.get(label).copied().unwrap_or(u32::MAX)
     }
 
     /// The label of an identifier occurrence: the canonical `§N` name when
