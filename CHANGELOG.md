@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.10.1 — 2026-12-16
+
+Version bump only.
+
 ## 0.10.0 — 2026-12-16
 
 A release about code that was rewritten without being changed. The
