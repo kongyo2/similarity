@@ -672,6 +672,29 @@ fn an_index_that_only_reads_the_element_is_the_loop_over_the_elements() {
         "function f(xs: number[]) { for (let i = 0; i < xs.length; i++) { xs[i]++; } }",
         "function f(xs: number[]) { for (let x of xs) { x++; } }",
     );
+    // …in whatever way it is written: as the target of a destructuring,
+    // with a default, as its rest, or as the variable of an inner loop.
+    assert_canonically_distinct(
+        "function f(xs: number[], pair: number[]) { for (let i = 0; i < xs.length; i++) { [xs[i]] = pair; } }",
+        "function f(xs: number[], pair: number[]) { for (let x of xs) { [x] = pair; } }",
+    );
+    assert_canonically_distinct(
+        "function f(xs: number[], pair: number[]) { for (let i = 0; i < xs.length; i++) { [xs[i] = 0] = pair; } }",
+        "function f(xs: number[], pair: number[]) { for (let x of xs) { [x = 0] = pair; } }",
+    );
+    assert_canonically_distinct(
+        "function f(xs: number[][], all: number[]) { for (let i = 0; i < xs.length; i++) { [...xs[i]] = all; } }",
+        "function f(xs: number[][], all: number[]) { for (let x of xs) { [...x] = all; } }",
+    );
+    assert_canonically_distinct(
+        "function f(xs: number[], ys: number[]) { for (let i = 0; i < xs.length; i++) { for (xs[i] of ys) { use(ys); } } }",
+        "function f(xs: number[], ys: number[]) { for (let x of xs) { for (x of ys) { use(ys); } } }",
+    );
+    // Writing a property of the element is reading the element.
+    assert_canonically_equal(
+        "function f(rows: Row[]) { for (let i = 0; i < rows.length; i++) { rows[i].seen = true; } }",
+        "function f(rows: Row[]) { for (const row of rows) { row.seen = true; } }",
+    );
     // …and so does reading another array at the same position.
     assert_canonically_distinct(
         "function f(xs: number[], ys: number[]) { for (let i = 0; i < xs.length; i++) { use(xs[i], ys[i]); } }",

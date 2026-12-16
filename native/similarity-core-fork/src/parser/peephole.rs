@@ -149,15 +149,23 @@ fn element_reads_replaced(
         return Some(Rc::clone(node));
     }
     // What a node writes to is not read: its first child, for an
-    // assignment or a step; anything, for a `delete` or a destructuring.
-    let writes_first = matches!(node.kind, "AssignmentExpression" | "UpdateExpression");
+    // assignment, a step, a target with a default or the head of a loop
+    // (`for (xs[i] of …)`); anything, for a `delete` or a destructuring.
+    let writes_first = matches!(
+        node.kind,
+        "AssignmentExpression"
+            | "UpdateExpression"
+            | "AssignmentPattern"
+            | "ForOfStatement"
+            | "ForInStatement"
+    );
     let writes_any = (node.kind == "UnaryExpression" && node.label == "Delete")
         || matches!(
             node.kind,
             "ArrayAssignmentTarget"
                 | "ObjectAssignmentTarget"
                 | "AssignmentTargetProperty"
-                | "ForStatementLeft"
+                | "RestElement"
         );
     let mut fresh = make_node(&node.label, node.kind);
     fresh.source_span = node.source_span;
