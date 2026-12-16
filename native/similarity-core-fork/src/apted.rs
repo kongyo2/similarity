@@ -476,10 +476,9 @@ struct Alignment<'t> {
     /// that is the list: `if (…) { … }` and `try { … }`.
     wrapper_kinds: [(Option<u32>, usize); 2],
     block_kind: Option<u32>,
-    /// Distances of the statement pairs compared while looking for wrapped
-    /// runs: such a pair can be reached once through the statements around
-    /// it and once through a wrapper.
-    wrapped_distances: HashMap<(u32, u32), f64>,
+    /// Set while a search for wrapped runs compares the statements it
+    /// needs: there is no search inside a search.
+    searching_wrappers: bool,
 }
 
 /// A statement that wraps a list of statements, as one child of a list
@@ -518,7 +517,7 @@ impl<'t> Alignment<'t> {
                 (table.kinds.get("TryStatement").copied(), 0),
             ],
             block_kind: table.kinds.get("BlockStatement").copied(),
-            wrapped_distances: HashMap::new(),
+            searching_wrappers: false,
         }
     }
 
@@ -539,12 +538,34 @@ impl<'t> Alignment<'t> {
         (!wrapped.is_empty()).then_some(wrapped)
     }
 
-    /// The wrappers among the children in `range` of `tree`.
-    fn wrappers_in(&self, tree: &PreparedTree, range: ChildRange) -> Vec<Wrapper> {
+    /// The wrappers among the children in `range` of `tree` that hold a
+    /// statement of the kind of one of the `others` — the children in
+    /// that range of `other_tree`. A wrapper around statements of other
+    /// kinds only has nothing to match there (see
+    /// [`Self::statement_distance`]): through it, every statement would be
+    /// replaced, which the alignment without it does as cheaply.
+    fn wrappers_in(
+        &self,
+        tree: &PreparedTree,
+        range: ChildRange,
+        other_tree: &PreparedTree,
+        others: ChildRange,
+    ) -> Vec<Wrapper> {
+        let kind_of = |tree: &PreparedTree, node: u32| {
+            self.table.traits[tree.symbols[node as usize] as usize].kind
+        };
         (range.0..range.1)
             .filter_map(|position| {
                 let node = self.children[position] as usize;
                 let wrapped = self.wrapped_statements(tree, node)?;
+                let has_counterpart = wrapped.iter().any(|&inner| {
+                    self.children[others.0..others.1]
+                        .iter()
+                        .any(|&other| kind_of(other_tree, other) == kind_of(tree, inner))
+                });
+                if !has_counterpart {
+                    return None;
+                }
                 let inside: f64 = wrapped.iter().map(|&child| tree.size(child as usize)).sum();
                 Some(Wrapper {
                     position: position - range.0,
@@ -555,16 +576,20 @@ impl<'t> Alignment<'t> {
             .collect()
     }
 
-    /// [`Self::distance`], remembered.
-    fn wrapped_distance(&mut self, i: usize, j: usize) -> f64 {
-        #[allow(clippy::cast_possible_truncation)]
-        let key = (i as u32, j as u32);
-        if let Some(&distance) = self.wrapped_distances.get(&key) {
-            return distance;
+    /// The distance of a statement and a statement a wrapper on the other
+    /// side holds. A statement keeps its kind when a condition is put
+    /// around it, so only statements of one kind are compared; any other
+    /// pair costs replacing the one with the other, which is what the
+    /// comparison could at worst find.
+    fn statement_distance(&mut self, i: usize, j: usize) -> f64 {
+        let kind =
+            |tree: &PreparedTree, node: usize| self.table.traits[tree.symbols[node] as usize].kind;
+        if kind(self.tree1, i) == kind(self.tree2, j) {
+            self.distance(i, j)
+        } else {
+            self.options.delete_cost * self.tree1.size(i)
+                + self.options.insert_cost * self.tree2.size(j)
         }
-        let distance = self.distance(i, j);
-        self.wrapped_distances.insert(key, distance);
-        distance
     }
 
     /// Exact distance between subtree `i` of `tree1` and subtree `j` of
@@ -692,9 +717,9 @@ impl<'t> Alignment<'t> {
         // and looking there pays only when the wrapper alone costs less
         // than what was found.
         let mut wrapped_cost = cost;
-        if m <= WRAP_LIST_LIMIT && n <= WRAP_LIST_LIMIT {
-            let left_wrappers = self.wrappers_in(self.tree1, left);
-            let right_wrappers = self.wrappers_in(self.tree2, right);
+        if cost > 0.0 && !self.searching_wrappers && m <= WRAP_LIST_LIMIT && n <= WRAP_LIST_LIMIT {
+            let left_wrappers = self.wrappers_in(self.tree1, left, self.tree2, right);
+            let right_wrappers = self.wrappers_in(self.tree2, right, self.tree1, left);
             let cheapest_shell = left_wrappers
                 .iter()
                 .map(|wrapper| delete_unit * wrapper.shell)
@@ -704,8 +729,12 @@ impl<'t> Alignment<'t> {
                 + right_wrappers.iter().map(|w| w.wrapped.len() * m).sum::<usize>();
             if cheapest_shell < cost && pairs <= WRAP_PAIR_LIMIT {
                 let pair: Vec<f64> = self.costs[pair_base..row_base].to_vec();
+                // The statements a wrapper holds are compared as they
+                // are: a wrapper inside a wrapper is not looked into.
+                self.searching_wrappers = true;
                 wrapped_cost =
                     self.align_with_wrappers(left, right, &left_wrappers, &right_wrappers, &pair);
+                self.searching_wrappers = false;
             }
         }
         self.costs.truncate(pair_base);
@@ -753,7 +782,7 @@ impl<'t> Alignment<'t> {
                     wrapper
                         .wrapped
                         .iter()
-                        .map(|&inner| self.wrapped_distance(node as usize, inner as usize))
+                        .map(|&inner| self.statement_distance(node as usize, inner as usize))
                         .collect()
                 })
                 .collect();
@@ -772,7 +801,7 @@ impl<'t> Alignment<'t> {
                     wrapper
                         .wrapped
                         .iter()
-                        .map(|&inner| self.wrapped_distance(inner as usize, node as usize))
+                        .map(|&inner| self.statement_distance(inner as usize, node as usize))
                         .collect()
                 })
                 .collect();
