@@ -1,5 +1,3 @@
-//! Function extraction, fragment and scan tests.
-
 use super::*;
 use crate::function_atoms::AtomSets;
 use crate::function_extractor::{FunctionType, MethodKind};
@@ -35,17 +33,14 @@ fn test_extract_functions() {
 
     assert_eq!(functions.len(), 6);
 
-    // Check function names
     let names: Vec<&str> = functions.iter().map(|f| f.name.as_str()).collect();
     assert!(names.contains(&"add"));
     assert!(names.contains(&"multiply"));
-    // Members are named under their class.
     assert!(names.contains(&"Calculator.constructor"));
     assert!(names.contains(&"Calculator.add"));
     assert!(names.contains(&"Calculator.subtract"));
     assert!(names.contains(&"divide"));
 
-    // Check function types
     let add_func = functions.iter().find(|f| f.name == "add").unwrap();
     assert_eq!(add_func.class_name, None);
     assert_eq!(add_func.function_type, FunctionType::Function);
@@ -73,7 +68,6 @@ fn min_tokens_gate_uses_comparison_tree_size() {
         ";
     let mut options = TSEDOptions { min_lines: 1, size_penalty: false, ..Default::default() };
 
-    // Without a token gate the identical pair is reported…
     let (pairs, _) = find_similar_functions_in_files(
         &[("test.ts".to_string(), code.to_string())],
         0.9,
@@ -82,7 +76,6 @@ fn min_tokens_gate_uses_comparison_tree_size() {
     );
     assert_eq!(pairs.len(), 1);
 
-    // …and a high min_tokens threshold filters it out.
     options.min_tokens = Some(500);
     let (pairs, _) = find_similar_functions_in_files(
         &[("test.ts".to_string(), code.to_string())],
@@ -114,22 +107,18 @@ fn test_find_similar_functions_in_file() {
         ";
 
     let mut options = TSEDOptions::default();
-    options.costs.rename_cost = 0.3; // Lower rename cost for better similarity detection
-    options.size_penalty = false; // Disable for test with small functions
-    options.min_lines = 1; // Allow small functions in test
+    options.costs.rename_cost = 0.3;
+    options.size_penalty = false;
+    options.min_lines = 1;
 
     let similar_pairs = find_similar_functions_in_file("test.ts", code, 0.7, &options).unwrap();
 
-    // Should find that calculateSum, addNumbers, and computeSum are similar
     assert!(
         similar_pairs.len() >= 2,
         "Expected at least 2 similar pairs, found {}",
         similar_pairs.len()
     );
 
-    // Note: multiply IS similar to others because they all have the same structure
-    // (two parameters, single return statement). This is expected behavior.
-    // Let's check that we found the expected similar pairs
     let sum_pairs = similar_pairs
         .iter()
         .filter(|result| {
@@ -176,23 +165,17 @@ fn test_find_similar_functions_across_files() {
 
     let mut options = TSEDOptions::default();
     options.costs.rename_cost = 0.3;
-    options.size_penalty = false; // Disable for test with small functions
-    options.min_lines = 1; // Allow small functions in test
+    options.size_penalty = false;
+    options.min_lines = 1;
 
     let similar_pairs = find_similar_functions_across_files(&[file1, file2], 0.7, &options);
 
-    // validateUser/checkUser are genuine rename duplicates (same free
-    // atoms, renamed locals) and must be reported.
     let validate_check = similar_pairs.iter().find(|(_, result, _)| {
         (result.func1.name == "validateUser" && result.func2.name == "checkUser")
             || (result.func1.name == "checkUser" && result.func2.name == "validateUser")
     });
     assert!(validate_check.is_some());
 
-    // processUser/handleUser share only the three-call skeleton — the
-    // callees are entirely different sets, which the behavioral-atom
-    // cap treats as different work (mirroring the corpus's skeleton
-    // negatives), so the pair stays below the 0.7 threshold.
     let process_handle = similar_pairs.iter().find(|(_, result, _)| {
         (result.func1.name == "processUser" && result.func2.name == "handleUser")
             || (result.func1.name == "handleUser" && result.func2.name == "processUser")
@@ -202,8 +185,6 @@ fn test_find_similar_functions_across_files() {
 
 #[test]
 fn boundary_index_twins_stay_distinct() {
-    // XF-N15 shape: `.at(-1)` picks the newest entry, `.at(0)` the
-    // oldest — one literal apart, but reading different elements.
     let code = r#"
 export function newestSnapshot(snapshots: string[]): string {
   const picked = snapshots.at(-1);
@@ -232,8 +213,6 @@ export function oldestSnapshot(snapshots: string[]): string {
 
 #[test]
 fn slice_arity_twins_stay_distinct() {
-    // XF-N17 shape: `slice(0, cut)` keeps the head that `slice(cut)`
-    // drops — complementary halves from the same call shape.
     let code = r"
 export function takeTopJobs(jobs: string[], cut: number): string[] {
   if (jobs.length === 0) {
@@ -260,8 +239,6 @@ export function dropTopJobs(jobs: string[], cut: number): string[] {
 
 #[test]
 fn fold_direction_twins_stay_distinct() {
-    // XF-N40 shape: appending builds a/b/c/ while prepending builds
-    // c/b/a/ — string + is not commutative.
     let code = r#"
 export function buildTrailForward(segments: string[]): string {
   let trail = "";
@@ -290,10 +267,6 @@ export function buildTrailReversed(segments: string[]): string {
 
 #[test]
 fn splice_inserted_value_twins_stay_duplicates() {
-    // Only `start` and `deleteCount` are boundary positions on
-    // `splice`; arguments from position 2 onward are inserted VALUES,
-    // and twins differing only there are parameterizable data-literal
-    // duplicates.
     let code = r"
 export function resetLeadingFlag(flags: number[], cursor: number): number[] {
   if (flags.length === 0) {
@@ -322,8 +295,6 @@ export function raiseLeadingFlag(flags: number[], cursor: number): number[] {
 
 #[test]
 fn member_target_fold_direction_twins_stay_distinct() {
-    // `this.trail` / `state.trail` accumulators carry the same
-    // append-vs-prepend behavioral difference as local ones.
     let code = r#"
 export function extendAuditTrail(state: { trail: string }, segments: string[]): void {
   for (const segment of segments) {
@@ -348,10 +319,6 @@ export function rewindAuditTrail(state: { trail: string }, segments: string[]): 
 
 #[test]
 fn boundary_atoms_count_occurrences() {
-    // One of TWO `.at()` reads changes boundary: `at[0]=0` survives on
-    // both sides through the other call site, so set semantics would
-    // misread the change as a one-sided addition. Occurrence counting
-    // must flag it as a substitution and keep the pair distinct.
     let code = r#"
 export function firstOfBoth(alpha: string[], beta: string[]): string {
   const left = alpha.at(0) ?? "none";
@@ -376,8 +343,6 @@ export function firstAndLast(alpha: string[], beta: string[]): string {
 
 #[test]
 fn bracket_notation_boundary_twins_stay_distinct() {
-    // `xs["at"](…)` is the same property access as `xs.at(…)` spelled
-    // with brackets — boundary atoms must fire for it too.
     let code = r#"
 export function newestEntry(entries: string[]): string {
   const picked = entries["at"](-1);
@@ -406,9 +371,6 @@ export function oldestEntry(entries: string[]): string {
 
 #[test]
 fn fold_atoms_count_occurrences() {
-    // Two accumulators: both append on one side; append + prepend on
-    // the other. The shared `fold:head` must not mask the flipped
-    // second accumulator.
     let code = r#"
 export function buildBothForward(items: string[]): [string, string] {
   let names = "";
@@ -441,8 +403,6 @@ export function buildSecondReversed(items: string[]): [string, string] {
 
 #[test]
 fn omitted_zero_defaults_are_not_boundary_twins() {
-    // `xs.slice()` and `xs.slice(0)` copy the same array — one side
-    // spelling the default argument must not trip the boundary cap.
     let code = r"
 export function cloneQueue(jobs: string[]): string[] {
   if (jobs.length === 0) {
@@ -465,9 +425,6 @@ export function copyQueue(tasks: string[]): string[] {
 
 #[test]
 fn substring_boundary_literals_are_position_insensitive() {
-    // JavaScript swaps substring's arguments after clamping, so
-    // `s.substring(0, cut)` and `s.substring(cut, 0)` select the same
-    // range and must not be capped apart.
     let code = r#"
 export function headOfLabel(label: string, cut: number): string {
   if (label.length === 0) {
@@ -494,8 +451,6 @@ export function labelPrefix(title: string, cut: number): string {
 
 #[test]
 fn extra_boundary_arguments_are_ignored_like_javascript() {
-    // `xs.at(0, traceId)` reads the same element as `xs.at(0)` — the
-    // ignored extra argument must not change the recorded arity.
     let code = r#"
 export function firstJob(jobs: string[], traceId: string): string {
   const picked = jobs.at(0, traceId);
@@ -520,8 +475,6 @@ export function headJob(tasks: string[], traceId: string): string {
 
 #[test]
 fn string_initialized_locals_prove_fold_direction() {
-    // No literal in the chain, but `let trail = ""` proves the
-    // accumulator is a string — append vs prepend must stay distinct.
     let code = r#"
 export function joinForward(segments: string[]): string {
   let trail = "";
@@ -550,8 +503,6 @@ export function joinReversed(segments: string[]): string {
 
 #[test]
 fn trailing_undefined_boundary_defaults_are_omitted_args() {
-    // `xs.slice(0, undefined)` copies to the end exactly like
-    // `xs.slice(0)` — the explicit default must not trip the cap.
     let code = r"
 export function copyBatch(jobs: string[]): string[] {
   if (jobs.length === 0) {
@@ -578,8 +529,6 @@ export function cloneBatch(tasks: string[]): string[] {
 
 #[test]
 fn negative_substring_literals_clamp_to_zero() {
-    // JavaScript clamps substring's negative arguments to 0, so
-    // `substring(-1, cut)` selects the same text as `substring(0, cut)`.
     let code = r#"
 export function frontOfCode(code: string, cut: number): string {
   if (code.length === 0) {
@@ -606,12 +555,6 @@ export function codePrefix(text: string, cut: number): string {
 
 #[test]
 fn folds_without_string_evidence_get_no_direction_atoms() {
-    // `+` over numbers is commutative: `sum += n` vs `sum = n + sum`
-    // is not a directional rewrite the analyzer can prove, so without
-    // a string literal in the chain the fold-direction atoms must
-    // stay silent (the pair keeps whatever score the tree distance
-    // gives it, uncapped). With a string literal in the chain the
-    // direction IS provable and the atoms fire.
     use crate::parser::parse_and_convert_to_tree_canonical;
 
     let fold_atoms = |source: &str| -> Vec<String> {
@@ -638,10 +581,6 @@ fn folds_without_string_evidence_get_no_direction_atoms() {
 
 #[test]
 fn same_direction_folds_still_match() {
-    // Control for the fold-direction atom: two append folds with
-    // renamed identifiers mark the same accumulator position, so the
-    // new atoms must not push a true rename-duplicate below
-    // threshold.
     let code = r#"
 export function joinSegments(pieces: string[]): string {
   let joined = "";
@@ -697,7 +636,6 @@ export function ignoredExport() {
     assert!(ignored_export.has_ignore_directive);
 }
 
-/// `(name, has_ignore_directive)` of every extracted function.
 fn ignored_flags(code: &str) -> Vec<(String, bool)> {
     extract_functions("test.ts", code)
         .unwrap()
@@ -712,8 +650,6 @@ fn flag(name: &str, ignored: bool) -> (String, bool) {
 
 #[test]
 fn a_directive_above_a_statement_covers_what_the_statement_declares() {
-    // The arrow starts lines below the comment: the directive used to be
-    // looked for right above the arrow's own line only.
     let code = r"
 // similarity-ignore
 export const handler: Handler<APIGatewayProxyEvent, APIGatewayProxyResult> =
@@ -785,10 +721,8 @@ const handlers = {
     assert_eq!(
         ignored_flags(code),
         [
-            // The directive sits above the decorator of the class.
             flag("Legacy.load", true),
             flag("Legacy.save", true),
-            // A directive above one member is that member's alone.
             flag("Current.load", false),
             flag("Current.generated", true),
             flag("Current.after", false),
@@ -828,7 +762,6 @@ fn ignored_functions_are_not_reported() {
         )),
         0
     );
-    // The method is ignored through its class.
     assert_eq!(
         reported(&format!(
             "function first(rows: Row[]) {body}\n\n// similarity-ignore\nclass Legacy {{\n    second(rows: Row[]) {body}\n}}\n"
@@ -892,7 +825,6 @@ const table = {
             ("table.arrowed", SourceForm::Expression, "(a: number) => a"),
         ]
     );
-    // Each form parses on its own once wrapped.
     for function in &functions {
         let standalone = crate::function_fragment::standalone_source(function, code).unwrap();
         assert!(
@@ -906,7 +838,6 @@ const table = {
             &code[function.span.start as usize..function.span.end as usize]
         );
     }
-    // An arrow field is reported at its field, the arrow alone is compared.
     let field = &functions[6];
     assert_eq!((field.start_line, field.end_line), (9, 9));
 }
@@ -957,7 +888,6 @@ export class Relay {
 ";
     let functions = extract_functions("test.ts", code).unwrap();
     let names: Vec<&str> = functions.iter().map(|f| f.name.as_str()).collect();
-    // Each is named by the path that leads to it.
     assert_eq!(
         names,
         vec!["parse", "Legacy.normalize", "Legacy.Inner.deep", "Relay.handle", "Relay.tick"]
@@ -974,8 +904,6 @@ export class Relay {
 
 #[test]
 fn a_default_value_is_a_small_difference() {
-    // Sibling error classes: the constructors differ in their constants,
-    // and one of them gives its parameter a default.
     let code = r#"
 export class ValidationError extends ApplicationError {
   constructor(message: string) {
@@ -1009,8 +937,6 @@ export class UnauthorizedError extends ApplicationError {
     };
     let constants_only = similarity("ValidationError.constructor", "ConflictError.constructor");
     let with_default = similarity("ValidationError.constructor", "UnauthorizedError.constructor");
-    // The default counts, as one more constant. While it was wrapped
-    // around the binding the pair scored 0.19.
     assert!(constants_only > 0.85, "{constants_only}");
     assert!(with_default < constants_only, "{with_default} against {constants_only}");
     assert!(with_default > 0.7, "{with_default}");
@@ -1061,8 +987,6 @@ declare module 'legacy' {
             "ambient",
         ]
     );
-    // The path is how a function is reported, not what its body calls it:
-    // a namespaced arrow still recurses through its own binding.
     let trim = functions.iter().find(|f| f.name == "Legacy.trim").unwrap();
     assert_eq!(trim.display_name, "trim");
     let parse = functions.iter().find(|f| f.name == "Legacy.parse").unwrap();
@@ -1130,7 +1054,6 @@ export default class {
 
 #[test]
 fn arrow_field_and_method_twins_are_reported() {
-    // XF-P45 shape.
     let code = r"
 export class ClickRelay {
     handle = (event: string): void => {
@@ -1157,9 +1080,6 @@ export class TapRelay {
 
 #[test]
 fn named_function_expressions_keep_their_self_binding() {
-    // `const factorial = function recur(n) { … recur(n - 1) … }`: the
-    // fragment used to be rebuilt as `function factorial`, leaving
-    // `recur` a free identifier that differed from the twin's `go`.
     let code = r"
 export const factorial = function recur(n: number): number {
     if (n <= 1) {
@@ -1263,8 +1183,6 @@ export class Mapper {
 
 #[test]
 fn overload_signatures_never_pair() {
-    // XF-N41 shape: identical (type-less) parameter lists across
-    // overload signatures used to score 1.0 against each other.
     let code = r"
 export function visitNode<TIn extends Node | undefined, TOut extends Node>(
     node: TIn,
@@ -1294,10 +1212,6 @@ export function visitNode(node: Node | undefined, visitor: Visitor, test?: (node
 
 #[test]
 fn named_function_expressions_recurse_through_either_binding() {
-    // `const factorial = function recur(n) { … factorial(n - 1) … }`
-    // recurses through the VARIABLE binding: rebuilding the fragment
-    // under `recur` left `factorial` a free identifier that differed
-    // from the twin's `fact`, so the pair scored 0.75.
     let code = r"
 export const factorial = function recur(n: number): number {
     if (n <= 1) {
@@ -1329,7 +1243,6 @@ export function product(n: number): number {
     assert_eq!(pairs.len(), 3, "all three recursive twins must pair");
     assert!(pairs.iter().all(|p| (p.similarity - 1.0).abs() < 1e-9));
 
-    // A local that shadows the alias is the local, not the function.
     let shadowed = r"
 export const walk = function step(n: number): number {
     const walk = (k: number) => k * 2;
@@ -1419,7 +1332,6 @@ function factory() {
     assert_eq!(functions[1].function_type, FunctionType::Arrow);
     assert_eq!(functions[2].method_kind, MethodKind::Getter);
 
-    // An object method and its standalone twin compare as equal.
     let twins = r"
 export const handlers = {
     onSave(doc: Doc): void {
@@ -1442,11 +1354,6 @@ export function persist(document: Doc): void {
 
 #[test]
 fn object_members_recurse_through_their_own_name() {
-    // `visit: function walk(node) {… walk(node.left) …}` recurses
-    // through the function expression's own name, which the property
-    // key does not bind. Identifier keys (function-shaped fragment),
-    // reserved-word keys and computed keys (class-wrapped fragment) all
-    // resolve it.
     let options = TSEDOptions::default();
     for (left_key, right_key) in
         [("visit", "visit"), ("delete", "delete"), ("[Kind.Sum]", "[Kind.Sum]")]
@@ -1486,9 +1393,6 @@ export const visitorB = {{
         );
     }
 
-    // The own name resolves to the function only where it is the own
-    // name: a twin calling an outer `walk` helper is not recursion, so
-    // the two bodies are not the same tree.
     let outer = r"
 export const visitorA = {
     visit: function walk(node: TreeNode): number {
@@ -1516,9 +1420,6 @@ export const visitorB = {
         compare_functions(&functions[0], &functions[1], outer, outer, &options).unwrap();
     assert!(similarity < 1.0 - 1e-9, "recursion vs an outer helper, got {similarity}");
 
-    // Nor is a call spelled like the KEY: the key binds nothing in the
-    // body, so `visit(…)` reaches an outer `visit` and must not resolve
-    // to the function along with the own name.
     let template = r"
 export const visitorA = {
     visit: function walk(node: TreeNode): number {
@@ -1542,10 +1443,7 @@ export const visitorB = {
 };
 ";
     for (left_call, right_call, case) in [
-        // Recursion on the left, an outer `visit` on the right.
         ("walk", "visit", "own name vs key"),
-        // One body calls itself and the outer `visit`, the other
-        // calls itself twice.
         ("visit", "traverse", "key and own name vs own name twice"),
     ] {
         let code = template.replace("LEFT_RIGHT", left_call).replace("RIGHT_LEFT", right_call);
@@ -1560,9 +1458,6 @@ export const visitorB = {
 fn member_keys_bind_nothing_inside_the_body() {
     let options = TSEDOptions::default();
 
-    // Methods delegating to a helper named like themselves call
-    // different helpers: a facade over two sinks is not one function
-    // twice.
     let facade = r"
 export const logger = {
     debug(message: string, ...args: unknown[]): void {
@@ -1588,9 +1483,6 @@ export const logger = {
         pairs.iter().map(|p| p.similarity).collect::<Vec<_>>()
     );
 
-    // Every member spelling delegating to the outer `visit` is the same
-    // code: shorthand, named function expression, arrow value, class
-    // method. A recursive `function visit` is different code.
     let delegating = r"
 export const shorthand = {
     visit(node: TreeNode): number {
@@ -1677,9 +1569,6 @@ fn synthetic_fragment_names_never_capture_source_references() {
     };
     let recursive = format!("export function countdown{}\n", body("countdown"));
 
-    // A call to an outer function spelled like the synthetic name the
-    // fragment is declared under (the method placeholder, the name an
-    // arrow-valued member gets) is not recursion.
     let method = format!("export const a = {{\n    countdown{},\n}};\n{recursive}", body("__m__"));
     let similarity = similarity_of_first_and_last(&method);
     assert!(similarity < 1.0 - 1e-9, "method calling __m__: got {similarity}");
@@ -1696,8 +1585,6 @@ fn synthetic_fragment_names_never_capture_source_references() {
     let similarity = similarity_of_first_and_last(&arrow);
     assert!(similarity < 1.0 - 1e-9, "arrow member calling __sim__: got {similarity}");
 
-    // Class-wrapped: a member calling an outer `__C__` is not the twin
-    // that recurses through its own name.
     let wrapped = format!(
         "export const a = {{\n    [Kind.Sum]: function walk{},\n}};
 export const b = {{\n    [Kind.Sum]: function step{},\n}};\n",
@@ -1707,8 +1594,6 @@ export const b = {{\n    [Kind.Sum]: function step{},\n}};\n",
     let similarity = similarity_of_first_and_last(&wrapped);
     assert!(similarity < 1.0 - 1e-9, "member calling __C__: got {similarity}");
 
-    // When the source spells the placeholder, the fragment takes
-    // another name, and the own name still resolves to it.
     let spelled = r#"
 export const a = {
     visit: function walk(n: number): string {
@@ -1744,7 +1629,6 @@ fn async_and_generator_contracts_cap_identical_bodies() {
         let functions = extract_functions("test.ts", code).unwrap();
         compare_functions(&functions[0], &functions[1], code, code, &options).unwrap()
     };
-    // The sync and async API siblings: same body, different contract.
     let async_vs_sync = compare(
         r#"
 export async function getSymbol(declaration: Declaration): Promise<Symbol> {
@@ -1761,8 +1645,6 @@ export function getSymbolSync(declaration: Declaration): Symbol {
     );
     assert!(async_vs_sync < 0.8, "got {async_vs_sync}");
 
-    // Static methods and accessors keep the class wrapper, whose
-    // method label never carried `async` at all.
     let static_methods = compare(
         r#"
 export class Loader {
@@ -1781,7 +1663,6 @@ export class Loader {
     );
     assert!(static_methods < 0.8, "got {static_methods}");
 
-    // A sync function chaining the same promise is the async twin.
     let then_chain = compare(
         r#"
 export function loadOrder(id: string): Promise<unknown> {
@@ -1799,8 +1680,6 @@ export async function readOrder(id: string): Promise<unknown> {
     );
     assert!(then_chain >= 0.8, "got {then_chain}");
 
-    // A sync function that declares a promise, or returns one it
-    // builds, has the async twin's contract.
     let declared = compare(
         r#"
 export function loadUser(id: string): Promise<User> {
@@ -1832,7 +1711,6 @@ export async function settleAsync(result: Result) {
     );
     assert!(built >= 0.8, "got {built}");
 
-    // An await inside a nested callback is the callback's own.
     let nested = compare(
         r#"
 export function startAll(jobs: Job[]): Promise<void>[] {
@@ -1859,7 +1737,6 @@ fn the_same_operands_the_other_way_round_are_another_operation() {
         let functions = extract_functions("test.ts", code).unwrap();
         compare_functions(&functions[0], &functions[1], code, code, &options).unwrap()
     };
-    // `a - b` and `b - a` are two cheap renames apart in the tree.
     let swapped = compare(
         r"
 export function elapsed(start: number, end: number, scale: number): number {
@@ -1875,7 +1752,6 @@ export function remaining(start: number, end: number, scale: number): number {
 ",
     );
     assert!(swapped < 0.8, "got {swapped}");
-    // `<` and `>` read from the other side are the same comparison…
     let mirrored = compare(
         r"
 export function below(items: number[], limit: number): number[] {
@@ -1891,7 +1767,6 @@ export function under(values: number[], max: number): number[] {
 ",
     );
     assert!(mirrored > 0.99, "got {mirrored}");
-    // …and the operands swapped under one operator are the opposite one.
     let opposite = compare(
         r"
 export function below(items: number[], limit: number): number[] {
@@ -1907,9 +1782,6 @@ export function above(values: number[], max: number): number[] {
 ",
     );
     assert!(opposite < 0.8, "got {opposite}");
-    // A comparison that only changes its operator on the same operands is
-    // a substitution even when the function holds the other operator
-    // elsewhere.
     let boundary = compare(
         r"
 export function approveToZero(balance: number, amount: number): boolean {
@@ -1923,8 +1795,6 @@ export function approveWithBuffer(balance: number, amount: number): boolean {
 ",
     );
     assert!(boundary < 0.8, "got {boundary}");
-    // So is one on a single operand: `x < x` has nothing to swap, and an
-    // operator like any other comparison.
     let single = compare(
         r"
 export function isStale(log: Log, a: number, b: number, x: number): boolean {
@@ -1944,8 +1814,6 @@ export function isFresh(log: Log, a: number, b: number, x: number): boolean {
 
 #[test]
 fn the_token_cutoff_holds_for_each_view() {
-    // As a `.map` call the first function is one statement; as the loop
-    // it is written as, it is as large as its copy that also audits.
     let code = r"
 export function toIds(orders: Order[]): string[] {
     const ids: string[] = [];
@@ -1974,8 +1842,6 @@ export function toAuditedIds(entries: Order[]): string[] {
         pairs.len()
     };
     assert_eq!(reported(None), 1);
-    // The call is below the cutoff, the loop above it: the pair is
-    // scored as two loops.
     let functions = extract_functions("test.ts", code).unwrap();
     let mut symbols = SymbolTable::new();
     let first = ComparableFunction::parse("test.ts", &functions[0], code, &mut symbols).unwrap();
@@ -1983,7 +1849,6 @@ export function toAuditedIds(entries: Order[]): string[] {
     let [as_call, as_loop] = sizes[..] else { panic!("two views, got {sizes:?}") };
     assert!(as_call < as_loop, "{as_call} and {as_loop}");
     assert_eq!(reported(Some(as_loop)), 1);
-    // Above both, the function is out.
     assert_eq!(reported(Some(as_loop + 40)), 0);
 }
 
@@ -2035,9 +1900,6 @@ export function toRows(orders: Order[], rate: number, limit: number): Row[] {
     return rows;
 }
 "#;
-    // The first loop is a `.map` call, the second — it also logs — is
-    // none. As the call and the loop they shared next to nothing; as two
-    // loops they differ by the one statement.
     let extended = compare(&format!(
         "{original}{}",
         r#"
@@ -2057,7 +1919,6 @@ export function toLoggedRows(entries: Order[], factor: number, max: number): Row
     ));
     assert!(extended >= 0.8, "got {extended}");
 
-    // A loop that stops early is no copy of one that does not.
     let stopped = compare(&format!(
         "{original}{}",
         r#"
@@ -2077,7 +1938,6 @@ export function toRowsUntilVoid(entries: Order[], factor: number, max: number): 
     ));
     assert!(stopped < 0.8, "got {stopped}");
 
-    // The same holds for the guarded push `.filter` stands for.
     let guarded = compare(
         r"
 export function activeAdults(users: User[], min: number): User[] {
@@ -2103,7 +1963,6 @@ export function auditedActiveAdults(people: User[], floor: number): User[] {
     );
     assert!(guarded >= 0.8, "got {guarded}");
 
-    // The loop and the call it amounts to are still one function.
     let spelled = compare(
         r"
 export function labels(items: Item[]): string[] {
@@ -2123,11 +1982,6 @@ export function labelsMapped(entries: Item[]): string[] {
 
 #[test]
 fn each_function_may_keep_a_loop_the_other_spells_as_a_call() {
-    // The first function fills two arrays in loops, the second of which
-    // also audits; the second function spells the first loop as `.map`.
-    // With every loop a call, the audited loop faces a `.map`; with every
-    // loop a loop, the first loop does. The first function as calls next
-    // to the second one as loops differ by the audit alone.
     let options = TSEDOptions { min_lines: 1, ..Default::default() };
     let code = r"
 export function summarize(orders: Order[], rate: number): Summary {
@@ -2156,8 +2010,6 @@ export function summarizeEntries(entries: Order[], factor: number): Summary {
     assert!(similarity >= 0.8, "got {similarity}");
 }
 
-/// The similarity of the two functions `code` declares one after the other,
-/// in either order.
 fn similarity_in(code: &str) -> f64 {
     let options = TSEDOptions { min_lines: 1, ..Default::default() };
     let functions = extract_functions("test.ts", code).unwrap();
@@ -2169,8 +2021,6 @@ fn similarity_in(code: &str) -> f64 {
     forward
 }
 
-/// A function of `lines` audited steps, with the first call spelled as
-/// given.
 fn long_function(name: &str, first_call: &str, lines: usize) -> String {
     let steps: String = (0..lines)
         .map(|step| format!("    ledger.post(order.id, \"step-{step}\", order.total * {step});\n"))
@@ -2180,8 +2030,6 @@ fn long_function(name: &str, first_call: &str, lines: usize) -> String {
 
 #[test]
 fn a_copy_keeps_its_locals_whatever_it_declares_before_them() {
-    // Locals are numbered in the order they are declared in: the clock at
-    // the top used to make every variable of the copy another one.
     let body = r"
     const invoice = invoices.find((entry) => entry.id === id);
     if (!invoice) { return null; }
@@ -2201,8 +2049,6 @@ fn a_copy_keeps_its_locals_whatever_it_declares_before_them() {
 
 #[test]
 fn a_twin_is_told_apart_by_what_stands_in_the_place_of_what() {
-    // Both functions use `begin`, `commit` and every variable: nothing is
-    // missing on either side.
     let twin = |used: &str, first: &str, second: &str| {
         similarity_in(&format!(
             r"
@@ -2243,9 +2089,7 @@ fn a_replacement_weighs_as_much_as_the_function_is_small() {
             long_function("bookReturn", "close", lines)
         ))
     };
-    // Another function of a few lines…
     assert!(compare(3) <= 0.75, "got {}", compare(3));
-    // …and the same hundred lines with a detail changed.
     assert!(compare(100) > 0.9, "got {}", compare(100));
     let (short, long) = (compare(20), compare(40));
     assert!(short < long, "{short} / {long}");
@@ -2291,7 +2135,6 @@ export function {name}(client: Client, {parameters}) {{
 "#
         )
     };
-    // The options of the function, taken apart in its head or in its body.
     for (parameters, first) in [
         ("{ KEY, token, ...rest }: Options", ""),
         ("options: Options", "const { KEY, token, ...rest } = options;"),
@@ -2309,7 +2152,6 @@ export function {name}(client: Client, {parameters}) {{
         assert!(similarity > 0.9, "got {similarity}");
     }
 
-    // What is read from something else is what the function does.
     let read = |name: &str, taken: &str| {
         format!(
             r"
@@ -2340,8 +2182,6 @@ export async function {name}(accounts: Accounts, id: string): Promise<string> {{
 
 #[test]
 fn a_function_is_found_at_the_threshold_whatever_an_edit_costs() {
-    // Where nodes come for nothing, the trees with all locals alike are at
-    // no distance and score less for it than the named ones.
     let code = r"
 function f(a) { audit(); record(); publish(); return a; }
 function g(p0, p1, p2, p3, p4, p5, a) {
@@ -2369,8 +2209,6 @@ function g(p0, p1, p2, p3, p4, p5, a) {
 
 #[test]
 fn two_things_the_callers_know_are_not_each_other() {
-    // What they are given they do the same to, but for which is which: the
-    // two orders, and a component with its texts the other way round.
     let twins = |given: (&str, &str), body: &str, turned: &str| {
         similarity_in(&format!(
             "export function one({}) {{{body}}}\nexport function two({}) {{{turned}}}\n",
@@ -2405,8 +2243,6 @@ fn two_things_the_callers_know_are_not_each_other() {
             assert!(turned < 0.8, "got {turned} for {given:?}: {}", body("b", "a"));
         }
     }
-    // The keys of an object have no order of their own, so the two would be
-    // one tree by the order they are declared in.
     let turned = twins(("{ a, b }", "{ b, a }"), &order("a", "b"), &order("b", "a"));
     assert!(turned < 0.8, "got {turned}");
     assert!(twins(("{ a, b }", "{ b, a }"), &order("a", "b"), &order("a", "b")) > 0.95);
@@ -2415,13 +2251,11 @@ fn two_things_the_callers_know_are_not_each_other() {
 #[test]
 fn a_parameter_list_may_be_written_in_another_order() {
     for (list, other, body) in [
-        // The one parameter that is used, in the one place that uses it.
         (
             "_: unknown, row: Row",
             "row: Row, _: unknown",
             "const cells = split(row); if (cells.length === 0) { return []; } return cells.map(trim);",
         ),
-        // What is taken out of a parameter goes with it.
         (
             "a, b",
             "b, a",

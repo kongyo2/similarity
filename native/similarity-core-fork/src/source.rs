@@ -1,7 +1,3 @@
-//! Source-text plumbing shared by every extractor: parsing, byte-offset →
-//! line lookup, span slicing, and the nesting guard that keeps pathological
-//! input from overflowing the stack.
-
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     AssignmentTarget, BindingPattern, Expression, JSXElement, JSXFragment, JSXMemberExpression,
@@ -11,33 +7,15 @@ use oxc_ast_visit::{walk, Visit};
 use oxc_parser::Parser;
 use oxc_span::{SourceType, Span};
 
-/// Deepest bracket nesting (`(`, `[`, `{`) a file may have before it is
-/// skipped. The parser recurses once per level and has no depth limit of
-/// its own; under WebAssembly its stack gives out a little past 900 levels,
-/// and a stack overflow there takes the whole run down, every other file
-/// included. Hand-written code nests a few dozen levels at most.
 pub const MAX_BRACKET_DEPTH: usize = 256;
 
-/// Deepest expression / statement / type nesting a parsed file may have
-/// before it is skipped. Operator and call chains are parsed with a loop,
-/// so `a + a + … + a` or `b.x().x()….x()` of any length parses, into a tree
-/// as deep as the chain is long; the conversion, comparison and hashing
-/// passes all recurse over that tree. Chains of several hundred links only
-/// occur in generated code.
 pub const MAX_AST_DEPTH: usize = 512;
 
-/// How a source file is parsed, from its path: `.ts`, `.tsx`, `.mts`,
-/// `.cts`, `.d.ts`, or — for anything else — TSX, the superset.
 #[must_use]
 pub fn source_type_for(path: &str) -> SourceType {
     SourceType::from_path(path).unwrap_or_else(|_| SourceType::tsx())
 }
 
-/// Parse `source_text` and hand the program to `visit`.
-///
-/// # Errors
-///
-/// Returns the parser's messages when the text has syntax errors.
 pub fn with_program<T>(
     path: &str,
     source_text: &str,
@@ -53,15 +31,6 @@ pub fn with_program<T>(
     Ok(visit(&parsed.program))
 }
 
-/// [`with_program`] for a whole source file: the text is checked against
-/// [`MAX_BRACKET_DEPTH`] before it is parsed and the program against
-/// [`MAX_AST_DEPTH`] after, so everything `visit` (and the passes behind
-/// it) recurses over is of bounded depth.
-///
-/// # Errors
-///
-/// Returns the reason the file cannot be analyzed: syntax errors, or
-/// nesting beyond either limit.
 pub fn with_checked_program<T>(
     path: &str,
     source_text: &str,
@@ -78,16 +47,10 @@ pub fn with_checked_program<T>(
     })?
 }
 
-/// Whether a source file can be analyzed (see [`with_checked_program`]).
-///
-/// # Errors
-///
-/// Returns the reason it cannot.
 pub fn check_source(path: &str, source_text: &str) -> Result<(), String> {
     with_checked_program(path, source_text, |_| ())
 }
 
-/// The text a span covers, or `None` for an empty or out-of-range span.
 #[must_use]
 pub fn slice(source_text: &str, span: Span) -> Option<&str> {
     let (start, end) = (span.start as usize, span.end as usize);
@@ -98,11 +61,8 @@ pub fn slice(source_text: &str, span: Span) -> Option<&str> {
     }
 }
 
-/// Byte-offset → 1-based line lookup for one source text.
 #[derive(Debug, Clone)]
 pub struct LineIndex {
-    /// Byte offset at which each line starts; never empty (line 1 starts
-    /// at offset 0).
     line_starts: Vec<u32>,
 }
 
@@ -120,7 +80,6 @@ impl LineIndex {
         Self { line_starts }
     }
 
-    /// The 1-based line a byte offset falls on.
     #[must_use]
     pub fn line_of(&self, byte_offset: u32) -> u32 {
         let index = self.line_starts.partition_point(|&start| start <= byte_offset);
@@ -129,8 +88,6 @@ impl LineIndex {
         line
     }
 
-    /// Number of lines in the text (a trailing newline starts a last,
-    /// empty line).
     #[cfg(test)]
     #[must_use]
     pub fn line_count(&self) -> usize {
@@ -138,27 +95,12 @@ impl LineIndex {
     }
 }
 
-/// Whether `(`, `[` and `{` nest more than `limit` levels deep anywhere in
-/// `source_text`.
-///
-/// This runs before the parser, so it works on the raw text: comments,
-/// string literals and template-literal text are skipped, `${…}` inside a
-/// template is code again, and a backslash escapes the character after it
-/// (which covers `\(` in a regular expression). What it cannot tell apart —
-/// a bracket inside a regular expression's character class, or in JSX
-/// text — only moves the count by one, and a closing bracket never takes
-/// it below zero.
 fn bracket_depth_exceeds(source_text: &str, limit: usize) -> bool {
     let bytes = source_text.as_bytes();
     let mut depth = 0usize;
-    // Depth at which each enclosing `${` was opened; the `}` that returns
-    // to that depth ends the interpolation and resumes the template text.
     let mut interpolations: Vec<usize> = Vec::new();
     let mut index = 0;
 
-    // Skip template text starting at `start` (just past a backtick or the
-    // `}` of an interpolation). Returns the index after the closing
-    // backtick, or after a `${`, with `true` in the latter case.
     let skip_template_text = |start: usize| -> (usize, bool) {
         let mut cursor = start;
         while cursor < bytes.len() {
@@ -190,8 +132,6 @@ fn bracket_depth_exceeds(source_text: &str, limit: usize) -> bool {
             }
             quote @ (b'"' | b'\'') => {
                 index += 1;
-                // A string literal ends at its quote or, unterminated, at
-                // the end of the line.
                 while index < bytes.len() && bytes[index] != quote && bytes[index] != b'\n' {
                     index += if bytes[index] == b'\\' { 2 } else { 1 };
                 }
@@ -225,8 +165,6 @@ fn bracket_depth_exceeds(source_text: &str, limit: usize) -> bool {
                 index += 1;
                 if interpolations.last() == Some(&depth) {
                     interpolations.pop();
-                    // The next interpolation of the same template opens at
-                    // the depth this one closed at.
                     let (next, interpolation) = skip_template_text(index);
                     index = next;
                     if interpolation {
@@ -241,18 +179,12 @@ fn bracket_depth_exceeds(source_text: &str, limit: usize) -> bool {
     false
 }
 
-/// Whether expressions, statements, types or patterns nest more than
-/// `limit` levels deep anywhere in `program`.
 fn ast_depth_exceeds(program: &Program<'_>, limit: usize) -> bool {
     let mut probe = NestingProbe { depth: 0, limit, exceeded: false };
     probe.visit_program(program);
     probe.exceeded
 }
 
-/// Depth-limited walk: every recursive construct of the AST is entered
-/// through one of the methods below, and none of them descends past the
-/// limit, so the walk itself cannot overflow the stack on the input it is
-/// there to reject.
 struct NestingProbe {
     depth: usize,
     limit: usize,
@@ -339,7 +271,6 @@ mod tests {
         assert_eq!(slice(text, Span::new(0, 1)), Some("h"));
         assert_eq!(slice(text, Span::new(2, 2)), None);
         assert_eq!(slice(text, Span::new(3, 99)), None);
-        // An offset inside a multi-byte character is not a boundary.
         assert_eq!(slice(text, Span::new(0, 2)), None);
     }
 
@@ -354,23 +285,15 @@ mod tests {
     fn bracket_depth_counts_code_only() {
         assert!(!bracket_depth_exceeds("f(a[b]{c})", 2));
         assert!(bracket_depth_exceeds("f(a[b{c}])", 2));
-        // Brackets in comments, strings and template text do not count.
         assert!(!bracket_depth_exceeds("// (((((\n/* [[[[[ */ '(((((' \"[[[[[\" `{{{{{`", 0));
-        // An escaped quote does not end the string.
         assert!(!bracket_depth_exceeds(r#"'a\'(((' + "b\"((("#, 0));
-        // `${…}` is code again, and may itself hold a template.
         assert!(bracket_depth_exceeds("`a${f(g(h()))}b`", 3));
         assert!(!bracket_depth_exceeds("`a${f(g(h()))}b`", 4));
         assert!(!bracket_depth_exceeds("`a${`b${c}((((`}((((` + [0]", 2));
-        // Templates nested in interpolations nest like brackets, with or
-        // without a bracket of their own.
         let templates = format!("{}a{}", "`x${".repeat(5), "}`".repeat(5));
         assert!(bracket_depth_exceeds(&templates, 4));
         assert!(!bracket_depth_exceeds(&templates, 5));
-        // Interpolations side by side do not.
         assert!(!bracket_depth_exceeds("`${a}${b}${c}${d}`", 1));
-        // An escaped bracket in a regular expression is skipped; closing
-        // brackets never take the count below zero.
         assert!(!bracket_depth_exceeds(r"const open = /\(\[\{/; )))) f(x)", 1));
     }
 
@@ -394,8 +317,6 @@ mod tests {
 
     #[test]
     fn long_operator_and_call_chains_are_rejected_after_parsing() {
-        // No brackets at all: the parser builds these with a loop, into a
-        // tree as deep as the chain is long.
         let terms = vec!["a"; MAX_AST_DEPTH + 2].join(" + ");
         let error =
             check_source("sum.ts", &format!("export const total = {terms};\n")).unwrap_err();
@@ -406,7 +327,6 @@ mod tests {
             check_source("chain.ts", &format!("export const last = b{calls};\n")).unwrap_err();
         assert!(error.contains("code is nested"), "{error}");
 
-        // The chains real code is made of pass.
         let terms = vec!["a"; 100].join(" + ");
         assert!(check_source("sum.ts", &format!("export const total = {terms};\n")).is_ok());
         let calls = ".option('x', 1)".repeat(60);

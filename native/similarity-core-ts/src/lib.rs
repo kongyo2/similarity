@@ -1,7 +1,3 @@
-//! The analysis entry point behind the WebAssembly module: runs the
-//! requested modes over a set of in-memory source files and reports the
-//! similar pairs of each.
-
 use serde::{Deserialize, Serialize};
 use similarity_core::{
     extract_declarations, find_overlaps, find_similar_classes, find_similar_function_pairs,
@@ -16,7 +12,6 @@ pub struct ProjectFile {
     pub content: String,
 }
 
-/// One kind of analysis.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Mode {
@@ -26,7 +21,6 @@ pub enum Mode {
     Overlap,
 }
 
-/// Which declarations type mode compares.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TypeFilter {
@@ -65,7 +59,6 @@ pub struct AnalyzeOutput {
     pub analyzed_files: Vec<String>,
     pub skipped_files: Vec<String>,
     pub warnings: Vec<AnalyzeWarning>,
-    /// Every pair of every mode, most similar first.
     pub results: Vec<SimilarityPair>,
     pub by_mode: ByMode,
     pub stats: AnalyzeStats,
@@ -82,7 +75,6 @@ pub struct AnalyzeWarning {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AnalyzeStats {
-    /// Files that were analyzed; skipped files do not count.
     pub file_count: usize,
     pub pair_count: usize,
 }
@@ -104,18 +96,22 @@ pub struct SimilarityPair {
     pub details: PairDetails,
 }
 
-/// What a mode reports about a pair besides its similarity.
 #[derive(Debug, Clone, Serialize)]
 #[serde(untagged)]
 pub enum PairDetails {
-    /// Functions: the lines a refactor could remove.
-    Function { impact: u32 },
-    /// Types and classes: the two terms of the similarity.
+    Function {
+        impact: u32,
+    },
     #[serde(rename_all = "camelCase")]
-    Shape { naming_similarity: f64, structural_similarity: f64 },
-    /// Overlap: the size and root of the shared fragment.
+    Shape {
+        naming_similarity: f64,
+        structural_similarity: f64,
+    },
     #[serde(rename_all = "camelCase")]
-    Fragment { node_count: u32, node_type: &'static str },
+    Fragment {
+        node_count: u32,
+        node_type: &'static str,
+    },
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -128,29 +124,15 @@ pub struct AnalyzerLocation {
     pub kind: &'static str,
 }
 
-/// Largest overlap window, in nodes. Overlap mode looks for fragments
-/// *inside* functions; a window of thousands of nodes is a whole function,
-/// which function mode compares, and every size up to the largest costs a
-/// pass over every function.
 pub const MAX_OVERLAP_WINDOW: u32 = 1000;
 
-/// A source file that passed the checks, with what was extracted from it.
 struct AnalyzedFile<'a> {
     file: &'a ProjectFile,
     declarations: FileDeclarations,
 }
 
-/// Run the analysis.
-///
-/// # Errors
-///
-/// Returns an error for options that are out of range or contradict each
-/// other. A source file that cannot be analyzed is not an error: it is
-/// reported in `skipped_files` and `warnings`, whatever the modes, and the
-/// rest is analyzed without it.
 pub fn analyze_project(input: &AnalyzeInput) -> Result<AnalyzeOutput, String> {
     let overlap_options = overlap_options(input)?;
-    // `contains` is false for NaN.
     if !(0.0..=1.0).contains(&input.threshold) {
         return Err("threshold must be between 0 and 1".to_string());
     }
@@ -164,8 +146,6 @@ pub fn analyze_project(input: &AnalyzeInput) -> Result<AnalyzeOutput, String> {
     };
     let wants = |mode: Mode| input.modes.contains(&mode);
 
-    // Every file is parsed once, for all modes: what one mode cannot
-    // analyze, none can, and it is reported once.
     let kinds = DeclarationKinds {
         functions: wants(Mode::Functions) || wants(Mode::Overlap),
         types: wants(Mode::Types),
@@ -221,22 +201,10 @@ pub fn analyze_project(input: &AnalyzeInput) -> Result<AnalyzeOutput, String> {
     })
 }
 
-/// Whether a source file can be analyzed.
-///
-/// # Errors
-///
-/// Returns the reason it cannot: syntax errors, or code nested too deeply.
 pub fn check_source(file_path: &str, content: &str) -> Result<(), String> {
     similarity_core::check_source(file_path, content)
 }
 
-/// [`analyze_project`] from and to JSON, the form the WebAssembly boundary
-/// carries.
-///
-/// # Errors
-///
-/// Returns an error when the input is not a valid [`AnalyzeInput`] or its
-/// options contradict each other.
 pub fn analyze_project_json(input_json: &str) -> Result<String, String> {
     let input: AnalyzeInput =
         serde_json::from_str(input_json).map_err(|error| format!("invalid input: {error}"))?;
@@ -244,10 +212,6 @@ pub fn analyze_project_json(input_json: &str) -> Result<String, String> {
     serde_json::to_string(&output).map_err(|error| format!("serialization error: {error}"))
 }
 
-/// The functions of every analyzed file, the files in path order: which
-/// function of a pair is reported on the left, and the order of pairs that
-/// are equally similar, follow the order the files are compared in — and
-/// must not follow the order they happened to be listed in.
 fn function_sources<'a>(analyzed: &'a [AnalyzedFile<'a>]) -> Vec<FunctionSource<'a>> {
     let mut sources: Vec<FunctionSource> = analyzed
         .iter()
@@ -298,8 +262,6 @@ fn function_pairs(
             })
             .collect();
 
-    // Highest similarity first; ties keep the scan's impact-descending
-    // order (this sort is stable).
     pairs.sort_by(|a, b| b.similarity.total_cmp(&a.similarity));
     pairs
 }
@@ -324,7 +286,6 @@ fn type_pairs(
     scope: PairScope,
 ) -> Vec<SimilarityPair> {
     let declared = analyzed.iter().flat_map(|entry| entry.declarations.types.iter().cloned());
-    // Anonymous object types take part as shapes of their own kind.
     let literals =
         analyzed.iter().flat_map(|entry| &entry.declarations.type_literals).map(|literal| {
             TypeDefinition {
@@ -347,9 +308,6 @@ fn type_pairs(
         })
         .collect();
 
-    // The comparison order decides which side of a pair drives the greedy
-    // rename-tolerant property matching, so it is pinned: the same input
-    // always yields the same report, however the files were listed.
     types.sort_by(|a, b| {
         a.file_path
             .cmp(&b.file_path)
@@ -385,8 +343,6 @@ fn class_pairs(
 ) -> Vec<SimilarityPair> {
     let mut classes: Vec<_> =
         analyzed.iter().flat_map(|entry| entry.declarations.classes.iter().cloned()).collect();
-    // Pinned like the order of the types: the same input always yields the
-    // same report, however the files were listed.
     classes.sort_by(|a, b| {
         a.file_path
             .cmp(&b.file_path)
@@ -418,7 +374,6 @@ fn class_pairs(
         .collect()
 }
 
-/// The overlap options of `input`, defaults filled in.
 fn overlap_options(input: &AnalyzeInput) -> Result<OverlapOptions, String> {
     let defaults = OverlapOptions::default();
     let options = OverlapOptions {
@@ -538,7 +493,6 @@ export class Ledger {
             3 + output.by_mode.overlap.len(),
             "the combined list holds every mode's pairs"
         );
-        // Most similar first.
         assert!(output.results.windows(2).all(|pair| pair[0].similarity >= pair[1].similarity));
 
         let function = &output.by_mode.functions[0];
@@ -573,7 +527,6 @@ export class Ledger {
         assert_eq!(keys(pair), ["details", "left", "mode", "right", "similarity"]);
         assert_eq!(pair["mode"], "functions");
         assert_eq!(keys(&pair["left"]), ["endLine", "filePath", "kind", "startLine", "symbolName"]);
-        // What each mode says about a pair besides its similarity.
         assert_eq!(keys(&pair["details"]), ["impact"]);
         assert_eq!(
             keys(&report["byMode"]["types"][0]["details"]),
@@ -720,7 +673,6 @@ export function take(options: { id: string; name: string; total: number }) { ret
             error(serde_json::json!({ "overlapSizeTolerance": 2.0 })),
             "overlapSizeTolerance must be between 0 and 1"
         );
-        // The limits themselves are fine.
         for options in [
             serde_json::json!({ "threshold": 0.0 }),
             serde_json::json!({ "threshold": 1.0 }),

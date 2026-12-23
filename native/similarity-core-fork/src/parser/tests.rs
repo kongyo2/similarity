@@ -1,5 +1,3 @@
-//! Canonicalization tests: which spellings convert to the same tree.
-
 use std::rc::Rc;
 
 use super::{parse_and_convert_to_tree, parse_and_convert_to_tree_canonical};
@@ -52,8 +50,6 @@ fn expression_only_template_equals_plain_string() {
 
 #[test]
 fn adjacent_interpolations_stay_distinct_from_numeric_addition() {
-    // `` `${a}${b}` `` stringifies both values ("1" + "2" → "12");
-    // `a + b` adds them (3). The trees must not collapse.
     assert_canonically_distinct(
         "function f(a: number, b: number) { const t = `${a}${b}`; return t; }",
         "function f(a: number, b: number) { const t = a + b; return t; }",
@@ -86,8 +82,6 @@ fn lone_interpolation_equals_empty_string_concatenation() {
 
 #[test]
 fn leading_interpolation_followed_by_text_still_equals_concatenation() {
-    // With a string in the second slot the chain is already guaranteed
-    // to concatenate, so no `""` head appears on either side.
     assert_canonically_equal(
         r#"function f(name: string) { return `${name} is ready`; }"#,
         r#"function f(name: string) { return name + " is ready"; }"#,
@@ -120,8 +114,6 @@ fn member_target_assignment_contracts_too() {
 
 #[test]
 fn prepend_fold_does_not_contract() {
-    // `x = y + x` reverses operand order (string prepend) — it must NOT
-    // collapse onto `x += y`.
     assert_canonically_distinct(
         "function f(x: string, y: string) { x = y + x; return x; }",
         "function f(x: string, y: string) { x += y; return x; }",
@@ -138,7 +130,6 @@ fn logical_assignment_contracts_onto_its_operator() {
         "function f(o: { tags?: string[] }) { o.tags = o.tags ?? []; return o; }",
         "function f(o: { tags?: string[] }) { o.tags ??= []; return o; }",
     );
-    // The guarded assignment is the same statement.
     assert_canonically_equal(
         "function f(o: { label?: string }) { if (!o.label) { o.label = 'none'; } return o; }",
         "function f(o: { label?: string }) { o.label ||= 'none'; return o; }",
@@ -151,7 +142,6 @@ fn logical_assignment_contracts_onto_its_operator() {
         "function f(cache: Map<string, number> | null) { cache || (cache = new Map()); return cache; }",
         "function f(cache: Map<string, number> | null) { cache ||= new Map(); return cache; }",
     );
-    // Another operator, or another variable, is another statement.
     assert_canonically_distinct(
         "function f(x: boolean, y: boolean) { x = x && y; return x; }",
         "function f(x: boolean, y: boolean) { x ||= y; return x; }",
@@ -254,9 +244,6 @@ async function f(p: Promise<number>) {
 
 #[test]
 fn statement_then_with_returning_callback_stays_a_call() {
-    // The callback's `return` only exits the callback — `"after"` is
-    // always logged. In the await form the `return` exits `f` and
-    // skips it. Inlining would erase that difference.
     assert_canonically_distinct(
         r#"
 async function f(p: Promise<number>, flag: boolean) {
@@ -280,8 +267,6 @@ async function f(p: Promise<number>, flag: boolean) {
 
 #[test]
 fn two_argument_then_stays_a_call() {
-    // `then(onFulfilled, onRejected)` also handles rejection — it is not
-    // equivalent to a bare await sequence.
     assert_canonically_distinct(
         "async function f(p: Promise<number>) { return p.then((v) => v + 1, (e) => 0); }",
         "async function f(p: Promise<number>) { const v = await p; return v + 1; }",
@@ -350,8 +335,6 @@ function f(code: number) {
   return label;
 }
 "#;
-    // The first case falls through; lowering it to an if-chain would
-    // change behaviour, so the canonical tree keeps a SwitchStatement.
     let tree = canonical_tree(source);
     fn contains_label(node: &TreeNode, label: &str) -> bool {
         node.label == label || node.children.iter().any(|c| contains_label(c, label))
@@ -396,16 +379,12 @@ fn canonical_flag_does_not_leak_into_plain_parses() {
     let canonical = canonical_tree("function f() { return `a ${1}`; }");
     let plain = parse_and_convert_to_tree("test.ts", "function f() { return `a ${1}`; }")
         .expect("source must parse");
-    // The canonical tree rewrites the template into a concatenation;
-    // the plain parse right after must still see a TemplateLiteral.
     fn contains_kind(node: &TreeNode, kind: &str) -> bool {
         node.kind == kind || node.children.iter().any(|c| contains_kind(c, kind))
     }
     assert!(!contains_kind(&canonical, "TemplateLiteral"));
     assert!(contains_kind(&plain, "TemplateLiteral"));
 }
-
-// -- alpha-renaming ---------------------------------------------------
 
 #[test]
 fn consistent_local_renames_produce_identical_trees() {
@@ -447,15 +426,11 @@ fn recursion_renames_consistently() {
 
 #[test]
 fn shadowing_stays_distinct_from_reuse() {
-    // Inner `value` shadows the parameter in the left function; the
-    // right one keeps using the parameter. Different data flow.
     assert_canonically_distinct(
         "function f(value: number) { const inner = () => { const value = 1; return value; }; return inner() + value; }",
         "function f(value: number) { const inner = () => { return value; }; return inner() + value; }",
     );
 }
-
-// -- guard style / negation -------------------------------------------
 
 #[test]
 fn else_return_equals_guard_return() {
@@ -491,9 +466,6 @@ fn inequality_guard_equals_flipped_equality_guard() {
 
 #[test]
 fn terminating_else_hoists_to_guard() {
-    // NOTE: `!==` is used rather than `> 0` because only exact
-    // complements (equality operators, `!`) participate in negation
-    // normalization — `!(x > 0)` is not `x <= 0` when NaN is around.
     assert_canonically_equal(
         "function f(input: string) { if (input.length !== 0) { process(input); } else { return; } finish(input); }",
         "function f(input: string) { if (input.length === 0) { return; } process(input); finish(input); }",
@@ -531,8 +503,6 @@ fn yoda_comparison_equals_natural_order() {
         "function f(n: number) { if (n === 0) { return 1; } return 2; }",
     );
 }
-
-// -- logic sugar -------------------------------------------------------
 
 #[test]
 fn self_selecting_ternary_equals_logical_or() {
@@ -606,8 +576,6 @@ fn test_position_double_negation_is_transparent() {
     );
 }
 
-// -- destructuring ------------------------------------------------------
-
 #[test]
 fn object_destructuring_equals_member_declarations() {
     assert_canonically_equal(
@@ -632,8 +600,6 @@ fn destructuring_with_defaults_keeps_its_shape() {
     );
 }
 
-// -- loop forms ----------------------------------------------------------
-
 #[test]
 fn index_loop_equals_for_of() {
     assert_canonically_equal(
@@ -653,17 +619,14 @@ fn index_loop_equals_for_of() {
 
 #[test]
 fn an_index_that_only_reads_the_element_is_the_loop_over_the_elements() {
-    // `prefer-for-of`: the element needs no name of its own.
     assert_canonically_equal(
         "function f(items: string[]) { for (let i = 0; i < items.length; i++) { handle(items[i]); } }",
         "function f(items: string[]) { for (const item of items) { handle(item); } }",
     );
-    // However often it is read.
     assert_canonically_equal(
         "function f(rows: Row[], out: string[]) { for (let i = 0; i < rows.length; i++) { if (rows[i].ok) { out.push(rows[i].name); } } }",
         "function f(rows: Row[], out: string[]) { for (const row of rows) { if (row.ok) { out.push(row.name); } } }",
     );
-    // Writing the element needs the index…
     assert_canonically_distinct(
         "function f(xs: number[]) { for (let i = 0; i < xs.length; i++) { xs[i] = xs[i] * 2; } }",
         "function f(xs: number[]) { for (const x of xs) { use(x * 2); } }",
@@ -672,8 +635,6 @@ fn an_index_that_only_reads_the_element_is_the_loop_over_the_elements() {
         "function f(xs: number[]) { for (let i = 0; i < xs.length; i++) { xs[i]++; } }",
         "function f(xs: number[]) { for (let x of xs) { x++; } }",
     );
-    // …in whatever way it is written: as the target of a destructuring,
-    // with a default, as its rest, or as the variable of an inner loop.
     assert_canonically_distinct(
         "function f(xs: number[], pair: number[]) { for (let i = 0; i < xs.length; i++) { [xs[i]] = pair; } }",
         "function f(xs: number[], pair: number[]) { for (let x of xs) { [x] = pair; } }",
@@ -690,12 +651,10 @@ fn an_index_that_only_reads_the_element_is_the_loop_over_the_elements() {
         "function f(xs: number[], ys: number[]) { for (let i = 0; i < xs.length; i++) { for (xs[i] of ys) { use(ys); } } }",
         "function f(xs: number[], ys: number[]) { for (let x of xs) { for (x of ys) { use(ys); } } }",
     );
-    // Writing a property of the element is reading the element.
     assert_canonically_equal(
         "function f(rows: Row[]) { for (let i = 0; i < rows.length; i++) { rows[i].seen = true; } }",
         "function f(rows: Row[]) { for (const row of rows) { row.seen = true; } }",
     );
-    // …and so does reading another array at the same position.
     assert_canonically_distinct(
         "function f(xs: number[], ys: number[]) { for (let i = 0; i < xs.length; i++) { use(xs[i], ys[i]); } }",
         "function f(xs: number[], ys: number[]) { for (const x of xs) { use(x, ys[0]); } }",
@@ -760,8 +719,6 @@ fn map_stays_distinct_from_filter() {
         "function f(xs: number[]) { const out = xs.filter((x) => x > 0); return out; }",
     );
 }
-
-// -- micro idioms ----------------------------------------------------------
 
 #[test]
 fn temp_return_equals_direct_return() {
@@ -834,8 +791,6 @@ fn combo_of_transforms_converges() {
     );
 }
 
-// -- constructor parameter properties -----------------------------------
-
 #[test]
 fn parameter_properties_equal_explicit_field_assignments() {
     assert_canonically_equal(
@@ -850,8 +805,6 @@ fn parameter_property_assignments_follow_the_super_call() {
         "class A extends B { constructor(private readonly repo: Repo) { super(); } }",
         "class A extends B { constructor(repo: Repo) { super(); this.repo = repo; } }",
     );
-    // Statements may precede `super()` (TS 4.6+); the assignments
-    // still land right after it, never ahead of it.
     assert_canonically_equal(
         "class A extends B { constructor(private readonly repo: Repo) { logStart(); super(); } }",
         "class A extends B { constructor(repo: Repo) { logStart(); super(); this.repo = repo; } }",
@@ -870,12 +823,8 @@ fn plain_constructor_parameters_are_not_desugared() {
     );
 }
 
-// -- destructuring assignment --------------------------------------------
-
 #[test]
 fn a_destructuring_assignment_says_what_goes_where() {
-    // The pattern on the left used to be one leaf, whatever it held: any
-    // two destructuring assignments were the same tree.
     assert_canonically_distinct(
         "function f(s: T) { let { a, b, c } = s; [a, b, c] = [b, c, a]; return [a, b, c]; }",
         "function f(s: T) { let { a, b, c } = s; [c, b, a] = [b, c, a]; return [a, b, c]; }",
@@ -884,13 +833,10 @@ fn a_destructuring_assignment_says_what_goes_where() {
         "function f(e: E, p: P) { let x = p.x; let y = p.y; ({ clientX: x, clientY: y } = e); return [x, y]; }",
         "function f(e: E, p: P) { let x = p.x; let y = p.y; ({ offsetX: x, offsetY: y } = e); return [x, y]; }",
     );
-    // The variables assigned are the function's own: renamed, a twin.
     assert_canonically_equal(
         "function swap(pair: P) { let lo = pair.lo; let hi = pair.hi; [lo, hi] = [hi, lo]; return [lo, hi]; }",
         "function flip(input: P) { let min = input.lo; let max = input.hi; [min, max] = [max, min]; return [min, max]; }",
     );
-    // `{ a }` reads the property `a` into the variable `a`; so does
-    // `{ a: b }` into `b`.
     assert_canonically_equal(
         "function f(o: O) { let a = 0; ({ a } = o); return a; }",
         "function g(o: O) { let b = 0; ({ a: b } = o); return b; }",
@@ -919,13 +865,11 @@ fn destructuring_assignments_keep_their_holes_defaults_and_rest() {
         (object("{ a, b }"), object("{ a, b = 1 }")),
         (object("{ a, b }"), object("{ a, ...b }")),
         (object("{ a, b }"), object("{ a, [b]: b }")),
-        // Nested patterns and member targets are targets like any other.
         (object("{ a, p: [b] }"), object("{ a, p: { b } }")),
         (assign("[this.x, this.y]"), assign("[this.y, this.x]")),
     ] {
         assert_canonically_distinct(&left, &right);
     }
-    // A default is spelled the way a declaration's pattern spells it.
     assert_canonically_equal(&assign("[a = 1, b]"), &assign("[a = 1, b]"));
 }
 
@@ -941,11 +885,8 @@ fn a_loop_head_that_destructures_says_what_goes_where() {
     );
 }
 
-// -- parameters ----------------------------------------------------------
-
 #[test]
 fn default_parameter_values_are_part_of_the_signature() {
-    // The default used to be dropped: all three were one signature.
     assert_canonically_distinct(
         "function page(items: Item[], size = 10) { return items.slice(0, size); }",
         "function page(items: Item[], size: number) { return items.slice(0, size); }",
@@ -958,7 +899,6 @@ fn default_parameter_values_are_part_of_the_signature() {
         "function page(items: Item[], size = 10) { return items.slice(0, size); }",
         "function paginate(rows: Item[], limit = 10) { return rows.slice(0, limit); }",
     );
-    // Arrows and methods take their parameters the same way.
     assert_canonically_distinct(
         "const page = (items: Item[], size = 10) => items.slice(0, size);",
         "const page = (items: Item[], size = 20) => items.slice(0, size);",
@@ -971,9 +911,6 @@ fn default_parameter_values_are_part_of_the_signature() {
 
 #[test]
 fn a_default_value_costs_what_it_holds() {
-    // The value sits next to the binding. Wrapped around it, a literal
-    // default cost 2.9: the binding renamed into the wrapper, and the
-    // wrapper's two children inserted.
     let distance = |left: &str, right: &str| {
         compute_edit_distance(&canonical_tree(left), &canonical_tree(right), &structural_options())
     };
@@ -986,14 +923,11 @@ fn a_default_value_costs_what_it_holds() {
         "{}",
         distance(plain, with_literal)
     );
-    // A call is the call and its callee.
     assert!((distance(plain, with_call) - 2.0).abs() < 1e-9, "{}", distance(plain, with_call));
 }
 
 #[test]
 fn the_rest_parameter_is_a_parameter() {
-    // The rest parameter used to be dropped, so `log(...parts)` had the
-    // signature of `log()` and `parts` was a free identifier.
     assert_canonically_distinct(
         "function log(...parts: string[]) { return parts.join(\" \"); }",
         "function log() { return parts.join(\" \"); }",
@@ -1010,8 +944,6 @@ fn the_rest_parameter_is_a_parameter() {
 
 #[test]
 fn callbacks_with_defaults_or_rest_parameters_are_not_lowered() {
-    // `for (const row of rows)` binds every element as it is; the callback
-    // parameter `row = fallback` replaces `undefined` elements.
     assert_canonically_distinct(
         "function f(rows: Row[]) { rows.forEach((row = fallback) => { use(row); }); }",
         "function f(rows: Row[]) { for (const row of rows) { use(row); } }",
@@ -1024,18 +956,14 @@ fn callbacks_with_defaults_or_rest_parameters_are_not_lowered() {
         "async function f(p: Promise<Row>) { return p.then((row = fallback) => { return use(row); }); }",
         "async function f(p: Promise<Row>) { const row = await p; return use(row); }",
     );
-    // The plain forms still lower.
     assert_canonically_equal(
         "function f(rows: Row[]) { rows.forEach((row) => { use(row); }); }",
         "function f(rows: Row[]) { for (const row of rows) { use(row); } }",
     );
 }
 
-// -- member access --------------------------------------------------------
-
 #[test]
 fn each_link_of_an_optional_chain_has_its_own_optionality() {
-    // Every link used to be labelled optional: these pairs were one tree.
     assert_canonically_distinct(
         "function f(a: A) { return a?.b.c; }",
         "function f(a: A) { return a?.b?.c; }",
@@ -1052,7 +980,6 @@ fn each_link_of_an_optional_chain_has_its_own_optionality() {
         "function f(a: A) { return a?.b.c(); }",
         "function g(value: A) { return value?.b.c(); }",
     );
-    // A non-null assertion inside a chain is erased like any other.
     assert_canonically_equal(
         "function f(a: A) { return a?.b!.c; }",
         "function f(a: A) { return a?.b.c; }",
@@ -1061,8 +988,6 @@ fn each_link_of_an_optional_chain_has_its_own_optionality() {
 
 #[test]
 fn computed_keys_stay_distinct_from_static_keys() {
-    // `{ [id]: value }` reads the variable `id` for its key; `{ id: value }`
-    // names the key `id`. Both keys used to convert alike.
     assert_canonically_distinct(
         "function f(id: string, value: number) { return { [id]: value }; }",
         "function f(id: string, value: number) { return { id: value }; }",
@@ -1071,7 +996,6 @@ fn computed_keys_stay_distinct_from_static_keys() {
         "function f(source: Source, key: string) { const { [key]: found } = source; return found; }",
         "function f(source: Source, key: string) { const { key: found } = source; return found; }",
     );
-    // A literal in brackets is the static key it spells.
     assert_canonically_equal(
         "function f(value: number) { return { [\"total\"]: value }; }",
         "function f(value: number) { return { \"total\": value }; }",
@@ -1090,12 +1014,8 @@ fn private_brand_checks_are_converted() {
     );
 }
 
-// -- function bodies -----------------------------------------------------
-
 #[test]
 fn directives_are_part_of_the_body() {
-    // oxc keeps the directive prologue apart from the statements; it used
-    // to be dropped, so a server action equalled its plain twin.
     assert_canonically_distinct(
         "async function save(form: FormData) { \"use server\"; await store(form); }",
         "async function save(form: FormData) { await store(form); }",
@@ -1116,8 +1036,6 @@ fn directives_are_part_of_the_body() {
 
 #[test]
 fn a_labeled_statement_keeps_every_statement_its_body_lowers_to() {
-    // `return c ? a : b` lowers to two statements; under a label they stay
-    // together, in a block.
     assert_canonically_equal(
         "function f(c: boolean, a: number, b: number) { pick: return c ? a : b; }",
         "function f(c: boolean, a: number, b: number) { pick: { if (c) { return a; } return b; } }",
@@ -1130,15 +1048,11 @@ fn a_labeled_statement_keeps_every_statement_its_body_lowers_to() {
 
 #[test]
 fn redeclared_variables_keep_one_name() {
-    // `var` may declare one variable twice; the second declaration used to
-    // keep its source name while every other occurrence was renamed.
     assert_canonically_equal(
         "function f(n: number) { var total = 0; if (n > 0) { var total = n; } return total; }",
         "function g(n: number) { var sum = 0; if (n > 0) { var sum = n; } return sum; }",
     );
 }
-
-// -- JSX -------------------------------------------------------------------
 
 fn canonical_tsx(source: &str) -> Rc<TreeNode> {
     parse_and_convert_to_tree_canonical("test.tsx", source).expect("source must parse")
@@ -1150,13 +1064,10 @@ fn tsx_distance(source1: &str, source2: &str) -> f64 {
 
 #[test]
 fn jsx_is_converted_structurally() {
-    // Every JSX expression used to be one opaque leaf: two components were
-    // the same tree whatever they rendered.
     let card = "function Card({ title }: Props) { return <section className=\"card\"><h2>{title}</h2><Body compact /></section>; }";
     let list = "function List({ items }: Props) { return <ul>{items.map((item) => <li key={item.id}>{item.name}</li>)}</ul>; }";
     assert!(tsx_distance(card, list) > 5.0, "{}", tsx_distance(card, list));
 
-    // A renamed parameter is the same component; another property is not.
     let by_props = "function Card(props: Props) { return <section className=\"card\"><h2>{props.title}</h2><Body compact /></section>; }";
     let renamed = "function Panel(p: Props) { return <section className=\"card\"><h2>{p.title}</h2><Body compact /></section>; }";
     assert!(tsx_distance(by_props, renamed) == 0.0, "{}", tsx_distance(by_props, renamed));
@@ -1168,16 +1079,11 @@ fn jsx_is_converted_structurally() {
 fn jsx_elements_differ_by_tag_attribute_and_text() {
     let base = "function View() { return <div className=\"a\">Hello</div>; }";
     for other in [
-        // Another intrinsic tag.
         "function View() { return <span className=\"a\">Hello</span>; }",
-        // Another attribute, and another value of the same attribute.
         "function View() { return <div id=\"a\">Hello</div>; }",
         "function View() { return <div className=\"b\">Hello</div>; }",
-        // Another text.
         "function View() { return <div className=\"a\">Goodbye</div>; }",
-        // A spread instead of the attribute.
         "function View() { return <div {...props}>Hello</div>; }",
-        // A fragment around it.
         "function View() { return <><div className=\"a\">Hello</div></>; }",
     ] {
         assert!(tsx_distance(base, other) > 0.0, "{other}");
@@ -1186,15 +1092,12 @@ fn jsx_elements_differ_by_tag_attribute_and_text() {
 
 #[test]
 fn jsx_text_follows_the_compiler_whitespace_rule() {
-    // Indentation and line breaks around JSX children are not text.
     assert!(
         tsx_distance(
             "function View() { return <p>Hello world</p>; }",
             "function View() {\n  return (\n    <p>\n      Hello world\n    </p>\n  );\n}",
         ) == 0.0
     );
-    // An expression container with a string is the text it holds; an empty
-    // container (a comment) is nothing.
     assert!(
         tsx_distance(
             "function View() { return <p>{/* note */}Hello</p>; }",
@@ -1205,8 +1108,6 @@ fn jsx_text_follows_the_compiler_whitespace_rule() {
 
 #[test]
 fn jsx_components_are_references_and_intrinsic_tags_are_not() {
-    // `<Row />` refers to the binding `Row`: a local component renames
-    // with its declaration, and a tag name never does.
     assert!(
         tsx_distance(
             "function Table() { const Row = pick(); return <Row dense />; }",
@@ -1219,7 +1120,6 @@ fn jsx_components_are_references_and_intrinsic_tags_are_not() {
             "function Table() { const td = pick(); return <td />; }",
         ) > 0.0
     );
-    // Member components keep their path.
     assert!(
         tsx_distance(
             "function Menu() { return <Menu.Item />; }",
@@ -1227,8 +1127,6 @@ fn jsx_components_are_references_and_intrinsic_tags_are_not() {
         ) > 0.0
     );
 }
-
-// -- source positions -------------------------------------------------------
 
 #[test]
 fn converted_nodes_know_the_source_they_come_from() {
@@ -1250,8 +1148,6 @@ fn converted_nodes_know_the_source_they_come_from() {
             .map(|node| &source[node.source_span.0 as usize..node.source_span.1 as usize])
             .collect()
     };
-    // Statements, expressions, parameters and object members each carry
-    // the span of their own text, not that of the statement around them.
     assert_eq!(text_of("Parameter"), ["rows: Row[]", "rate = 2"]);
     assert_eq!(text_of("BinaryExpression"), ["row.price * rate"]);
     assert_eq!(text_of("ReturnStatement"), ["return { sum, rate };"]);
@@ -1259,12 +1155,6 @@ fn converted_nodes_know_the_source_they_come_from() {
     assert_eq!(text_of("ForOfStatement").len(), 1);
     assert!(text_of("ForOfStatement")[0].starts_with("for (const row of rows) {"));
 }
-
-// ---------------------------------------------------------------------
-// 0.10.0 — equivalences from the behavior-preserving rewrites catalogued
-// in the clone-robustness literature (SCT, CloneGen) and in the lint
-// rules that apply them.
-// ---------------------------------------------------------------------
 
 #[test]
 fn a_declaration_of_several_variables_is_several_declarations() {
@@ -1284,7 +1174,6 @@ fn the_declaration_keyword_says_only_whether_the_variable_is_reassigned() {
         "function f(xs: number[]) { let n = 0; for (let x of xs) { n += x; } return n; }",
         "function f(xs: number[]) { var n = 0; for (const x of xs) { n += x; } return n; }",
     );
-    // A variable that is assigned again is not a constant.
     assert_canonically_distinct(
         "function f(a: number) { let x = a * 2; x = x + 1; return x; }",
         "function f(a: number) { const x = a * 2; const y = x + 1; return y; }",
@@ -1301,7 +1190,6 @@ fn a_declaration_joins_the_assignment_that_initializes_it() {
         "function f(a: number) { let x = undefined; x = a + 1; return x * 2; }",
         "function f(a: number) { const x = a + 1; return x * 2; }",
     );
-    // Not when the variable is read before, or by, the assignment.
     assert_canonically_distinct(
         "function f(a: number, log: (v: unknown) => void) { let x; log(x); x = a; return x; }",
         "function f(a: number, log: (v: unknown) => void) { log(undefined); const x = a; return x; }",
@@ -1327,7 +1215,6 @@ fn a_return_in_a_for_each_callback_is_the_continue_of_the_loop() {
         callback,
         "function f(rows: { ok: boolean; id: string }[], out: string[]) { for (const row of rows) { if (!row.ok) { continue; } out.push(row.id); } }",
     );
-    // A `return` in the loop ends the function, not the iteration.
     assert_canonically_distinct(
         callback,
         "function f(rows: { ok: boolean; id: string }[], out: string[]) { for (const row of rows) { if (!row.ok) { return; } out.push(row.id); } }",
@@ -1336,17 +1223,14 @@ fn a_return_in_a_for_each_callback_is_the_continue_of_the_loop() {
 
 #[test]
 fn for_each_callbacks_that_are_no_loop_body_stay_calls() {
-    // A returned value is no loop statement.
     assert_canonically_distinct(
         "function f(rows: number[], out: number[]) { rows.forEach((row) => { if (row < 0) { return out.push(0); } out.push(row); }); }",
         "function f(rows: number[], out: number[]) { for (const row of rows) { if (row < 0) { continue; } out.push(row); } }",
     );
-    // A `return` inside a loop of the callback leaves both loops.
     assert_canonically_distinct(
         "function f(rows: number[][], out: number[]) { rows.forEach((row) => { for (const cell of row) { if (cell < 0) { return; } out.push(cell); } }); }",
         "function f(rows: number[][], out: number[]) { for (const row of rows) { for (const cell of row) { if (cell < 0) { continue; } out.push(cell); } } }",
     );
-    // A `function` callback has a `this` of its own.
     assert_canonically_distinct(
         "function f(this: { out: number[] }, rows: number[]) { rows.forEach(function (row) { this.out.push(row); }); }",
         "function f(this: { out: number[] }, rows: number[]) { for (const row of rows) { this.out.push(row); } }",
@@ -1363,7 +1247,6 @@ fn a_short_circuit_statement_is_an_if() {
         "function f(ok: boolean, yes: () => void, no: () => void) { ok ? yes() : no(); }",
         "function f(ok: boolean, yes: () => void, no: () => void) { if (ok) { yes(); } else { no(); } }",
     );
-    // As a value the operator keeps its meaning.
     assert_canonically_distinct(
         "function f(a: number, b: () => number) { const v = a && b(); return v; }",
         "function f(a: number, b: () => number) { let v; if (a) { v = b(); } return v; }",
@@ -1392,7 +1275,6 @@ fn a_boolean_spelled_as_two_branches_is_the_boolean() {
         "function f(o: { ok: boolean }, n: number) { if (n > 0) { o.ok = true; } else { o.ok = false; } }",
         "function f(o: { ok: boolean }, n: number) { o.ok = n > 0; }",
     );
-    // A value that is no boolean becomes one: `x ? true : false` is `!!x`.
     assert_canonically_equal(
         "function f(x: string) { return x ? true : false; }",
         "function f(x: string) { return !!x; }",
@@ -1401,7 +1283,6 @@ fn a_boolean_spelled_as_two_branches_is_the_boolean() {
         "function f(x: string) { return x ? true : false; }",
         "function f(x: string) { return x; }",
     );
-    // The same value on both sides is no boolean of the test.
     assert_canonically_distinct(
         "function f(a: number) { if (a > 0) { return true; } return true; }",
         "function f(a: number) { return a > 0; }",
@@ -1410,7 +1291,6 @@ fn a_boolean_spelled_as_two_branches_is_the_boolean() {
 
 #[test]
 fn a_guard_clause_is_the_nested_conditional() {
-    // Fowler's "replace nested conditional with guard clauses".
     assert_canonically_equal(
         "function f(cache: Map<string, number>, key: string, emit: (v: number) => void) { const hit = cache.get(key); if (hit === undefined) { return; } emit(hit); cache.delete(key); }",
         "function f(cache: Map<string, number>, key: string, emit: (v: number) => void) { const hit = cache.get(key); if (hit !== undefined) { emit(hit); cache.delete(key); } }",
@@ -1419,17 +1299,14 @@ fn a_guard_clause_is_the_nested_conditional() {
         "function f(a: boolean, b: boolean, x: () => void, y: () => void) { if (!a) return; x(); if (!b) return; y(); }",
         "function f(a: boolean, b: boolean, x: () => void, y: () => void) { if (a) { x(); if (b) { y(); } } }",
     );
-    // In a loop the guard continues.
     assert_canonically_equal(
         "function f(orders: { paid: boolean; total: number }[]) { let sum = 0; for (const order of orders) { if (!order.paid) { continue; } sum += order.total; } return sum; }",
         "function f(orders: { paid: boolean; total: number }[]) { let sum = 0; for (const order of orders) { if (order.paid) { sum += order.total; } } return sum; }",
     );
-    // An `if`/`else` at the end is a guard that returns.
     assert_canonically_equal(
         "function f(ok: boolean, work: () => void, log: (m: string) => void) { if (ok) { work(); log('done'); } else { log('skipped'); } }",
         "function f(ok: boolean, work: () => void, log: (m: string) => void) { if (!ok) { log('skipped'); return; } work(); log('done'); }",
     );
-    // A `return` at the very end says nothing.
     assert_canonically_equal(
         "function f(log: (m: string) => void) { log('a'); log('b'); return; }",
         "function f(log: (m: string) => void) { log('a'); log('b'); }",
@@ -1442,7 +1319,6 @@ fn a_conditional_that_is_not_last_is_no_guard() {
         "function f(c: boolean, a: () => void, b: () => void) { if (c) { a(); } b(); }",
         "function f(c: boolean, a: () => void, b: () => void) { if (!c) { return; } a(); b(); }",
     );
-    // Leaving the loop is not leaving the iteration.
     assert_canonically_distinct(
         "function f(xs: number[], use: (x: number) => void) { for (const x of xs) { if (x > 0) { use(x); } } }",
         "function f(xs: number[], use: (x: number) => void) { for (const x of xs) { if (!(x > 0)) { return; } use(x); } }",
@@ -1455,7 +1331,6 @@ fn a_conditional_that_is_not_last_is_no_guard() {
 
 #[test]
 fn the_single_jump_is_the_guard_whatever_the_test() {
-    // The long branch stays at the level of the function.
     assert_canonically_equal(
         "function f(x: number | null, g: (n: number) => number) { if (x === null) { throw new Error('missing'); } const y = g(x); return y * 2; }",
         "function f(x: number | null, g: (n: number) => number) { if (x !== null) { const y = g(x); return y * 2; } throw new Error('missing'); }",
@@ -1464,12 +1339,10 @@ fn the_single_jump_is_the_guard_whatever_the_test() {
         "function f(x: number | null, g: (n: number) => number) { if (x !== null) { const y = g(x); return y * 2; } else { throw new Error('missing'); } }",
         "function f(x: number | null, g: (n: number) => number) { if (x === null) throw new Error('missing'); const y = g(x); return y * 2; }",
     );
-    // Between two jumps the positive test decides, as before.
     assert_canonically_equal(
         "function f(a: number, b: number) { if (a !== b) { return 'diff'; } return 'same'; }",
         "function f(a: number, b: number) { if (a === b) { return 'same'; } return 'diff'; }",
     );
-    // …also when the negation is spread over a condition.
     assert_canonically_equal(
         "function f(a: boolean, b: boolean) { if (!a || !b) { return 'no'; } return 'yes'; }",
         "function f(a: boolean, b: boolean) { if (a && b) { return 'yes'; } return 'no'; }",
@@ -1482,7 +1355,6 @@ fn nested_conditions_are_one_condition() {
         "function f(a: boolean, b: boolean, run: () => void, log: () => void) { if (a) { if (b) { run(); } } log(); }",
         "function f(a: boolean, b: boolean, run: () => void, log: () => void) { if (a && b) { run(); } log(); }",
     );
-    // An inner `else` belongs to the inner test alone.
     assert_canonically_distinct(
         "function f(a: boolean, b: boolean, run: () => void, other: () => void, log: () => void) { if (a) { if (b) { run(); } else { other(); } } log(); }",
         "function f(a: boolean, b: boolean, run: () => void, other: () => void, log: () => void) { if (a && b) { run(); } else { other(); } log(); }",
@@ -1519,7 +1391,6 @@ fn a_length_compared_with_zero_is_its_truthiness() {
         "function f(xs: number[]) { return 0 < xs.length; }",
         "function f(xs: number[]) { return xs.length !== 0; }",
     );
-    // Another bound, or another property, is another test.
     assert_canonically_distinct(
         "function f(xs: number[]) { return xs.length > 1; }",
         "function f(xs: number[]) { return xs.length > 0; }",
@@ -1540,7 +1411,6 @@ fn typeof_undefined_is_the_comparison_with_undefined() {
         "function f(o: { limit?: number }) { return typeof o.limit != 'undefined' ? o.limit : 10; }",
         "function f(o: { limit?: number }) { return o.limit !== undefined ? o.limit : 10; }",
     );
-    // A global may not exist at all: `typeof` is how to ask.
     assert_canonically_distinct(
         "function f() { return typeof window === 'undefined'; }",
         "function f() { return window === undefined; }",
@@ -1557,7 +1427,6 @@ fn index_of_against_not_found_is_includes() {
         "function f(xs: number[], x: number) { return xs.indexOf(x) !== -1; }",
         "function f(xs: number[], x: number) { return xs.includes(x); }",
     );
-    // A position is not a membership test.
     assert_canonically_distinct(
         "function f(xs: number[], x: number) { return xs.indexOf(x) > 0; }",
         "function f(xs: number[], x: number) { return xs.includes(x); }",
@@ -1582,13 +1451,10 @@ fn a_quoted_key_is_the_key() {
         "function f(accept: string, token: string) { return { 'accept': accept, 'authorization': token, 'x-type': 1 }; }",
         "function f(accept: string, token: string) { return { accept: accept, authorization: token, 'x-type': 1 }; }",
     );
-    // A key that is no identifier stays a string.
     assert_canonically_distinct(
         "function f(v: string) { return { 'content-type': v }; }",
         "function f(v: string) { return { contentType: v }; }",
     );
-    // Reading through brackets names the key as data; it is not the
-    // member access.
     assert_canonically_distinct(
         "function f(row: Record<string, string>) { return row['db_name']; }",
         "function f(row: Record<string, string>) { return row.db_name; }",
@@ -1609,7 +1475,6 @@ fn a_comparison_reads_the_same_from_either_side() {
         "function f(a: number, b: number) { return a < b; }",
         "function f(a: number, b: number) { return a > b; }",
     );
-    // Two calls are made in the order they are written.
     assert_canonically_distinct(
         "function f(a: () => number, b: () => number) { return a() > b(); }",
         "function f(a: () => number, b: () => number) { return b() < a(); }",
@@ -1634,12 +1499,10 @@ fn builtins_with_two_spellings_are_one() {
         "function f(o: object, k: string) { return {}.hasOwnProperty.call(o, k); }",
         "function f(o: object, k: string) { return Object.hasOwn(o, k); }",
     );
-    // A local of the same name is not the builtin.
     assert_canonically_distinct(
         "function f(Math: { pow(a: number, b: number): number }, x: number) { return Math.pow(x, 2); }",
         "function f(Math: { pow(a: number, b: number): number }, x: number) { return x ** 2; }",
     );
-    // `o.hasOwnProperty(k)` asks the object, which may answer for itself.
     assert_canonically_distinct(
         "function f(o: object, k: string) { return o.hasOwnProperty(k); }",
         "function f(o: object, k: string) { return Object.hasOwn(o, k); }",
@@ -1652,7 +1515,6 @@ fn an_anonymous_function_without_a_receiver_is_an_arrow() {
         "function f(users: { name: string; age: number }[]) { return users.filter(function (user) { return user.age >= 18; }).map(function (user) { return user.name; }); }",
         "function f(users: { name: string; age: number }[]) { return users.filter((user) => user.age >= 18).map((user) => user.name); }",
     );
-    // `this` and `arguments` are the function's own.
     assert_canonically_distinct(
         "function f(this: { min: number }, ages: number[]) { return ages.filter(function (age) { return age >= this.min; }); }",
         "function f(this: { min: number }, ages: number[]) { return ages.filter((age) => age >= this.min); }",
@@ -1693,7 +1555,6 @@ fn truthiness_reaches_through_logical_operators_in_a_test() {
         "function f(x: string | null) { return x == undefined ? 'none' : x; }",
         "function f(x: string | null) { return x == null ? 'none' : x; }",
     );
-    // As a value `!!a` is a boolean and `a` is not.
     assert_canonically_distinct(
         "function f(a: string) { const v = !!a; return v; }",
         "function f(a: string) { const v = a; return v; }",
@@ -1714,12 +1575,10 @@ fn a_result_variable_is_the_result_returned_where_it_is_known() {
         "function f(n: number, max: number) { const bounded = n > max ? max : n; return bounded; }",
         "function f(n: number, max: number) { return n > max ? max : n; }",
     );
-    // An initial value that must be computed first stays where it is.
     assert_canonically_distinct(
         "function f(next: () => string, user: { nick?: string }) { let label = next(); if (user.nick) { label = user.nick; } return label; }",
         "function f(next: () => string, user: { nick?: string }) { if (user.nick) { return user.nick; } return next(); }",
     );
-    // A branch that reads the variable needs it.
     assert_canonically_distinct(
         "function f(a: number, c: boolean) { let x = a; if (c) { x = x + 1; } return x; }",
         "function f(a: number, c: boolean) { if (c) { return a; } return a; }",
@@ -1732,12 +1591,10 @@ fn a_counting_while_is_the_for_loop() {
         "function f(grid: number[][], n: number) { let trace = 0; let i = 0; while (i < n) { trace += grid[i][i]; i++; } return trace; }",
         "function f(grid: number[][], n: number) { let trace = 0; for (let i = 0; i < n; i++) { trace += grid[i][i]; } return trace; }",
     );
-    // …and through it, the loop over the elements.
     assert_canonically_equal(
         "function f(xs: number[], use: (x: number) => void) { let i = 0; while (i < xs.length) { const x = xs[i]; use(x); i += 1; } }",
         "function f(xs: number[], use: (x: number) => void) { for (const x of xs) { use(x); } }",
     );
-    // A `continue` would skip the step.
     assert_canonically_distinct(
         "function f(xs: number[], use: (x: number) => void) { let i = 0; while (i < xs.length) { if (xs[i] < 0) { continue; } use(xs[i]); i++; } }",
         "function f(xs: number[], use: (x: number) => void) { for (let i = 0; i < xs.length; i++) { if (xs[i] < 0) { continue; } use(xs[i]); } }",
@@ -1750,7 +1607,6 @@ fn a_loop_that_checks_last_is_do_while() {
         "function f(read: () => string | null, out: string[]) { let line; do { line = read(); out.push(String(line)); } while (line !== null); }",
         "function f(read: () => string | null, out: string[]) { let line; while (true) { line = read(); out.push(String(line)); if (line === null) break; } }",
     );
-    // The body of `while` may not run at all.
     assert_canonically_distinct(
         "function f(read: () => string | null, out: string[]) { let line = null; do { line = read(); out.push(String(line)); } while (line !== null); }",
         "function f(read: () => string | null, out: string[]) { let line = null; while (line !== null) { line = read(); out.push(String(line)); } }",
@@ -1767,8 +1623,6 @@ fn exclusive_cases_have_no_order() {
         "function f(code: number) { if (code === 404) { return 'missing'; } if (code === 500) { return 'broken'; } return 'ok'; }",
         "function f(code: number) { if (code === 500) { return 'broken'; } if (code === 404) { return 'missing'; } return 'ok'; }",
     );
-    // Tests that are no comparison of one value with literals run in
-    // order.
     assert_canonically_distinct(
         "function f(a: number, b: number) { if (a > 0) { return 'a'; } if (b > 0) { return 'b'; } return 'none'; }",
         "function f(a: number, b: number) { if (b > 0) { return 'b'; } if (a > 0) { return 'a'; } return 'none'; }",
@@ -1781,12 +1635,10 @@ fn a_computation_used_once_is_the_computation_in_place() {
         "function f(price: number, qty: number, rate: number) { const subtotal = price * qty; const tax = subtotal * rate; const total = subtotal + tax; return total; }",
         "function f(price: number, qty: number, rate: number) { const subtotal = price * qty; return subtotal + subtotal * rate; }",
     );
-    // A call runs where it is written.
     assert_canonically_distinct(
         "function f(next: () => number, log: (n: number) => void) { const a = next(); log(1); return a + 1; }",
         "function f(next: () => number, log: (n: number) => void) { log(1); return next() + 1; }",
     );
-    // A value read before a loop is not the value read inside it.
     assert_canonically_distinct(
         "function f(n: number, xs: number[]) { const limit = n * 2; let hits = 0; for (const x of xs) { n += 1; if (x < limit) { hits += 1; } } return hits; }",
         "function f(n: number, xs: number[]) { let hits = 0; for (const x of xs) { n += 1; if (x < n * 2) { hits += 1; } } return hits; }",
@@ -1801,14 +1653,8 @@ fn a_sequence_statement_is_its_statements() {
     );
 }
 
-// ---------------------------------------------------------------------
-// Rewrites that move code must not move it past what changes its value.
-// ---------------------------------------------------------------------
-
 #[test]
 fn a_test_nested_in_a_test_is_converted_once() {
-    // The complement of a test used to be converted from the source next
-    // to the test itself, at every level: sixty levels took 2^60 steps.
     let (sender, receiver) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut test = String::from("x");
@@ -1826,17 +1672,14 @@ fn a_test_nested_in_a_test_is_converted_once() {
 
 #[test]
 fn a_result_is_not_returned_past_a_write_to_what_it_reads() {
-    // The initial value is read before the write.
     assert_canonically_distinct(
         "function f(x: number, c: boolean) { let result = x; x = 2; if (c) { result = 3; } return result; }",
         "function f(x: number, c: boolean) { x = 2; if (c) { return 3; } return x; }",
     );
-    // A call in between can change a property.
     assert_canonically_distinct(
         "function f(list: number[], item: number, c: boolean) { let size = list.length; list.push(item); if (c) { size = 0; } return size; }",
         "function f(list: number[], item: number, c: boolean) { list.push(item); if (c) { return 0; } return list.length; }",
     );
-    // So can the test itself, and it can step a local.
     assert_canonically_distinct(
         "function f(queue: Queue) { let size = queue.size; if (queue.flush()) { size = 0; } return size; }",
         "function f(queue: Queue) { if (queue.flush()) { return 0; } return queue.size; }",
@@ -1845,7 +1688,6 @@ fn a_result_is_not_returned_past_a_write_to_what_it_reads() {
         "function f(x: number) { let result = x; if (x++ > 3) { result = 0; } return result; }",
         "function f(x: number) { if (x++ > 3) { return 0; } return x; }",
     );
-    // A call can run a function that assigns to the local.
     assert_canonically_distinct(
         "function f(c: boolean) { let seen = 0; const bump = () => { seen += 1; }; let result = seen; bump(); if (c) { result = -1; } return result; }",
         "function f(c: boolean) { let seen = 0; const bump = () => { seen += 1; }; bump(); if (c) { return -1; } return seen; }",
@@ -1854,12 +1696,10 @@ fn a_result_is_not_returned_past_a_write_to_what_it_reads() {
         "function f(c: boolean) { let seen = 0; class Counter { count = (seen += 1); } let result = seen; new Counter(); if (c) { result = -1; } return result; }",
         "function f(c: boolean) { let seen = 0; class Counter { count = (seen += 1); } new Counter(); if (c) { return -1; } return seen; }",
     );
-    // A loop head without a declaration assigns to its variable.
     assert_canonically_distinct(
         "function f(x: number, xs: number[], c: boolean) { let result = x; for (x of xs) {} if (c) { result = 3; } return result; }",
         "function f(x: number, xs: number[], c: boolean) { for (x of xs) {} if (c) { return 3; } return x; }",
     );
-    // A `delete` is a write as well.
     assert_canonically_distinct(
         "function f(user: User, c: boolean) { let name = user.name; delete user.name; if (c) { name = ''; } return name; }",
         "function f(user: User, c: boolean) { delete user.name; if (c) { return ''; } return user.name; }",
@@ -1868,12 +1708,10 @@ fn a_result_is_not_returned_past_a_write_to_what_it_reads() {
 
 #[test]
 fn a_result_is_returned_past_what_cannot_change_it() {
-    // A literal, whatever runs in between.
     assert_canonically_equal(
         "function f(user: User) { let label = 'guest'; audit(user); if (isAdmin(user)) { label = 'admin'; } return label; }",
         "function f(user: User) { audit(user); if (isAdmin(user)) { return 'admin'; } return 'guest'; }",
     );
-    // A local that only this function assigns to, and not in between.
     assert_canonically_equal(
         "function f(base: number, user: User) { let fee = base; if (isVip(user)) { fee = 0; } return fee; }",
         "function f(base: number, user: User) { if (isVip(user)) { return 0; } return base; }",
@@ -1882,7 +1720,6 @@ fn a_result_is_returned_past_what_cannot_change_it() {
         "function f(items: Item[], user: User) { let total = 0; for (const item of items) { total += item.price; } let due = total; if (isVip(user)) { due = 0; } return due; }",
         "function f(items: Item[], user: User) { let total = 0; for (const item of items) { total += item.price; } if (isVip(user)) { return 0; } return total; }",
     );
-    // A property, past tests that change nothing.
     assert_canonically_equal(
         "function f(user: User) { let label = user.name; if (user.nick) { label = user.nick; } return label; }",
         "function f(user: User) { if (user.nick) { return user.nick; } return user.name; }",
@@ -1899,7 +1736,6 @@ fn a_comparison_is_not_mirrored_past_a_write_to_its_operand() {
         "function f(x: number) { return x++ >= x; }",
         "function f(x: number) { return x <= x++; }",
     );
-    // A call can change a property, and a variable of the module.
     assert_canonically_distinct(
         "function f(queue: Queue) { return queue.flush() > queue.size; }",
         "function f(queue: Queue) { return queue.size < queue.flush(); }",
@@ -1908,7 +1744,6 @@ fn a_comparison_is_not_mirrored_past_a_write_to_its_operand() {
         "function f() { return nextId() > lastId; }",
         "function f() { return lastId < nextId(); }",
     );
-    // And a local that a function of this one assigns to.
     assert_canonically_distinct(
         "function f() { let seen = 0; const bump = () => { seen += 1; return seen; }; return bump() > seen; }",
         "function f() { let seen = 0; const bump = () => { seen += 1; return seen; }; return seen < bump(); }",
@@ -1933,7 +1768,6 @@ fn a_comparison_is_mirrored_when_no_operand_can_notice() {
         "function f(a: Box, b: Box) { return a.size >= b.size; }",
         "function f(a: Box, b: Box) { return b.size <= a.size; }",
     );
-    // A local this function assigns to elsewhere: the call cannot.
     assert_canonically_equal(
         "function f(xs: number[]) { let limit = 0; for (const x of xs) { limit += x; } return measure(xs) > limit; }",
         "function f(xs: number[]) { let limit = 0; for (const x of xs) { limit += x; } return limit < measure(xs); }",
@@ -1942,8 +1776,6 @@ fn a_comparison_is_mirrored_when_no_operand_can_notice() {
 
 #[test]
 fn an_element_read_in_a_function_keeps_the_index_loop() {
-    // `() => xs[i]` reads what the array holds when it is called; `() =>
-    // x` holds the element of the pass that made it.
     assert_canonically_distinct(
         "function f(xs: number[], callbacks: Array<() => number>) { for (let i = 0; i < xs.length; i++) { callbacks.push(() => xs[i]); } }",
         "function f(xs: number[], callbacks: Array<() => number>) { for (const x of xs) { callbacks.push(() => x); } }",
@@ -1952,16 +1784,11 @@ fn an_element_read_in_a_function_keeps_the_index_loop() {
         "function f(xs: number[], out: Reader[]) { for (let i = 0; i < xs.length; i++) { use(xs[i]); out.push({ read() { return xs[i]; } }); } }",
         "function f(xs: number[], out: Reader[]) { for (const x of xs) { use(x); out.push({ read() { return x; } }); } }",
     );
-    // A function that does not mention the index changes nothing.
     assert_canonically_equal(
         "function f(xs: number[], log: Log) { for (let i = 0; i < xs.length; i++) { log.later(() => log.flush()); use(xs[i]); } }",
         "function f(xs: number[], log: Log) { for (const x of xs) { log.later(() => log.flush()); use(x); } }",
     );
 }
-
-// ---------------------------------------------------------------------
-// Spellings that are one thing only where they stand.
-// ---------------------------------------------------------------------
 
 #[test]
 fn a_builtin_alias_is_a_read() {
@@ -1969,7 +1796,6 @@ fn a_builtin_alias_is_a_read() {
         "function f(s: string) { return Number.parseInt(s, 10); }",
         "function f(s: string) { return parseInt(s, 10); }",
     );
-    // Assigned to, one is a property of `Number` and the other the global.
     assert_canonically_distinct(
         "function f(g: typeof parseInt) { Number.parseInt = g; }",
         "function f(g: typeof parseInt) { parseInt = g; }",
@@ -1978,7 +1804,6 @@ fn a_builtin_alias_is_a_read() {
 
 #[test]
 fn math_pow_of_bigints_stays_a_call() {
-    // `Math.pow(2n, 3n)` throws.
     assert_canonically_distinct(
         "function f() { return Math.pow(2n, 3n); }",
         "function f() { return 2n ** 3n; }",
@@ -1995,7 +1820,6 @@ fn a_computed_proto_key_is_a_property() {
         "function f(p: object) { return { __proto__: p }; }",
         r#"function f(p: object) { return { ["__proto__"]: p }; }"#,
     );
-    // Quoted without brackets, it sets the prototype like the plain key.
     assert_canonically_equal(
         "function f(p: object) { return { __proto__: p }; }",
         r#"function f(p: object) { return { "__proto__": p }; }"#,
@@ -2008,13 +1832,10 @@ fn a_computed_proto_key_is_a_property() {
 
 #[test]
 fn an_index_loop_that_reads_no_element_or_writes_one_keeps_its_index() {
-    // Counting to the length is not visiting the elements: a string has
-    // more code units than characters.
     assert_canonically_distinct(
         "function f(s: string) { for (let i = 0; i < s.length; i++) { tick(); } }",
         "function f(s: string) { for (const c of s) { tick(); } }",
     );
-    // The loop variable holds the element from before the write.
     assert_canonically_distinct(
         "function f(xs: number[]) { for (let i = 0; i < xs.length; i++) { xs[0] = 9; use(xs[i]); } }",
         "function f(xs: number[]) { for (const x of xs) { xs[0] = 9; use(x); } }",
@@ -2023,7 +1844,6 @@ fn an_index_loop_that_reads_no_element_or_writes_one_keeps_its_index() {
         "function f(xs: number[]) { for (let i = 0; i < xs.length; i++) { use(xs[i]); xs.length = 0; } }",
         "function f(xs: number[]) { for (const x of xs) { use(x); xs.length = 0; } }",
     );
-    // A write into what an element holds is no write into the list.
     assert_canonically_equal(
         "function f(xs: Item[]) { for (let i = 0; i < xs.length; i++) { xs[i].seen = true; } }",
         "function f(xs: Item[]) { for (const x of xs) { x.seen = true; } }",
@@ -2040,8 +1860,6 @@ fn a_value_is_not_inlined_past_a_call_that_can_change_it() {
         "function f(x: number) { const y = x + 1; return [log(), y]; }",
         "function f(x: number) { return [log(), x + 1]; }",
     );
-    // The callback of a `forEach` runs during that call and never after
-    // it: the loop it is shown as and the loop as written stay one.
     assert_canonically_equal(
         "function f(items: Item[], rate: number) { let total = 0; items.forEach((item) => { total += item.price; }); const due = total * rate; return format(due); }",
         "function f(items: Item[], rate: number) { let total = 0; for (const item of items) { total += item.price; } return format(total * rate); }",
@@ -2054,8 +1872,6 @@ fn a_value_is_not_inlined_past_a_call_that_can_change_it() {
 
 #[test]
 fn a_captured_counter_stays_outside_the_loop() {
-    // The `while` has one `i` for every function made in it, `for (let i
-    // …)` one per pass.
     assert_canonically_distinct(
         "function f(n: number) { let i = 0; while (i < n) { save(() => i); i++; } }",
         "function f(n: number) { for (let i = 0; i < n; i++) { save(() => i); } }",
@@ -2068,13 +1884,10 @@ fn a_captured_counter_stays_outside_the_loop() {
 
 #[test]
 fn a_boolean_assignment_finds_its_object_before_the_value() {
-    // `test()` may replace `state.current`: the `if` writes to the new
-    // object, the assignment to the one it found first.
     assert_canonically_distinct(
         "function f(state: State) { if (test()) { state.current.flag = true; } else { state.current.flag = false; } }",
         "function f(state: State) { state.current.flag = Boolean(test()); }",
     );
-    // A local, `this`, or a test that changes nothing.
     assert_canonically_equal(
         "function f(state: State) { if (test()) { state.flag = true; } else { state.flag = false; } }",
         "function f(state: State) { state.flag = Boolean(test()); }",
@@ -2091,12 +1904,10 @@ fn a_boolean_assignment_finds_its_object_before_the_value() {
 
 #[test]
 fn a_var_that_a_let_could_not_stand_for_keeps_its_keyword() {
-    // Read above its declaration.
     assert_canonically_distinct(
         "function f() { use(x); var x = 1; }",
         "function f() { use(x); let x = 1; }",
     );
-    // One variable for every pass of the loop.
     assert_canonically_distinct(
         "function f(n: number) { for (var i = 0; i < n; i++) { later(() => use(i)); } }",
         "function f(n: number) { for (let i = 0; i < n; i++) { later(() => use(i)); } }",
@@ -2105,12 +1916,10 @@ fn a_var_that_a_let_could_not_stand_for_keeps_its_keyword() {
         "function f(xs: number[]) { for (const x of xs) { var y = x * 2; later(() => use(y)); } }",
         "function f(xs: number[]) { for (const x of xs) { const y = x * 2; later(() => use(y)); } }",
     );
-    // Without an initializer it keeps the value of the pass before.
     assert_canonically_distinct(
         "function f(xs: number[]) { for (const x of xs) { var seen; if (seen) { use(x); } seen = true; } }",
         "function f(xs: number[]) { for (const x of xs) { let seen; if (seen) { use(x); } seen = true; } }",
     );
-    // Any other `var` is the `let` or `const` it could be.
     assert_canonically_equal(
         "function f(xs: number[]) { for (var x of xs) { var y = x * 2; use(y); } }",
         "function f(xs: number[]) { for (const x of xs) { const y = x * 2; use(y); } }",
@@ -2127,7 +1936,6 @@ fn a_var_that_a_let_could_not_stand_for_keeps_its_keyword() {
         "function f(a: number) { var b = a * 2; return () => b; }",
         "function f(a: number) { const b = a * 2; return () => b; }",
     );
-    // `var x = undefined` assigns: to a parameter here.
     assert_canonically_distinct(
         "function f(x: number) { var x = undefined; return x; }",
         "function f(x: number) { var x; return x; }",
@@ -2152,7 +1960,6 @@ fn a_using_declaration_is_no_let_with_two_assignments() {
 
 #[test]
 fn the_base_of_a_class_is_part_of_the_code() {
-    // A mixin is all about what the class it returns extends.
     assert_canonically_distinct(
         "const Timed = (Base) => class extends Base { at = clock.now(); };",
         "const Timed = (Base) => class { at = clock.now(); };",
@@ -2185,8 +1992,6 @@ fn a_constant_that_changes_keeps_its_place_among_the_others() {
     for order in [[edge, ends, size, name], [size, name, edge, ends]] {
         assert_canonically_equal(&original, &function(order));
     }
-    // In a copy that holds other data or reads another property, the change
-    // is all there is: nothing else is in another place.
     for (constants, cost) in [
         ([name, size, "const ends = [9, 2];", edge], 0.6),
         (["const name = o.title;", size, ends, edge], 0.3),

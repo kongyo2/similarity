@@ -1,6 +1,3 @@
-//! Canonical statement-level lowerings: the rewrites that turn one
-//! statement into the statements it is equivalent to.
-
 use oxc_ast::ast::{
     AssignmentOperator, BindingPattern, ConditionalExpression, Expression, FormalParameters,
     LogicalOperator, PropertyKey, Statement, SwitchStatement, UnaryOperator,
@@ -42,21 +39,12 @@ pub(super) enum ThenPosition {
     Statement,
 }
 
-/// Whether a callback's parameter list is at most one plain parameter (and
-/// at least `min_params`): no rest parameter and no default value. A
-/// default applies when the callback is passed `undefined`, which the
-/// declaration a lowering replaces the parameter with would not.
 fn is_plain_callback_signature(params: &FormalParameters, min_params: usize) -> bool {
     params.rest.is_none()
         && (min_params..=1).contains(&params.items.len())
         && params.items.iter().all(|param| param.initializer.is_none())
 }
 
-/// Match `E.then(callback)` where the callback is an inline arrow or
-/// function expression with at most one parameter. Two-argument `then`
-/// calls (`onFulfilled, onRejected`) and named-function callbacks stay
-/// untouched — only the directly-inlineable single-callback form is
-/// equivalent to an `await` sequence.
 pub(super) fn match_then_call<'a, 'b>(expr: &'b Expression<'a>) -> Option<ThenCallParts<'a, 'b>> {
     let Expression::CallExpression(call) = expr else {
         return None;
@@ -99,11 +87,6 @@ pub(super) fn match_then_call<'a, 'b>(expr: &'b Expression<'a>) -> Option<ThenCa
     Some(ThenCallParts { object: &member.object, param, body })
 }
 
-/// Whether any statement in the list is a `return` belonging to the
-/// list's own function scope. Recurses through blocks, branches, loops,
-/// switch cases, try clauses and labels, but not into nested functions,
-/// arrows or classes — their `return`s exit the nested scope, not this
-/// one.
 pub(super) fn statements_contain_own_return<'a>(
     statements: &oxc_allocator::Vec<'a, Statement<'a>>,
 ) -> bool {
@@ -143,13 +126,6 @@ pub(super) fn statement_contains_own_return(stmt: &Statement) -> bool {
     }
 }
 
-/// Lower `return E.then((v) => body)` (or the bare-statement form) into
-/// the equivalent `await` sequence:
-///
-/// ```text
-/// const v = await E;   // or `await E;` when the callback takes no value
-/// …body…               // expression bodies become `return expr` / `expr;`
-/// ```
 pub(super) fn lower_then_call(
     parts: &ThenCallParts,
     position: ThenPosition,
@@ -208,22 +184,13 @@ pub(super) fn lower_then_call(
     nodes
 }
 
-/// The test of a two-way choice, converted both ways round.
 struct NormalizedTest {
-    /// The condition the choice is shown on.
     shown: Option<Rc<TreeNode>>,
-    /// Its exact complement.
     complement: Option<Rc<TreeNode>>,
-    /// Whether `shown` is the negation of the test as written — and the
-    /// branches of the choice therefore change places.
     inverted: bool,
 }
 
 impl NormalizedTest {
-    /// The test on its positive form: of the test and its complement, the
-    /// one spelled with fewer negations (see [`negation_weight`]).
-    /// `!c ? a : b` and `x !== y ? a : b` show `c` and `x === y`, and
-    /// `!a || !b` shows `a && b`.
     fn positive(test: &Expression, cx: &ConversionContext) -> Self {
         let written = Self::as_written(test, cx);
         let weight = |tree: &Option<Rc<TreeNode>>| tree.as_deref().map_or(0, negation_weight);
@@ -234,11 +201,6 @@ impl NormalizedTest {
         }
     }
 
-    /// The complement is read off the converted test, not converted from
-    /// the source a second time: a test that holds a test of its own — a
-    /// ternary in a condition, a callback with an `if` in it — would be
-    /// converted twice at every level, and twenty levels of ternaries took
-    /// seconds.
     fn as_written(test: &Expression, cx: &ConversionContext) -> Self {
         let shown = test_expression_to_tree_node(test, cx);
         let complement = shown.as_ref().map(negate_test_node);
@@ -246,9 +208,6 @@ impl NormalizedTest {
     }
 }
 
-/// The pieces of a ternary after negation normalization (see
-/// [`NormalizedTest::positive`]), matching what [`canonical_if_nodes`]
-/// does for a hand-written `if (!c) { … } else { … }`.
 pub(super) struct NormalizedTernary<'a, 'b> {
     test: NormalizedTest,
     pub(super) consequent: &'b Expression<'a>,
@@ -275,11 +234,6 @@ pub(super) fn normalize_ternary<'a, 'b>(
     }
 }
 
-/// Lower a ternary into an `if`/`else` chain. `make_leaf_statements`
-/// builds the statements that consume each branch value (an assignment,
-/// or the value itself as a statement); nested ternaries in the alternate
-/// position become `else if` arms, mirroring how the explicit chain is
-/// written by hand.
 pub(super) fn lower_ternary_chain(
     cond: &ConditionalExpression,
     make_leaf_statements: &dyn Fn(&Expression) -> Vec<Rc<TreeNode>>,
@@ -301,12 +255,6 @@ pub(super) fn lower_ternary_chain(
     Rc::new(if_node)
 }
 
-/// Canonical conversion of `return <argument>`: strips `return await X`
-/// down to `return X`, inlines single-callback `.then()` chains, and
-/// lowers ternary returns into the `if`/`else` chain shape. Shared by the
-/// statement converter and the expression-bodied-arrow wrapper so
-/// `(x) => expr` and `function (x) { return expr; }` produce identical
-/// body trees.
 pub(super) fn canonical_return_nodes(
     argument: Option<&Expression>,
     cx: &ConversionContext,
@@ -314,13 +262,10 @@ pub(super) fn canonical_return_nodes(
     let Some(argument) = argument else {
         return vec![leaf("ReturnStatement", "ReturnStatement")];
     };
-    // `return await X` and `return X` resolve to the same value from the
-    // caller's perspective; strip the await so the two spellings align.
     let mut effective = strip_parentheses(argument);
     if let Expression::AwaitExpression(await_expr) = effective {
         effective = strip_parentheses(&await_expr.argument);
     }
-    // `return undefined;` returns what `return;` does.
     if is_undefined_expr(effective, cx) {
         return vec![leaf("ReturnStatement", "ReturnStatement")];
     }
@@ -339,19 +284,10 @@ pub(super) fn canonical_return_nodes(
     vec![Rc::new(node)]
 }
 
-/// `c ? true : false` or `c ? false : true`: a boolean spelled as a choice
-/// between its two values. It converts to the boolean itself, so the
-/// lowerings of a ternary leave it alone.
 fn spells_out_a_boolean(cond: &ConditionalExpression) -> bool {
     matches!(boolean_literal_branches(cond), Some((when_true, otherwise)) if when_true != otherwise)
 }
 
-/// Lower `return c ? a : b` into the flat guard form
-/// `if (c) { return a; } return b;` — the same shape hand-written
-/// early-return code and the `if`/`else` spelling (after jump
-/// flattening) normalize to. Branch values recurse through
-/// [`canonical_return_nodes`], so nested ternaries flatten into
-/// successive guards.
 pub(super) fn lower_return_ternary(
     cond: &ConditionalExpression,
     cx: &ConversionContext,
@@ -389,9 +325,6 @@ pub(super) fn assignment_leaf_statement(
     Rc::new(stmt)
 }
 
-/// Lower `const x = c ? a : b;` into `let x; if (c) { x = a } else { x = b }`
-/// so it lines up with the hand-written `let`-plus-branches form. Only
-/// declarators binding a plain identifier qualify.
 pub(super) fn lower_declaration_ternary(
     declarator: &VariableDeclarator,
     cx: &ConversionContext,
@@ -406,9 +339,6 @@ pub(super) fn lower_declaration_ternary(
     if spells_out_a_boolean(cond) {
         return None;
     }
-    // Ternaries that contract to `||` / `&&` / `??` sugar are handled at
-    // the expression level; lowering them to `if`/`else` here would hide
-    // that equivalence.
     {
         let test = strip_parentheses(&cond.test);
         let consequent = strip_parentheses(&cond.consequent);
@@ -431,8 +361,6 @@ pub(super) fn lower_declaration_ternary(
         }
     }
 
-    // The lowered binding is mutated by the branches, so it canonicalizes
-    // to `let` regardless of the source keyword.
     let name = cx.identifier_label(ident.span, &ident.name);
     let mut decl = make_node("LetDeclaration", "VariableDeclaration");
     let mut declarator_node = make_node("VariableDeclarator", "VariableDeclarator");
@@ -448,11 +376,6 @@ pub(super) fn lower_declaration_ternary(
     Some(vec![Rc::new(decl), if_node])
 }
 
-/// Whether every `return` of a `forEach` callback body can be the
-/// `continue` of the loop the call lowers to: it returns nothing (the
-/// value a callback returns is dropped, but writing one is no loop
-/// statement), and it does not sit inside a loop of the callback's own,
-/// where a `continue` would resume that loop instead.
 fn callback_returns_map_to_continue<'a>(
     statements: &oxc_allocator::Vec<'a, Statement<'a>>,
     cx: &ConversionContext,
@@ -475,7 +398,6 @@ fn callback_returns_map_to_continue<'a>(
             Statement::ForOfStatement(for_of) => maps(&for_of.body, true, cx),
             Statement::WhileStatement(while_stmt) => maps(&while_stmt.body, true, cx),
             Statement::DoWhileStatement(do_stmt) => maps(&do_stmt.body, true, cx),
-            // A `switch` does not catch `continue`.
             Statement::SwitchStatement(switch_stmt) => {
                 switch_stmt.cases.iter().all(|case| all(&case.consequent, in_loop))
             }
@@ -492,9 +414,6 @@ fn callback_returns_map_to_continue<'a>(
     statements.iter().all(|stmt| maps(stmt, false, cx))
 }
 
-/// `node` with every bare `return` of its own function turned into a
-/// `continue`: what the body of a `forEach` callback is as the body of
-/// the loop (see [`callback_returns_map_to_continue`]).
 fn returns_to_continues(node: &Rc<TreeNode>) -> Rc<TreeNode> {
     match node.kind {
         "ReturnStatement" if node.children.is_empty() => {
@@ -502,7 +421,6 @@ fn returns_to_continues(node: &Rc<TreeNode>) -> Rc<TreeNode> {
             jump.source_span = node.source_span;
             Rc::new(jump)
         }
-        // A nested function returns for itself.
         "FunctionDeclaration"
         | "FunctionExpression"
         | "ArrowFunctionExpression"
@@ -520,20 +438,6 @@ fn returns_to_continues(node: &Rc<TreeNode>) -> Rc<TreeNode> {
     }
 }
 
-/// Lower `xs.forEach((x) => { … })` in statement position into
-/// `for (const x of xs) { … }`. Only the single-parameter inline callback
-/// qualifies — index-taking callbacks observe positions and are not
-/// equivalent to a plain `for-of`. The parameter may be a pattern:
-/// `entries.forEach(([key, value]) => …)` is
-/// `for (const [key, value] of entries) …`.
-///
-/// A `return` in the callback ends one call, which is one iteration: it
-/// is the loop's `continue`. (It used to be carried over as a `return`,
-/// which in a loop ends the enclosing function, so a callback that skips
-/// an element compared as identical to a loop that stops at it.) A
-/// callback whose returns cannot be spelled that way keeps the call (see
-/// [`callback_returns_map_to_continue`]), and so does a `function`
-/// callback that uses its own `this` or `arguments`.
 pub(super) fn lower_foreach_statement(
     expr: &Expression,
     cx: &ConversionContext,
@@ -609,17 +513,6 @@ pub(super) fn lower_foreach_statement(
     Some(Rc::new(for_node))
 }
 
-/// Canonical conversion of an expression in statement position: the
-/// statements it is equivalent to.
-///
-///   * `p.then((v) => {…});` — the `await` sequence (see
-///     [`lower_then_call`]);
-///   * `xs.forEach((x) => {…});` — the `for-of` loop;
-///   * `a && f();` — `if (a) { f(); }`, and `a || f();` — `if (!a) { f(); }`:
-///     the value of the expression is dropped, so all that is left of the
-///     operator is whether its right side runs;
-///   * `c ? f() : g();` — `if (c) { f(); } else { g(); }`, for the same
-///     reason, and `x = c ? a : b;` — `if (c) { x = a; } else { x = b; }`.
 pub(super) fn canonical_expression_statement_nodes(
     expression: &Expression,
     cx: &ConversionContext,
@@ -631,11 +524,6 @@ pub(super) fn canonical_expression_statement_nodes(
             awaited = strip_parentheses(&await_expr.argument);
         }
         if let Some(parts) = match_then_call(awaited) {
-            // In statement position a `return` inside the callback only
-            // exits the callback; inlined it would read as an early exit
-            // of the enclosing function — a genuinely different control
-            // flow. (In return position callback returns map onto function
-            // returns exactly, so no guard is needed there.)
             let callback_returns = match &parts.body {
                 CallbackBody::Block(statements) => statements_contain_own_return(statements),
                 CallbackBody::Expression(_) => false,
@@ -649,7 +537,6 @@ pub(super) fn canonical_expression_statement_nodes(
         return vec![node];
     }
     if let Expression::LogicalExpression(logical) = effective {
-        // `x || (x = v);` is `x ||= v;`.
         if let Expression::AssignmentExpression(assign) = strip_parentheses(&logical.right) {
             if assign.operator == AssignmentOperator::Assign
                 && assignment_target_matches_expression(&assign.left, &logical.left)
@@ -666,7 +553,6 @@ pub(super) fn canonical_expression_statement_nodes(
         }
     }
     match effective {
-        // `a(), b();` is `a(); b();`.
         Expression::SequenceExpression(sequence) => {
             return sequence
                 .expressions
@@ -733,9 +619,6 @@ pub(super) fn is_switch_jump_statement(stmt: &Statement) -> bool {
     )
 }
 
-/// Case body minus the trailing unlabeled `break` (the switch's own exit,
-/// which has no analogue in an if-chain; labeled breaks target an outer
-/// statement and must stay).
 pub(super) fn switch_case_statements<'a, 'b>(
     case: &'b oxc_ast::ast::SwitchCase<'a>,
 ) -> Vec<&'b Statement<'a>> {
@@ -748,13 +631,6 @@ pub(super) fn switch_case_statements<'a, 'b>(
     statements
 }
 
-/// Lower a `switch` whose cases all end in a jump (no fallthrough, default
-/// last) into the equivalent `if (disc === t1) {…}` chain — flat guards
-/// for cases whose bodies exit the function (`return`/`throw`/`continue`),
-/// mirroring what [`canonical_if_nodes`] does to hand-written chains, and
-/// a nested `if`/`else` tail for the remainder. Returns `None` — leaving
-/// the literal switch shape — whenever the rewrite wouldn't be
-/// behavior-preserving.
 pub(super) fn lower_switch_statement(
     switch_stmt: &SwitchStatement,
     cx: &ConversionContext,
@@ -765,12 +641,9 @@ pub(super) fn lower_switch_statement(
     }
     for (index, case) in cases.iter().enumerate() {
         let is_last = index == cases.len() - 1;
-        // A non-last default would reorder evaluation; bail out.
         if case.test.is_none() && !is_last {
             return None;
         }
-        // Empty consequents group several labels onto one body
-        // (fallthrough), and non-jump endings fall through too.
         if !is_last {
             let last_stmt = case.consequent.last()?;
             if !is_switch_jump_statement(last_stmt) {
@@ -810,9 +683,6 @@ pub(super) fn lower_switch_statement(
         Rc::new(if_node)
     };
 
-    // Whether a case body (after break-stripping) still always exits —
-    // those cases become flat guards; break-terminated ones must keep the
-    // else-chain so control flow past the switch stays represented.
     let case_flattens = |case: &oxc_ast::ast::SwitchCase| -> bool {
         switch_case_statements(case).last().is_some_and(|stmt| statement_always_terminates(stmt))
     };
@@ -823,8 +693,6 @@ pub(super) fn lower_switch_statement(
         let case = &cases[index];
         match &case.test {
             None => {
-                // Validated to be last: the default body continues after
-                // the guards, exactly like a hand-written chain's tail.
                 let statements = switch_case_statements(case);
                 let mut converted = Vec::new();
                 for stmt in statements {
@@ -839,10 +707,6 @@ pub(super) fn lower_switch_statement(
                 index += 1;
             }
             Some(_) => {
-                // A break-terminated case: this and every remaining case
-                // form one nested if/else chain (matching the shape the
-                // equivalent hand-written chain keeps, since its branches
-                // don't exit).
                 let mut else_node: Option<Rc<TreeNode>> = None;
                 for case in cases[index..].iter().rev() {
                     match &case.test {
@@ -851,8 +715,6 @@ pub(super) fn lower_switch_statement(
                         }
                         Some(test) => {
                             let if_node = guard_node(case, test, cx);
-                            // `guard_node` returns an if without an else;
-                            // graft the accumulated alternate on.
                             let mut if_inner = (*if_node).clone();
                             if let Some(alternate) = else_node.take() {
                                 if_inner.add_child(alternate);
@@ -871,19 +733,6 @@ pub(super) fn lower_switch_statement(
     Some(nodes)
 }
 
-/// Canonical conversion for `if` statements. Two normalizations compose
-/// here so every guard-style spelling of the same branch logic lands on
-/// one shape:
-///
-///   * negation swap — `if (!c) { A } else { B }` renders as
-///     `if (c) { B } else { A }`, and `if (a !== b) …` flips to the `===`
-///     form with swapped branches (exact complements; ordering operators
-///     are left alone because of NaN);
-///   * jump flattening — when one branch always exits (`return`/`throw`/
-///     `break`/`continue`), the other branch hoists out of the `else`:
-///     `if (c) { return x; } else { rest… }` ⇔
-///     `if (c) { return x; } rest…` ⇔ (via the ternary lowering)
-///     `return c ? x : …`.
 pub(super) fn canonical_if_nodes(
     if_stmt: &oxc_ast::ast::IfStatement,
     cx: &ConversionContext,
@@ -897,8 +746,6 @@ pub(super) fn canonical_if_nodes(
         }
     }
 
-    // Negation swap (only meaningful when there is an alternate to swap
-    // with): the test is shown on its positive form.
     let test = match alternate {
         Some(alt) => {
             let test = NormalizedTest::positive(&if_stmt.test, cx);
@@ -940,8 +787,6 @@ pub(super) fn canonical_if_nodes(
         }
     }
 
-    // No flattening possible: plain if/else, with `else { if … }` blocks
-    // unwrapped so they align with bare `else if` chains.
     let mut node = make_node("IfStatement", "IfStatement");
     if let Some(test_node) = render_positive(cx) {
         node.add_child(test_node);
@@ -966,9 +811,6 @@ pub(super) fn canonical_if_nodes(
                     node.add_child(single);
                 }
             } else {
-                // The nested chain flattened into several statements —
-                // hold them in a block, mirroring how the explicit
-                // `else { … }` spelling converts.
                 let mut block = make_node("BlockStatement", "BlockStatement");
                 for alt_node in alt_nodes {
                     block.add_child(alt_node);
@@ -982,9 +824,6 @@ pub(super) fn canonical_if_nodes(
     vec![Rc::new(node)]
 }
 
-/// `if (!x) { x = v; }` is `x ||= v;`, `if (x == null) { x = v; }` is
-/// `x ??= v;`, and `if (x) { x = v; }` is `x &&= v;` — for a target that
-/// reads the way it writes (see [`assignment_target_matches_expression`]).
 fn lower_guarded_assignment(
     test: &Expression,
     consequent: &Statement,
@@ -1026,10 +865,6 @@ fn lower_guarded_assignment(
     Some(Rc::new(statement))
 }
 
-/// Lower `const { a, b: renamed } = source;` (side-effect-free source,
-/// plain identifier bindings, no defaults/rest/nesting) into the
-/// per-property member-access declarations it is equivalent to:
-/// `const a = source.a; const renamed = source.b;`.
 pub(super) fn lower_destructuring_declaration(
     kind: VariableDeclarationKind,
     declarator: &VariableDeclarator,
@@ -1069,8 +904,6 @@ pub(super) fn lower_destructuring_declaration(
 
     let mut nodes = Vec::with_capacity(lowered.len());
     for (key, binding_label) in lowered {
-        // Each property is a declaration of its own: whether it is
-        // reassigned is a matter of that one binding.
         let kind_label = declaration_label(
             kind,
             cx.write_count(&binding_label) > 0,

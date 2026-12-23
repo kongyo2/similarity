@@ -1,12 +1,9 @@
-//! The signature of a function as the type the function has.
-
 use oxc_ast::ast::{
     ArrowFunctionExpression, FormalParameters, Function, TSThisParameter, TSTypeAnnotation,
     TSTypeParameterDeclaration,
 };
 use oxc_span::{GetSpan, Span};
 
-/// The parts of a signature, whether of a `function` or of an arrow.
 pub(crate) struct Signature<'t, 'a> {
     pub(crate) generics: Option<&'t TSTypeParameterDeclaration<'a>>,
     this: Option<&'t TSThisParameter<'a>>,
@@ -33,7 +30,6 @@ impl<'t, 'a> Signature<'t, 'a> {
         }
     }
 
-    /// Whether it says anything of types.
     pub(crate) fn is_typed(&self) -> bool {
         let parameters = &self.parameters;
         self.generics.is_some()
@@ -43,15 +39,6 @@ impl<'t, 'a> Signature<'t, 'a> {
             || parameters.rest.as_ref().is_some_and(|rest| rest.type_annotation.is_some())
     }
 
-    /// The function type, for [`crate::type_syntax::spell`] to read. An
-    /// optional or defaulted parameter admits `undefined`, and the rest
-    /// parameter keeps its `...`: it used to be dropped, so `log(...args:
-    /// unknown[])` and `log()` had the same signature. What the parameters
-    /// are called stays in the text, because `typeof` and type predicates
-    /// refer to them, and goes when the type is spelled.
-    ///
-    /// `text` gives the source at a span, and `undeclared` is what a function
-    /// returns that does not say.
     pub(crate) fn function_type(&self, undeclared: &str, text: impl Fn(Span) -> String) -> String {
         let type_text = |annotation: Option<&TSTypeAnnotation>, missing: &str| {
             annotation.map_or(missing.to_string(), |written| text(written.type_annotation.span()))

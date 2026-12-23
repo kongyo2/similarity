@@ -1,16 +1,6 @@
-//! One-to-one matching of two lists.
-
 use pathfinding::kuhn_munkres::kuhn_munkres;
 use pathfinding::matrix::Matrix;
 
-/// The pairs `(left, right)` of the one-to-one matching with the largest
-/// sum of weights, in order of the left index. Pairs of no weight are left
-/// out: they are not alike.
-///
-/// Taking the best partner for one element after the other gives it away to
-/// whichever comes first, even where another needs it more, so what a pair
-/// of declarations scores depended on the order of their members and on
-/// which of the two came first.
 pub(crate) fn best_assignment(
     left: usize,
     right: usize,
@@ -19,7 +9,6 @@ pub(crate) fn best_assignment(
     if left == 0 || right == 0 {
         return Vec::new();
     }
-    // The algorithm takes exact numbers, and no more rows than columns.
     #[allow(clippy::cast_possible_truncation)]
     let exact = |weight: f64| (weight * 1e9).round() as i64;
     let is_flipped = left > right;
@@ -58,10 +47,8 @@ mod tests {
 
     #[test]
     fn the_first_does_not_take_what_another_needs() {
-        // One after the other: 0.9 and nothing.
         assert_eq!(matched(&[&[0.9, 0.8], &[0.85, 0.0]]), [(0, 1), (1, 0)]);
         assert_eq!(matched(&[&[0.9, 0.2], &[0.8, 0.0]]), [(0, 1), (1, 0)]);
-        // Sharing is not worth more than the best pair is.
         assert_eq!(matched(&[&[0.9, 0.05], &[0.8, 0.0]]), [(0, 0)]);
     }
 

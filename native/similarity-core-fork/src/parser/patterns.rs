@@ -1,5 +1,3 @@
-//! Formal parameters and binding patterns.
-
 use oxc_ast::ast::{BindingPattern, FormalParameters};
 use std::rc::Rc;
 
@@ -7,23 +5,6 @@ use super::expressions::{expression_to_tree_node, member_label, property_key_to_
 use super::{leaf, make_node, stamp, ConversionContext};
 use crate::tree::TreeNode;
 
-/// The nodes of a parameter list: one `Parameter` per parameter, the rest
-/// parameter included.
-///
-/// Each binding sits under a `Parameter` node so its role is preserved
-/// even when the binding itself is a destructuring pattern. A default
-/// value is part of the parameter, and so is being the rest parameter.
-/// Both used to be dropped, which made `f(limit = 10)`,
-/// `f(limit = compute())` and `f(limit)` — or `f(...items)` and `f()` —
-/// the same signature.
-///
-/// The default is a second child of the `Parameter`, next to the binding
-/// rather than around it. Trees are aligned top-down: under a wrapper, a
-/// parameter that gains a default has its binding turned into the wrapper
-/// and both of the wrapper's children inserted — 2.9 edits for one
-/// literal — and two short constructors that differ in
-/// `message = "Unauthorized"` scored 0.19. Side by side, the difference is
-/// the value.
 pub(super) fn formal_parameters_to_tree_nodes(
     params: &FormalParameters,
     cx: &ConversionContext,

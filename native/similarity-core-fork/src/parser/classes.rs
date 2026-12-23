@@ -1,5 +1,3 @@
-//! Class bodies: methods, fields, static blocks, constructors.
-
 use oxc_ast::ast::{BindingPattern, ClassElement, Function, FunctionBody, PropertyKey};
 use oxc_span::GetSpan;
 use std::rc::Rc;
@@ -14,14 +12,6 @@ use super::statements::{
 use super::{leaf, make_node, stamp, ConversionContext};
 use crate::tree::TreeNode;
 
-/// Stringify a class member's `PropertyKey` into a label that's unique per
-/// distinct key. Identifier and private-identifier keys already produce a
-/// stable string form, but the original handler collapsed every other key
-/// (string literals like `"alpha"`, numeric literals, computed
-/// expressions) onto a single `"Method"` / `"Property"` placeholder so two
-/// runtime-distinct members ended up sharing a tree label. The richer
-/// labels below let APTED see those as a single-rename difference instead
-/// of a perfect match.
 pub(super) fn property_key_label(key: &PropertyKey) -> String {
     match key {
         PropertyKey::StaticIdentifier(ident) => ident.name.as_str().to_string(),
@@ -30,23 +20,10 @@ pub(super) fn property_key_label(key: &PropertyKey) -> String {
         PropertyKey::NumericLiteral(lit) => lit.value.to_string(),
         PropertyKey::BigIntLiteral(lit) => lit.value.as_str().to_string(),
         PropertyKey::TemplateLiteral(_) => "TemplateKey".to_string(),
-        // Computed keys fall through here. Use a generic label rather than
-        // recursing into the expression — the inner expression nodes are
-        // already part of the tree elsewhere, and labeling each computed
-        // key by its raw shape would interact badly with the wrapper-level
-        // normalization that uses `display_name`.
         _ => "ComputedKey".to_string(),
     }
 }
 
-/// Canonical constructor body. TypeScript parameter properties
-/// (`constructor(private readonly repo: Repo) {}`) are sugar for an
-/// explicit field assignment, so the body is converted with the
-/// `this.repo = repo;` statements the compiler emits — right after the
-/// top-level `super(…)` call when there is one, at the top otherwise. The
-/// shorthand and the explicit `constructor(repo: Repo) { this.repo =
-/// repo; }` spelling then produce identical trees, in the function
-/// comparator and in the class comparator's method fingerprints alike.
 pub(super) fn constructor_body_to_tree_node(
     function: &Function,
     body: &FunctionBody,
@@ -66,8 +43,6 @@ pub(super) fn constructor_body_to_tree_node(
         let BindingPattern::BindingIdentifier(ident) = &param.pattern else {
             continue;
         };
-        // `this.<name> = <name>;` — the same shape `statement_to_tree_node`
-        // builds for the hand-written assignment.
         let mut member = make_node(".", "StaticMemberExpression");
         member.add_child(leaf("ThisExpression", "ThisExpression"));
         member.add_child(leaf(ident.name.as_str(), "Identifier"));
@@ -78,17 +53,12 @@ pub(super) fn constructor_body_to_tree_node(
         stmt.add_child(Rc::new(assign));
         synthesized.push(Rc::new(stmt));
     }
-    // The compiler emits the assignments right after the constructor's
-    // top-level `super(…)` call, which (since TS 4.6) may be preceded by
-    // statements that do not touch `this`; a constructor without one gets
-    // them at the top.
     let insert_at =
         statements.iter().position(|stmt| node_is_super_call(stmt)).map_or(0, |index| index + 1);
     statements.splice(insert_at..insert_at, synthesized);
     Some(block_ending(statements, cx, Fallthrough::Return))
 }
 
-/// `super(…);` in statement position (already converted).
 pub(super) fn node_is_super_call(node: &TreeNode) -> bool {
     node.kind == "ExpressionStatement"
         && node.children.first().is_some_and(|expr| {
@@ -107,8 +77,6 @@ pub(super) fn class_element_to_tree_node(
 fn convert_class_element(element: &ClassElement, cx: &ConversionContext) -> Option<Rc<TreeNode>> {
     match element {
         ClassElement::MethodDefinition(method) => {
-            // Encode kind (constructor/get/set/method) + static into the
-            // label so disparate method shapes don't collapse.
             let kind_marker = match method.kind {
                 oxc_ast::ast::MethodDefinitionKind::Constructor => "Constructor",
                 oxc_ast::ast::MethodDefinitionKind::Method => "Method",
@@ -120,8 +88,6 @@ fn convert_class_element(element: &ClassElement, cx: &ConversionContext) -> Opti
             let label = format!("{}{}:{}", static_marker, kind_marker, key_label);
             let mut node = TreeNode::new(label, "MethodDefinition");
 
-            // Walk the function value structurally — parameters and body
-            // are part of the method's identity.
             for parameter in formal_parameters_to_tree_nodes(&method.value.params, cx) {
                 node.add_child(parameter);
             }

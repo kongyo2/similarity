@@ -1,6 +1,3 @@
-//! Type comparison: property-by-property similarity of two type shapes,
-//! and the pairwise scan.
-
 use std::collections::HashMap;
 
 use oxc_allocator::Allocator;
@@ -21,31 +18,17 @@ pub struct TypeComparisonResult {
 
 #[derive(Debug, Clone)]
 pub struct TypeComparisonOptions {
-    /// Weight of the structural (member-by-member) similarity.
     pub structural_weight: f64,
-    /// Weight of the naming similarity.
     pub naming_weight: f64,
-    /// Whether an `interface` may pair with a `type` alias.
     pub allow_cross_kind_comparison: bool,
 }
 
 impl Default for TypeComparisonOptions {
     fn default() -> Self {
-        Self {
-            // Structural evidence dominates: naming overlap is redundant
-            // with the exact-name matching phase and used to prop up
-            // coincidental matches (any shared property name guaranteed a
-            // 0.8+ naming term). 0.85/0.15 keeps full-rename skeleton
-            // matches above the default threshold while same-name/
-            // different-type lookalikes fall well below it.
-            structural_weight: 0.85,
-            naming_weight: 0.15,
-            allow_cross_kind_comparison: true,
-        }
+        Self { structural_weight: 0.85, naming_weight: 0.15, allow_cross_kind_comparison: true }
     }
 }
 
-/// Compare two type definitions and calculate their similarity.
 #[cfg(test)]
 #[must_use]
 pub fn compare_types(
@@ -58,10 +41,6 @@ pub fn compare_types(
     compare_normalized_types(&normalized1, &normalized2, options, &mut Similarities::new(&arena))
 }
 
-/// [`compare_types`] for types that are already normalized — a scan
-/// normalizes each type once, not once per pair it takes part in — with
-/// the similarities of annotations and property names taken from
-/// `similarities`.
 fn compare_normalized_types<'a>(
     normalized1: &'a NormalizedType,
     normalized2: &'a NormalizedType,
@@ -78,31 +57,11 @@ fn compare_normalized_types<'a>(
 
     let property_matches = find_property_matches(normalized1, normalized2, similarities);
 
-    // Calculate structural similarity. Heritage is part of the contract: an
-    // interface that `extends` a base carries every member of that base, so
-    // two declarations with identical own members but different (or
-    // one-sided) `extends` clauses are different shapes — the compiler's
-    // `NonNullExpression extends LeftHandSideExpressionBase` vs
-    // `VoidExpression extends UnaryExpressionBase` twins used to score as
-    // near-duplicates on their shared `expression` member alone.
     let heritage_factor = heritage_factor(normalized1, normalized2);
     let mut structural_similarity =
         calculate_structural_similarity(normalized1, normalized2, &property_matches)
             * heritage_factor;
 
-    // An alias whose body is a single atom — a primitive, a literal, a
-    // bare reference (`type GLsizei = number`, `type SchemaVersion = "1"`,
-    // `type Handler = EventHandler`) — has no structure of its own to
-    // duplicate: it exists to give the atom a name. Two such aliases with
-    // the same body are the same declaration only when they also name it
-    // the same way (the same alias copied into two files, `UserId` vs
-    // `UserID`); otherwise they are distinct nominal labels, and equal
-    // bodies used to report every pair of them — the DOM library's
-    // `GLint`/`GLsizei`/`GPUSize32` numbers and a contract file's version
-    // singletons by the hundreds. The structural evidence is the name
-    // agreement, cubed so that only near-identical names (similarity above
-    // ~0.91: the same name, a case variant) clear the default threshold
-    // while one-letter label variants (`GLint64` vs `GLuint64`) do not.
     if is_atomic_alias(normalized1) && is_atomic_alias(normalized2) {
         let name_similarity =
             calculate_property_similarity(&normalized1.original_name, &normalized2.original_name);
@@ -118,8 +77,6 @@ fn compare_normalized_types<'a>(
     TypeComparisonResult { similarity, structural_similarity, naming_similarity }
 }
 
-/// What two shapes with different `extends` clauses keep of their
-/// structural similarity.
 fn heritage_factor(normalized1: &NormalizedType, normalized2: &NormalizedType) -> f64 {
     if normalized1.extends == normalized2.extends {
         1.0
@@ -128,12 +85,10 @@ fn heritage_factor(normalized1: &NormalizedType, normalized2: &NormalizedType) -
     }
 }
 
-/// A type alias whose whole body is one nominal atom (see the call site).
 fn is_atomic_alias(normalized: &NormalizedType) -> bool {
     normalized.members.get("<type-body>").is_some_and(|body| body.traits.is_atom)
 }
 
-/// Calculate structural similarity between two normalized types.
 #[allow(clippy::cast_precision_loss)]
 fn calculate_structural_similarity(
     type1: &NormalizedType,
@@ -143,34 +98,18 @@ fn calculate_structural_similarity(
     let (total_props1, total_props2) = (type1.members.len(), type2.members.len());
 
     if total_props1 == 0 && total_props2 == 0 {
-        // Two property-less shapes carry no structural evidence at all —
-        // a flat 1.0 here would make every pair of empty marker types
-        // score ≥ structural_weight and flood the report. Require naming
-        // agreement to stand in for the missing structure: identically
-        // named empties (the interface ⇔ alias cross-kind case) still
-        // reach ~1.0, related names (EmptyA/EmptyB) stay above the
-        // default threshold, unrelated names fall well below it.
         let name_similarity =
             calculate_property_similarity(&type1.original_name, &type2.original_name);
         return 0.6 + 0.4 * name_similarity;
     }
 
     if total_props1 == 0 || total_props2 == 0 {
-        return 0.0; // One empty, one not
+        return 0.0;
     }
 
-    // The quality of the matches, over the members there are to match.
     let matched: f64 = matches.iter().map(|pair| pair.overall_similarity).sum();
     let mut structural = 2.0 * matched / (total_props1 + total_props2) as f64;
 
-    // Discriminant mismatch: a same-named member typed with a literal (or
-    // with members of the same enum) on both sides but with DIFFERENT
-    // values is the discriminated-union pattern — `kind:
-    // SyntaxKind.ForInStatement` vs `kind: SyntaxKind.ForOfStatement`.
-    // Such variants are disjoint types by construction however many other
-    // members they share (the compiler's AST interfaces share five), so
-    // the structural evidence is halved rather than diluted one member's
-    // worth.
     let discriminant_mismatch = matches.iter().any(|property_match| {
         let member1 = &type1.members[&property_match.prop1];
         let member2 = &type2.members[&property_match.prop2];
@@ -185,27 +124,19 @@ fn calculate_structural_similarity(
     structural
 }
 
-/// Calculate naming similarity between two normalized types.
 #[allow(clippy::cast_precision_loss)]
 fn calculate_naming_similarity(
     type1: &NormalizedType,
     type2: &NormalizedType,
     matches: &[PropertyMatch],
 ) -> f64 {
-    // Type-name similarity is always meaningful (and the only signal we have
-    // for property-less types like `type StatusA = "a" | "b"`).
     let type_name_similarity =
         calculate_property_similarity(&type1.original_name, &type2.original_name);
 
     if matches.is_empty() {
-        // Without property matches the only remaining naming signal is the
-        // type alias / interface name itself.
         return type_name_similarity;
     }
 
-    // The names the extractor gives what has none — the body of an alias, a
-    // call or an index signature — are the same in every type that has one.
-    // They agree as far as what they stand for does.
     let average_naming_similarity = matches
         .iter()
         .map(|pair| {
@@ -218,7 +149,6 @@ fn calculate_naming_similarity(
         .sum::<f64>()
         / matches.len() as f64;
 
-    // Weight property naming more heavily than type naming
     (average_naming_similarity * 0.8) + (type_name_similarity * 0.2)
 }
 
@@ -229,24 +159,18 @@ pub struct SimilarTypePair {
     pub result: TypeComparisonResult,
 }
 
-/// A type of the scan: its normalized shape, and its members numbered for
-/// the cheap comparison that comes before the real one.
 struct ScannedType<'a> {
     definition: &'a TypeDefinition,
     normalized: NormalizedType,
-    /// `(property name, annotation)` of every member, each numbered across
-    /// the scan, ordered by name.
     members: Vec<(u32, u32)>,
 }
 
-/// Numbers strings: equal strings get the same number.
 #[derive(Default)]
 struct Interner {
     numbers: HashMap<String, u32>,
 }
 
 impl Interner {
-    /// The number of `text`, and whether it is new.
     fn number(&mut self, text: &str) -> (u32, bool) {
         if let Some(&number) = self.numbers.get(text) {
             return (number, false);
@@ -257,17 +181,14 @@ impl Interner {
     }
 }
 
-/// The names and annotations of a scan, numbered.
 #[derive(Default)]
 struct MemberTable {
     names: Interner,
     annotations: Interner,
-    /// Per annotation, [`TypeTraits::is_atom`].
     atoms: Vec<bool>,
 }
 
 impl MemberTable {
-    /// `normalized` with its members numbered.
     fn scanned<'a>(
         &mut self,
         definition: &'a TypeDefinition,
@@ -289,8 +210,6 @@ impl MemberTable {
         ScannedType { definition, normalized, members }
     }
 
-    /// An upper bound on the similarity of two annotations: two different
-    /// atoms are unrelated.
     fn annotation_similarity_bound(&self, annotation1: u32, annotation2: u32) -> f64 {
         if annotation1 != annotation2
             && self.atoms[annotation1 as usize]
@@ -303,23 +222,8 @@ impl MemberTable {
     }
 }
 
-/// How far a bound on a similarity may fall short of the threshold before
-/// the pair is given up: the bound and the similarity add up the same
-/// terms in different orders.
 const BOUND_SLACK: f64 = 1e-9;
 
-/// An upper bound on the similarity of two types, from the names and
-/// annotations of their members alone.
-///
-/// The structural term is the summed quality of the matched members over
-/// the mean member count. A member matches by name at a quality of at most
-/// the similarity of the two annotations (see
-/// [`MemberTable::annotation_similarity_bound`]), or — renamed — a member
-/// with the very same annotation at no more than `0.95 × rename
-/// confidence`; the naming term is at most one. So two types that share
-/// few names and few annotations cannot be similar, whatever their
-/// annotations turn out to have in common — and finding that out is the
-/// expensive part.
 fn similarity_upper_bound(
     type1: &ScannedType,
     type2: &ScannedType,
@@ -329,16 +233,12 @@ fn similarity_upper_bound(
 ) -> f64 {
     let (count1, count2) = (type1.members.len(), type2.members.len());
     if count1 == 0 && count2 == 0 {
-        // Two empty shapes compare by their names alone.
         return f64::INFINITY;
     }
     if count1 == 0 || count2 == 0 {
-        // An empty shape and one with members have no structure in common.
         return options.naming_weight;
     }
 
-    // Members with a name both types have, and the annotations of the
-    // others.
     let (spare1, spare2) = spare;
     spare1.clear();
     spare2.clear();
@@ -365,8 +265,6 @@ fn similarity_upper_bound(
     spare1.extend(type1.members[i..].iter().map(|&(_, annotation)| annotation));
     spare2.extend(type2.members[j..].iter().map(|&(_, annotation)| annotation));
 
-    // Renamed members pair up one to one among equal annotations (see
-    // `find_property_matches`).
     #[allow(clippy::cast_precision_loss)]
     let rename_confidence = ((count1.min(count2) as f64 - 1.0) / 2.0).clamp(0.0, 1.0);
     let mut renamed = 0usize;
@@ -394,10 +292,6 @@ fn similarity_upper_bound(
     structural * options.structural_weight + options.naming_weight
 }
 
-/// Compare every pair of types and return those at or above `threshold`,
-/// most similar first. Types under a `// similarity-ignore` directive take
-/// no part, and two declarations of one name in one file (declaration
-/// merging) are not a pair.
 #[must_use]
 pub fn find_similar_types(
     types: &[TypeDefinition],
@@ -498,11 +392,7 @@ mod tests {
         let options = TypeComparisonOptions::default();
         let result = compare_types(&type1, &type2, &options);
 
-        // `name` and `fullName` share the exact same type, so the
-        // rename-tolerant phase pairs them — at a small discount, keeping
-        // the renamed pair strictly below a byte-identical pair.
         assert!(result.similarity > 0.5);
-        // The one exact match alone would be half the shape.
         assert!(result.structural_similarity > 0.5, "got {}", result.structural_similarity);
 
         let identical =
@@ -568,8 +458,6 @@ mod tests {
             result.similarity
         );
 
-        // Same-named empties (the interface ⇔ alias cross-kind case)
-        // still clear a high threshold.
         let type3 = create_test_type("Empty", vec![]);
         let type4 = create_test_type("Empty", vec![]);
         let same = compare_types(&type3, &type4, &options);
@@ -582,7 +470,6 @@ mod tests {
 
     #[test]
     fn heritage_is_part_of_the_contract() {
-        // XT-N14 shape: identical own members, one side extends a base.
         let options = TypeComparisonOptions::default();
         fn members(names: [&str; 3]) -> Vec<(&str, &str, bool)> {
             names.iter().map(|name| (*name, "string", false)).collect()
@@ -617,8 +504,6 @@ mod tests {
             kind: TypeKind::TypeAlias,
             ..create_test_type(name, vec![("<type-body>", body, false)])
         };
-        // Version singletons and primitive labels: equal bodies, distinct
-        // nominal aliases.
         for (left, right, body) in [
             ("SimilarCodeSchemaVersion", "MutationPlanSchemaVersion", "\"1\""),
             ("SimilarCodeSchemaVersion", "SimilarCodeReviewSchemaVersion", "\"1\""),
@@ -633,16 +518,12 @@ mod tests {
                 result.similarity
             );
         }
-        // The same alias declared twice (copied into two files), or a
-        // case variant of its name, is still one declaration.
         let copied =
             compare_types(&alias("UserId", "string"), &alias("UserId", "string"), &options);
         assert!(copied.similarity > 0.99, "got {}", copied.similarity);
         let variant =
             compare_types(&alias("UserId", "string"), &alias("UserID", "string"), &options);
         assert!(variant.similarity >= 0.8, "got {}", variant.similarity);
-        // Structured bodies are unaffected: literal unions and generic
-        // instantiations still pair under unrelated names (T-P05, T-P09).
         let union = "\"debug\" | \"error\" | \"info\" | \"warn\"";
         let levels = compare_types(&alias("LogLevel", union), &alias("Severity", union), &options);
         assert!(levels.similarity >= 0.8, "got {}", levels.similarity);
@@ -654,8 +535,6 @@ mod tests {
 
     #[test]
     fn single_quoted_atomic_aliases_need_name_agreement() {
-        // An alias body is its source text; `'1'` must still read as the
-        // literal atom `"1"` and take the name check.
         let options = TypeComparisonOptions::default();
         let code = r#"
 export type SchemaVersion = '1';
@@ -674,15 +553,12 @@ export type UserID = "user";
                 result.similarity
             );
         }
-        // The same alias in either quote style is still one declaration.
         let variant = compare_types(find("UserId"), find("UserID"), &options);
         assert!(variant.similarity >= 0.8, "got {}", variant.similarity);
     }
 
     #[test]
     fn discriminant_mismatch_halves_structural_evidence() {
-        // The compiler's `ForInStatement` / `ForOfStatement` interfaces:
-        // five shared members, one enum-member discriminant apart.
         let options = TypeComparisonOptions::default();
         let variant = |name: &str, kind: &str| {
             create_test_type(
@@ -712,7 +588,6 @@ export type UserID = "user";
             same.similarity
         );
 
-        // String-literal discriminants behave the same way.
         let click = create_test_type(
             "ClickEvt",
             vec![("kind", "\"click\"", false), ("x", "number", false), ("y", "number", false)],
@@ -749,23 +624,18 @@ export type UserID = "user";
 
     #[test]
     fn signature_only_interfaces_compare_by_their_signatures() {
-        // Call and construct signatures used to be dropped: all of these
-        // were empty shapes that compared on their names alone.
         let same = similarity_of(
             "interface Render { (content: string, head: Head): Response }
              interface Renderer { (body: string, head: Head): Response }",
         );
         assert!(same > 0.95, "{same}");
 
-        // An empty interface and one with a call signature under the same
-        // name used to be a 1.0 pair.
         let empty_and_callable = similarity_of(
             "interface ContextRenderer {}
              namespace Augmented { export interface ContextRenderer { (content: string): Response } }",
         );
         assert!(empty_and_callable < 0.5, "{empty_and_callable}");
 
-        // Calling is not constructing.
         let call_and_construct = similarity_of(
             "interface ErrorMap { (issue: Issue): Message }
              interface ErrorClass { new (issue: Issue): Message }",
@@ -781,8 +651,6 @@ export type UserID = "user";
 
     #[test]
     fn overloads_are_compared_one_by_one() {
-        // Only the last of several signatures of one name used to count:
-        // these two were identical on their shared `(): string`.
         let one_shared_overload = similarity_of(
             "interface Transition {
                  (strings: TemplateStringsArray, ...values: Variable[]): string
@@ -812,8 +680,6 @@ export type UserID = "user";
 
     #[test]
     fn numerically_keyed_members_take_part() {
-        // Members with numeric keys used to be dropped, so two generated
-        // response maps compared as two empty shapes.
         let different_payloads = similarity_of(
             "type UserListResponses = { 200: { result: { data: Array<User> } } };
              type UserCreateResponses = { 200: { result: { data: { name: string; id: string; createdAt: Date } } } };",
@@ -826,7 +692,6 @@ export type UserID = "user";
         assert!(same_payloads > 0.9, "{same_payloads}");
     }
 
-    /// Types of every kind the comparison treats specially.
     const SHAPES: &str = r#"
 export interface User { id: string; name: string; email: string; active: boolean }
 export interface Person { id: string; name: string; email: string; active: boolean }
@@ -926,7 +791,6 @@ export interface Wider {
                     }
                 }
             }
-            // Not a trivial bound: it is reached, and it rules pairs out.
             assert!(tight >= scanned.len() / 2, "{tight}");
             let ruled_out = scanned
                 .iter()
@@ -979,7 +843,6 @@ export interface Wider {
                 assert_eq!(scanned, expected, "threshold {threshold}");
             }
         }
-        // The fixtures do hold duplicates.
         assert!(find_similar_types(&types, 0.8, &TypeComparisonOptions::default()).len() > 8);
     }
 }

@@ -1,5 +1,3 @@
-//! Function comparison: the score of one pair, and the pairwise scan.
-
 use std::cell::OnceCell;
 use std::rc::Rc;
 
@@ -24,7 +22,6 @@ pub struct SimilarityResult {
     pub func1: FunctionDefinition,
     pub func2: FunctionDefinition,
     pub similarity: f64,
-    /// Lines a refactor could remove: the smaller function's line count.
     pub impact: u32,
 }
 
@@ -36,10 +33,6 @@ impl SimilarityResult {
     }
 }
 
-/// One canonical tree of a function, the same tree prepared for the
-/// distance and the edit script, and its behavioral atoms. Each of those is
-/// the same for every pair the function takes part in, so it is computed
-/// once — the atoms the first time a pair gets far enough to need them.
 struct View {
     tree: Rc<TreeNode>,
     script: ScriptTree,
@@ -52,12 +45,10 @@ impl View {
         Self { script, tree, atoms: OnceCell::new() }
     }
 
-    /// Number of nodes of the tree.
     fn size(&self) -> usize {
         self.script.prepared().len()
     }
 
-    /// The size the token cutoff is measured on: the nodes of the tree.
     fn token_count(&self) -> u32 {
         u32::try_from(self.size()).unwrap_or(u32::MAX)
     }
@@ -67,20 +58,14 @@ impl View {
     }
 }
 
-/// A function ready to be compared.
 struct ComparableFunction<'a> {
     func: &'a FunctionDefinition,
-    /// The canonical tree.
     view: View,
-    /// The function with the loops that fill an array left as loops, when
-    /// it has one (see [`crate::parser::CanonicalViews`]).
     with_loops: Option<View>,
     yields_promise: OnceCell<bool>,
 }
 
 impl<'a> ComparableFunction<'a> {
-    /// Parse `func` for comparison with the other functions prepared by
-    /// `symbols`.
     fn parse(
         filename: &str,
         func: &'a FunctionDefinition,
@@ -97,16 +82,10 @@ impl<'a> ComparableFunction<'a> {
         })
     }
 
-    /// The views the function is compared in: its canonical tree, and
-    /// the one that keeps its loops where it has one.
     fn views(&self) -> impl Iterator<Item = &View> {
         std::iter::once(&self.view).chain(&self.with_loops)
     }
 
-    /// Whether the function visibly hands its callers a promise without
-    /// being `async`: it declares `Promise<…>`/`PromiseLike<…>`, chains a
-    /// promise the canonicalizer lowered to `await`, or returns
-    /// `new Promise(…)` or a `Promise.*(…)` call.
     fn yields_promise(&self) -> bool {
         self.func.declares_promise_return
             || *self.yields_promise.get_or_init(|| {
@@ -115,7 +94,6 @@ impl<'a> ComparableFunction<'a> {
     }
 }
 
-/// The parameters of `func`, their types in the canonical spelling.
 pub(crate) fn spellings_of_parameters(
     func: &FunctionDefinition,
     source: &str,
@@ -131,11 +109,6 @@ pub(crate) fn spellings_of_parameters(
     parameters.collect()
 }
 
-/// The similarity of two functions, each parsed from its own source.
-///
-/// # Errors
-///
-/// Returns an error when either function cannot be parsed on its own.
 #[cfg(test)]
 pub fn compare_functions(
     func1: &FunctionDefinition,
@@ -150,12 +123,6 @@ pub fn compare_functions(
     Ok(score_pair(&left, &right, &mut symbols, options, 0.0))
 }
 
-/// The similarity of two functions prepared by `symbols`: that of their
-/// canonical trees, or — where one of them fills an array in a loop — that
-/// of the trees with such loops left as loops, when those are closer.
-/// Either function may keep its loops next to the other one's calls: one
-/// of two loops may be a call in the other function already, while its
-/// other loop is none in this one.
 fn score_pair(
     left: &ComparableFunction,
     right: &ComparableFunction,
@@ -163,8 +130,6 @@ fn score_pair(
     options: &TSEDOptions,
     threshold: f64,
 ) -> f64 {
-    // A view below the token cutoff is not compared: the cutoff holds for
-    // the trees that are scored, whichever view let the function in.
     let fits =
         |view: &&View| options.min_tokens.is_none_or(|minimum| view.token_count() >= minimum);
     let mut similarity = 0.0f64;
@@ -177,22 +142,15 @@ fn score_pair(
     similarity
 }
 
-/// From which score on a difference in behavior caps it. What the trees put
-/// below that is no twin of anything.
 const CAPPED_FROM: f64 = 0.6;
 
-/// Most that two functions score of which one does something in the place of
-/// something else the other does.
 const SUBSTITUTION_CAP: f64 = 0.75;
 
-/// [`SUBSTITUTION_CAP`] for a pair that differs in `atoms` behavior-carrying
-/// atoms, counted on both sides: the more they are, the lower.
 #[allow(clippy::cast_precision_loss)]
 fn substitution_cap(atoms: usize) -> f64 {
     (SUBSTITUTION_CAP - 0.03 * atoms.saturating_sub(2) as f64).max(0.55)
 }
 
-/// The similarity of one view of each of two functions.
 #[allow(clippy::cast_precision_loss)]
 fn score_views(
     left: &ComparableFunction,
@@ -205,21 +163,6 @@ fn score_views(
 ) -> f64 {
     let size1 = left_view.size() as f64;
     let size2 = right_view.size() as f64;
-    // Pre-filter by size ratio. The minimum edit distance is at least
-    // `|size1 - size2| * min(delete_cost, insert_cost)` (one tree has to
-    // consume the size gap via deletes or inserts at that per-op rate),
-    // so the base TSED is bounded above by
-    //   `1 - |size1 - size2| * min_op_cost / max_size`.
-    // When `delete_cost = insert_cost = 1.0` (the only configuration the
-    // WASM CLI ever sets and the documented default) this collapses to
-    // `size_ratio`, which gives us a clean `size_ratio < threshold` gate.
-    //
-    // Direct callers can override `costs` though, and with
-    // smaller per-op costs the bound is looser — pairs that the simple
-    // `size_ratio` formula would discard might still legitimately clear
-    // the threshold. Skip the prune entirely in that case rather than
-    // attempt a more elaborate bound; the threshold-aware cutoff below
-    // still keeps the worst case bounded.
     if threshold > 0.0 && size1 > 0.0 && size2 > 0.0 {
         let delete_cost = options.costs.delete_cost;
         let insert_cost = options.costs.insert_cost;
@@ -231,18 +174,10 @@ fn score_views(
         }
     }
 
-    // Every layer below only ever lowers the score: each is a factor of at
-    // most one or a cap. So a pair stays under the threshold when one of the
-    // caps is…
     let cap = behavior_cap(left, left_view, right, right_view);
     if threshold > CAPPED_FROM && cap < threshold {
         return 0.0;
     }
-    // …or when the trees are with all locals alike, which is as close as any
-    // naming of the locals can bring them; the distance can give up at
-    // exactly the threshold. (Where nodes come or go for free, two trees of
-    // different size may be at no distance, and score less for it than at a
-    // small one.)
     let (left_script, right_script) = (&left_view.script, &right_view.script);
     let bound = prepared_tsed_with_threshold(
         left_script.anonymous(),
@@ -256,15 +191,6 @@ fn score_views(
         return 0.0;
     }
 
-    // Numbered by position, the locals of two functions that declare the
-    // same ones line up. When they do not, they are named by what takes
-    // whose place: what is another local by its number alone — because one
-    // of the two copies declares one more before it — is the same local.
-    //
-    // Which of the two names what stands in the place of something else is
-    // not always the one that is closer: a parameter list in another order
-    // differs in every parameter, and in the one place that uses one of them
-    // when they go by their places.
     let score = |right_script: &ScriptTree, symbols: &SymbolTable| {
         score_scripts((left, left_script), (right, right_script), cap, symbols, options, threshold)
     };
@@ -279,7 +205,6 @@ fn score_views(
     };
     let named = right_script.in_the_names_of(left_script, &locals, symbols);
     let similarity = score(&named, symbols);
-    // (Two readings, unless every local has kept its number.)
     if are_numbered_alike && named.prepared() != right_script.prepared() {
         similarity.max(score(right_script, symbols))
     } else {
@@ -287,8 +212,6 @@ fn score_views(
     }
 }
 
-/// The similarity of two functions whose locals of one number are the same
-/// local. `cap` is the [`behavior_cap`] of the two.
 #[allow(clippy::cast_precision_loss)]
 fn score_scripts(
     (left, left_script): (&ComparableFunction, &ScriptTree),
@@ -313,15 +236,6 @@ fn score_scripts(
         }
     }
 
-    // The atoms are sets, and see a substitution only when a function loses
-    // the last use of a name to one it did not have. The edit script says
-    // what stands in the place of what: one of three calls of `read` that
-    // calls `peek` instead, the arguments of a call the other way round,
-    // `total` where `subtotal` was.
-    //
-    // One such place makes another function of ten lines and is a detail in
-    // two hundred, so the cap goes up as the part of the function that is
-    // replaced goes down: at one in a hundred it is 0.8.
     if similarity > SUBSTITUTION_CAP && similarity < 1.0 {
         let replaced = replacements(left_script, right_script, symbols, &options.costs);
         if replaced > 0 {
@@ -331,12 +245,6 @@ fn score_scripts(
         }
     }
 
-    // Statement-order factor: two bodies made of the same statements in a
-    // different order share all their atoms and most of their tree. When
-    // the reordered statements touch the same identifiers, order is
-    // behavior (`total += fee; total *= rate;` vs the reverse) and the
-    // pair gets a distinctness multiplier; independent statements (two
-    // unrelated `const`s swapped) reorder freely and stay untouched.
     if similarity >= 0.8 && reorders_dependent_statements(left_script, right_script) {
         similarity *= 0.85;
     }
@@ -344,18 +252,6 @@ fn score_scripts(
     similarity
 }
 
-/// The line-count size penalty for short functions, where it is enabled: a
-/// second, coarser guard on top of the node-count penalty of the tree
-/// similarity, to filter trivial lookalikes like `() => 0` vs `() => 1`.
-///
-/// The original formulation (`similarity *= avg_lines / 10.0` for functions
-/// under 10 lines) was far too aggressive for rename-only duplicates: a
-/// genuinely-duplicated 6-line helper with renamed identifiers would have
-/// its real ~0.91 TSED reduced to 0.55 purely because it happened to be
-/// short, hiding obvious duplication from the default 0.8 threshold. We
-/// still want to discount pairs where the similarity signal is thin AND the
-/// function is short, but we should not punish high-similarity matches on
-/// short functions just for being short.
 fn with_line_penalty(
     similarity: f64,
     left: &ComparableFunction,
@@ -366,54 +262,11 @@ fn with_line_penalty(
     if !options.size_penalty || avg_lines >= 10.0 {
         return similarity;
     }
-    // Confidence softener: scale the base short-function factor back toward
-    // 1.0 as the raw similarity approaches 1.0. At sim >= 0.92 (essentially
-    // identical bodies) we apply no further penalty; below 0.6 we apply the
-    // full original short-function discount. The previous curve still pulled
-    // identical 3-line functions down by ~30% because the confidence range
-    // bottomed out at similarity 0.6 — but identical bodies already register
-    // at the node-count layer's softened score (~0.85) so the avg_lines
-    // multiplier should let those through.
     let base_factor = (avg_lines / 10.0).max(0.1);
     let confidence = ((similarity - 0.6) / 0.32).clamp(0.0, 1.0);
     similarity * (base_factor + (1.0 - base_factor) * confidence)
 }
 
-/// Most that two functions score for what they do, whatever they call their
-/// locals and however alike they are otherwise. It applies to pairs above
-/// [`CAPPED_FROM`].
-///
-/// *Behavioral atoms.* Alpha-renaming makes true rename clones exactly
-/// equal, so a pair that is near-identical EXCEPT for a couple of
-/// behavior-carrying atoms — a different callee (`sendEmail` vs `sendSms`),
-/// a flipped operator (`*` vs `/`, `&&` vs `||`), a different builtin
-/// (`find` vs `findLast`), a for-of turned for-in — is precisely the "twins
-/// that do different things" false-positive shape. The direction of the
-/// difference matters:
-///
-///   * SUBSTITUTIONS (each side has atoms the other lacks) rewrite
-///     behavior and cap hard;
-///   * one-sided ADDITIONS (one function is the other plus extra work,
-///     e.g. an added logging line) are the classic copy-paste-and-extend
-///     duplicate and stay reportable;
-///   * any CONTROL-flow atom difference (loop kind, `break`, `continue`)
-///     caps hard even one-sided — an added `break` changes what the loop
-///     computes, unlike an added call.
-///
-/// Plain string/number/boolean literals are deliberately NOT atoms: twins
-/// differing only in data constants are parameterizable duplicates (the
-/// corpus's F-P02 precedent).
-///
-/// *Call contract.* An `async` function returns a promise and a generator
-/// returns an iterator, so a plain twin with the same body is a different
-/// contract for every caller (`getSymbol(): Promise<Symbol>` in an async API
-/// vs `getSymbol(): Symbol` in its sync sibling). The one equivalence is a
-/// sync function that chains the same promise — `return fetch(u).then((r)
-/// => …)` vs `const r = await fetch(u); …` — and the canonicalizer has
-/// already lowered that `.then` into the `await` the async twin spells, so
-/// an awaiting sync side is not a contract change. The marker used to be one
-/// relabelled node (or, for static methods and accessors, nothing at all),
-/// which identical bodies easily outweighed.
 fn behavior_cap(
     left: &ComparableFunction,
     left_view: &View,
@@ -438,10 +291,6 @@ fn behavior_cap(
     }
 }
 
-/// Whether the two functions expose different call contracts: generator vs
-/// plain, or `async` vs a sync function that cannot be shown to return a
-/// promise (see [`ComparableFunction::yields_promise`]); without any such
-/// evidence, nothing in the syntax says its callers get a promise.
 fn call_contract_differs(left: &ComparableFunction, right: &ComparableFunction) -> bool {
     if left.func.is_generator != right.func.is_generator {
         return true;
@@ -453,9 +302,6 @@ fn call_contract_differs(left: &ComparableFunction, right: &ComparableFunction) 
     !sync_side.yields_promise()
 }
 
-/// Whether `matches` holds for a node of the comparison fragment's own
-/// function — nodes inside nested functions belong to those functions,
-/// not to the fragment.
 fn fragment_has_own_node(tree: &TreeNode, matches: &dyn Fn(&TreeNode) -> bool) -> bool {
     fn walk(node: &TreeNode, inside_fragment: bool, matches: &dyn Fn(&TreeNode) -> bool) -> bool {
         if inside_fragment && matches(node) {
@@ -463,8 +309,6 @@ fn fragment_has_own_node(tree: &TreeNode, matches: &dyn Fn(&TreeNode) -> bool) -
         }
         node.children.iter().any(|child| {
             if is_function_like_node(child.kind) {
-                // The first function-like node is the fragment itself;
-                // any function inside it acts for its own sake.
                 !inside_fragment && walk(child, true, matches)
             } else {
                 walk(child, inside_fragment, matches)
@@ -474,16 +318,12 @@ fn fragment_has_own_node(tree: &TreeNode, matches: &dyn Fn(&TreeNode) -> bool) -
     walk(tree, false, matches)
 }
 
-/// Whether the fragment's own function body contains an `await` (or
-/// `for await`).
 fn fragment_awaits(tree: &TreeNode) -> bool {
     fragment_has_own_node(tree, &|node| {
         node.kind == "AwaitExpression" || node.label == "ForAwaitOfStatement"
     })
 }
 
-/// Whether one of the fragment's own `return`s yields `new Promise(…)` or
-/// a `Promise.resolve(…)`-style call.
 fn fragment_returns_promise(tree: &TreeNode) -> bool {
     fn is_promise_global(node: &TreeNode) -> bool {
         node.kind == "Identifier" && node.label == "Promise"
@@ -507,7 +347,6 @@ fn fragment_returns_promise(tree: &TreeNode) -> bool {
     fragment_has_own_node(tree, &|node| node.kind == "ReturnStatement" && returns_promise(node))
 }
 
-/// Pair-generation scope for [`find_similar_function_pairs`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PairScope {
     All,
@@ -516,8 +355,6 @@ pub enum PairScope {
 }
 
 impl PairScope {
-    /// Whether a pair of declarations from the same file (`true`) or from
-    /// two files (`false`) is in scope.
     #[must_use]
     pub fn includes(self, same_file: bool) -> bool {
         match self {
@@ -528,7 +365,6 @@ impl PairScope {
     }
 }
 
-/// One source file and the functions extracted from it.
 #[derive(Debug, Clone, Copy)]
 pub struct FunctionSource<'a> {
     pub path: &'a str,
@@ -536,8 +372,6 @@ pub struct FunctionSource<'a> {
     pub functions: &'a [FunctionDefinition],
 }
 
-/// A reported pair of functions, with the positions of their files in the
-/// scanned slice.
 #[derive(Debug, Clone)]
 pub struct SimilarFunctionPair {
     pub left_file: usize,
@@ -545,16 +379,6 @@ pub struct SimilarFunctionPair {
     pub result: SimilarityResult,
 }
 
-/// Similar-function scan across a set of files.
-///
-/// Every function is parsed for comparison exactly once, then a single
-/// O(N²) pairwise loop runs over the pairs in `scope`. Functions under a
-/// `similarity-ignore` directive, functions below the size gate
-/// (`min_tokens` when set, `min_lines` otherwise) and functions that do not
-/// parse on their own take no part.
-///
-/// Returns the pairs at or above `threshold`, ordered by impact
-/// (descending), then similarity (descending).
 #[must_use]
 pub fn find_similar_function_pairs(
     sources: &[FunctionSource],
@@ -574,8 +398,6 @@ pub fn find_similar_function_pairs(
             if func.has_ignore_directive {
                 continue;
             }
-            // The line gate needs no tree, so it runs before the parse —
-            // parsing dominates the cost of preparing a function.
             if options.min_tokens.is_none() && func.line_count() < options.min_lines {
                 continue;
             }
@@ -584,10 +406,6 @@ pub fn find_similar_function_pairs(
             else {
                 continue;
             };
-            // The token gate is measured on the trees that get compared,
-            // so the gate and the score agree: a function is in when one
-            // of its views is large enough, and only such views are
-            // scored (see `score_pair`).
             if let Some(min_tokens) = options.min_tokens {
                 if !function.views().any(|view| view.token_count() >= min_tokens) {
                     continue;
@@ -604,10 +422,6 @@ pub fn find_similar_function_pairs(
             if !scope.includes(same_file) {
                 continue;
             }
-            // Nested-function containment is only meaningful within one
-            // file — across files the span/line comparison is between
-            // unrelated coordinate spaces and used to spuriously drop
-            // pairs whose ranges happened to nest.
             if same_file && left.function.func.is_parent_child_relationship(right.function.func) {
                 continue;
             }
@@ -628,7 +442,6 @@ pub fn find_similar_function_pairs(
         }
     }
 
-    // Sort by impact (descending), then by similarity (descending).
     similar_pairs.sort_by(|a, b| {
         b.result
             .impact
@@ -639,13 +452,9 @@ pub fn find_similar_function_pairs(
     similar_pairs
 }
 
-/// A file that could not be analyzed, with the reason.
 #[cfg(test)]
 pub type SkippedFile = (String, String);
 
-/// [`find_similar_function_pairs`] over `(path, source text)` pairs: the
-/// functions are extracted first, and the files that cannot be analyzed
-/// are returned next to the pairs. Pairs carry their two file paths.
 #[cfg(test)]
 #[must_use]
 pub fn find_similar_functions_in_files(
@@ -683,11 +492,6 @@ pub fn find_similar_functions_in_files(
     (pairs, skipped)
 }
 
-/// Find similar functions within one file.
-///
-/// # Errors
-///
-/// Returns an error when the file cannot be analyzed.
 #[cfg(test)]
 pub fn find_similar_functions_in_file(
     filename: &str,
@@ -704,9 +508,6 @@ pub fn find_similar_functions_in_file(
     Ok(pairs.into_iter().map(|(_, result, _)| result).collect())
 }
 
-/// Find similar functions across files (cross-file pairs only; same-file
-/// pairs are the domain of [`find_similar_functions_in_file`]). Files that
-/// cannot be analyzed are skipped.
 #[cfg(test)]
 #[must_use]
 pub fn find_similar_functions_across_files(

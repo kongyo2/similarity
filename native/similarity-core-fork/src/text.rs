@@ -1,9 +1,5 @@
-//! String metrics shared by the name and type comparisons.
-
-/// Levenshtein distance between two strings, counted in characters.
 pub(crate) fn levenshtein_distance(left: &str, right: &str) -> usize {
     if left.is_ascii() && right.is_ascii() {
-        // One byte is one character.
         distance_between(left.as_bytes(), right.as_bytes())
     } else {
         let left: Vec<char> = left.chars().collect();
@@ -13,9 +9,6 @@ pub(crate) fn levenshtein_distance(left: &str, right: &str) -> usize {
 }
 
 fn distance_between<T: PartialEq>(mut left: &[T], mut right: &[T]) -> usize {
-    // What two sequences start and end with alike takes no edit: the
-    // names and annotations compared here often differ in a few
-    // characters in the middle.
     let prefix = left.iter().zip(right).take_while(|(a, b)| a == b).count();
     (left, right) = (&left[prefix..], &right[prefix..]);
     let suffix = left.iter().rev().zip(right.iter().rev()).take_while(|(a, b)| a == b).count();
@@ -24,9 +17,6 @@ fn distance_between<T: PartialEq>(mut left: &[T], mut right: &[T]) -> usize {
         return left.len();
     }
 
-    // One row of the edit matrix at a time: `row[j]` is the distance
-    // between the elements of `left` consumed so far and the first `j`
-    // elements of `right`.
     let mut row: Vec<usize> = (0..=right.len()).collect();
     for (i, left_element) in left.iter().enumerate() {
         let mut diagonal = row[0];
@@ -40,9 +30,6 @@ fn distance_between<T: PartialEq>(mut left: &[T], mut right: &[T]) -> usize {
     row[right.len()]
 }
 
-/// `1 − distance / length of the longer string`, in characters: 1.0 for
-/// equal strings (two empty ones included), 0.0 for strings with nothing
-/// in common.
 #[allow(clippy::cast_precision_loss)]
 pub(crate) fn levenshtein_similarity(left: &str, right: &str) -> f64 {
     let longest = left.chars().count().max(right.chars().count());
@@ -76,7 +63,6 @@ mod tests {
         assert_eq!(levenshtein_distance("aaaa", "aa"), 2);
         assert_eq!(levenshtein_distance("abab", "ab"), 2);
         assert_eq!(levenshtein_distance("注文の番号", "注文の名前"), 2);
-        // The overlap of a shared start and a shared end is counted once.
         assert_eq!(levenshtein_distance("aXa", "a"), 2);
         assert_eq!(levenshtein_distance("a", "aXa"), 2);
     }
@@ -109,7 +95,6 @@ mod tests {
                 .wrapping_add(1_442_695_040_888_963_407);
             ((state >> 33) as usize) % bound
         };
-        // Words over ASCII alone and over a mixed alphabet.
         for alphabet in ["abc", "abcé文"] {
             let alphabet: Vec<char> = alphabet.chars().collect();
             for _ in 0..400 {
@@ -128,8 +113,6 @@ mod tests {
 
     #[test]
     fn distance_and_similarity_count_characters_not_bytes() {
-        // Each of these names is one edit apart; in UTF-8 they are three
-        // bytes per character.
         assert_eq!(levenshtein_distance("注文", "注釈"), 1);
         assert!((levenshtein_similarity("注文", "注釈") - 0.5).abs() < 1e-12);
         assert!((levenshtein_similarity("naïve", "naive") - 0.8).abs() < 1e-12);
