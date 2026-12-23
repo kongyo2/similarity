@@ -29,11 +29,6 @@ export function collectActive(rows: Row[]): string[] {
 }
 `;
 
-/**
- * A conditional chain `arms` long. It has no bracket for the engine's
- * nesting check to count, and the parser recurses once per arm: a few
- * thousand arms exhaust the engine's stack before the file is parsed.
- */
 function conditionalChain(arms: number): string {
   const chain = Array.from({ length: arms }, (_, index) => `a === ${index} ? ${index} : `).join("");
   return `export function pick(a: number) {\n  return ${chain}0;\n}\n`;
@@ -65,7 +60,6 @@ describe("analyzeWithWasm", () => {
     expect(report.skippedFiles).toEqual([]);
     expect(report.stats).toEqual({ fileCount: 2, pairCount: 1 });
     expect(report.byMode.functions).toHaveLength(1);
-    // Files are compared in path order, whatever order they are listed in.
     expect(report.byMode.functions[0]?.left.filePath).toBe("/project/a.ts");
     expect(report.byMode.functions[0]?.details).toEqual({ impact: 9 });
   });
@@ -87,7 +81,6 @@ describe("analyzeWithWasm", () => {
 
     expect(() => analyzeWithWasm(baseInput)).toThrow("WASM module was not found");
     expect(() => analyzeWithWasm(baseInput)).toThrow("WASM module was not found");
-    // Both candidate locations, both times: a failed lookup is not cached.
     expect(existsSync).toHaveBeenCalledTimes(4);
 
     existsSync.mockImplementation(() => true);
@@ -106,7 +99,6 @@ describe("analyzeWithWasm", () => {
     const report = analyzeWithWasm({ ...baseInput, files });
 
     expect(report.analyzedFiles).toEqual(["/project/a.ts", "/project/b.ts"]);
-    // In the order of the input, with the file the engine skipped itself.
     expect(report.skippedFiles).toEqual([
       "/project/broken.ts",
       "/project/deep.ts",
@@ -119,7 +111,6 @@ describe("analyzeWithWasm", () => {
     expect(report.stats).toEqual({ fileCount: 2, pairCount: 1 });
     expect(report.byMode.functions).toHaveLength(1);
 
-    // The engine that went down was replaced: the next run is unaffected.
     const again = analyzeWithWasm({ ...baseInput, files: [files[0]!, files[3]!] });
     expect(again.skippedFiles).toEqual([]);
     expect(again.byMode.functions).toHaveLength(1);
@@ -151,9 +142,6 @@ describe("analyzeWithWasm", () => {
   });
 
   it("compares functions that hold very long lists", async () => {
-    // Two functions returning a table of 20,000 entries used to take the
-    // engine down: aligning the two lists entry by entry needs a matrix of
-    // 400 million cells.
     const table = (changed: number) =>
       `export function table${changed}() {\n  return [${Array.from(
         { length: 20_000 },
@@ -188,7 +176,6 @@ describe("analyzeWithWasm around a failing engine", () => {
     check_source?: (filePath: string, content: string) => string | undefined;
   }
 
-  /** The wrapper, loading `engine` in place of the WebAssembly module. */
   async function wrapperAround(engine: FakeEngine | (() => FakeEngine)) {
     let instances = 0;
     const load = () => {
@@ -222,7 +209,6 @@ describe("analyzeWithWasm around a failing engine", () => {
     content: `export const name = "${name}";\n`,
   }));
 
-  /** An engine that goes down on any input holding `deep.ts`. */
   function fragileEngine(crash: () => Error): FakeEngine {
     return {
       analyze_project: (inputJson) => {
@@ -301,8 +287,6 @@ describe("analyzeWithWasm around a failing engine", () => {
         { filePath: "/project/deep.ts", message: "skipped: code is nested too deeply to parse" },
       ]);
       expect(report.stats).toEqual({ fileCount: 2, pairCount: 0 });
-      // One instance went down with the analysis, one with the check of
-      // `deep.ts`; the third finished the job.
       expect(instances()).toBe(3);
       vi.resetModules();
     }
@@ -355,7 +339,6 @@ describe("analyzeWithWasm around a failing engine", () => {
     expect(refusal.instances()).toBe(1);
     vi.resetModules();
 
-    // An error while looking for the file is not swallowed either.
     const { analyzeWithWasm } = await wrapperAround(() => ({
       analyze_project: () => {
         throw new RangeError("Maximum call stack size exceeded");
@@ -367,7 +350,6 @@ describe("analyzeWithWasm around a failing engine", () => {
     expect(() => analyzeWithWasm({ ...baseInput, files })).toThrow("content must be a string");
     vi.resetModules();
 
-    // And neither is a refusal of the analysis without the file.
     let calls = 0;
     const retried = await wrapperAround(() => ({
       ...fragileEngine(() => new RangeError("Maximum call stack size exceeded")),

@@ -1,41 +1,6 @@
-/**
- * Corpus for the behavior-preserving rewrites that the literature on clone
- * detector robustness catalogues, and that lint rules apply one at a time.
- *
- * The 51 operators of SCT (Xu et al. 2026, "Characterizing Robustness in
- * Semantic Code Clone Detection"), the 15 of CloneGen (Zhang et al. 2023)
- * and the fixes of `no-else-return`, `prefer-const`, `one-var`,
- * `no-unneeded-ternary`, `prefer-includes`, `logical-assignment-operators`,
- * `explicit-length-check`, `prefer-arrow-callback`,
- * `prefer-function-type` and their kin each turn a function into one a
- * reviewer calls the same code. Every operator that applies to TypeScript
- * was written out as a pair and run through the engine; the families it
- * scored as different code are here, each with the lookalike that changes
- * behavior and must stay apart: a guard clause against the nested
- * conditional, but not against a condition that is not the last
- * statement; `forEach` with a `return` against `for…of` with `continue`,
- * but not against `for…of` with `return`.
- *
- * Three pairs are lifted from the codebases the release was checked on:
- * the two percent-decoders of nest (XF-P72), the type guard redux-toolkit
- * declares three times (XT-P31), and typeorm's per-driver lookups that
- * differ in the column they read (XF-P84).
- *
- * The last function cases are the reverse check: a rewrite the engine
- * canonicalizes must not cost it the copy next door. A loop that fills an
- * array is a `.map` call to the engine; its copy with one more statement
- * in the loop is not, and the two used to share nothing (XF-P89, XF-P90).
- *
- * Evaluated with the CLI defaults from the README invocation
- * (threshold 0.8, minLines 3) in the mode each case targets.
- */
-
 import type { BenchCase } from "../cases.js";
 
 export const rewriteCatalogueCases: BenchCase[] = [
-  // -------------------------------------------------------------------
-  // functions — guard clauses, nested conditionals, early exits
-  // -------------------------------------------------------------------
   {
     id: "XF-P62",
     mode: "functions",
@@ -257,9 +222,6 @@ export function flushQueueIfEnabled(queue: string[], out: string[], trace: (m: s
     expectPairs: [["flushQueue", "flushQueueIfEnabled"]],
   },
 
-  // -------------------------------------------------------------------
-  // functions — booleans spelled as branches
-  // -------------------------------------------------------------------
   {
     id: "XF-P67",
     mode: "functions",
@@ -326,9 +288,6 @@ export function nicknameOf(profile: { nick?: string; name: string }, log: (m: st
     forbidPairs: [["hasNickname", "nicknameOf"]],
   },
 
-  // -------------------------------------------------------------------
-  // functions — declarations
-  // -------------------------------------------------------------------
   {
     id: "XF-P69",
     mode: "functions",
@@ -408,9 +367,6 @@ export function logThenNextTicket(next: () => number, log: (m: string) => void, 
     forbidPairs: [["nextTicketLogged", "logThenNextTicket"]],
   },
 
-  // -------------------------------------------------------------------
-  // functions — statements that are an `if` in disguise
-  // -------------------------------------------------------------------
   {
     id: "XF-P71",
     mode: "functions",
@@ -490,9 +446,6 @@ export function fillWhenUnset(state: { owner: string | null; count: number }, fa
     forbidPairs: [["keepWhenSet", "fillWhenUnset"]],
   },
 
-  // -------------------------------------------------------------------
-  // functions — loops
-  // -------------------------------------------------------------------
   {
     id: "XF-P74",
     mode: "functions",
@@ -651,9 +604,6 @@ export function readWhilePresent(reader: { next(): string | null }, sink: string
     forbidPairs: [["readAtLeastOnce", "readWhilePresent"]],
   },
 
-  // -------------------------------------------------------------------
-  // functions — tests that ask one question two ways
-  // -------------------------------------------------------------------
   {
     id: "XF-P77",
     mode: "functions",
@@ -900,9 +850,6 @@ export function remainingUnits(start: number, end: number, scale: number): numbe
     forbidPairs: [["elapsedUnits", "remainingUnits"]],
   },
 
-  // -------------------------------------------------------------------
-  // functions — builtins and callbacks with two spellings
-  // -------------------------------------------------------------------
   {
     id: "XF-P80",
     mode: "functions",
@@ -956,9 +903,6 @@ export function grownUpNames(people: { name: string; age: number }[]): string[] 
     expectPairs: [["adultNames", "grownUpNames"]],
   },
 
-  // -------------------------------------------------------------------
-  // functions — one result, returned at the end or where it is known
-  // -------------------------------------------------------------------
   {
     id: "XF-P82",
     mode: "functions",
@@ -1046,9 +990,6 @@ export function tokenOrLazy(issue: () => string, session: { token?: string }, lo
     forbidPairs: [["tokenOrFresh", "tokenOrLazy"]],
   },
 
-  // -------------------------------------------------------------------
-  // functions — cases and branches without an order
-  // -------------------------------------------------------------------
   {
     id: "XF-P85",
     mode: "functions",
@@ -1176,9 +1117,6 @@ export function grantOrPenalize(account: { active: boolean; roles: string[] }, l
     forbidPairs: [["grantAdmin", "grantOrPenalize"]],
   },
 
-  // -------------------------------------------------------------------
-  // functions — names that are data
-  // -------------------------------------------------------------------
   {
     id: "XF-P84",
     mode: "functions",
@@ -1234,9 +1172,6 @@ export function bearerHeaders(jwt: string | undefined, accepts: string) {
     expectPairs: [["authHeaders", "bearerHeaders"]],
   },
 
-  // -------------------------------------------------------------------
-  // functions — loops over an array, and the copy that does a little more
-  // -------------------------------------------------------------------
   {
     id: "XF-P88",
     mode: "functions",
@@ -1410,9 +1345,6 @@ export function toLedgerRowsUntilVoid(entries: Order[], factor: number, max: num
     forbidPairs: [["toLedgerRows", "toLedgerRowsUntilVoid"]],
   },
 
-  // -------------------------------------------------------------------
-  // types — one type, declared as an alias or as an interface
-  // -------------------------------------------------------------------
   {
     id: "XT-P31",
     mode: "types",

@@ -27,10 +27,6 @@ import { errorMessage } from "./utils/errors.js";
 import { collectTypeScriptFiles } from "./utils/files.js";
 import { normalizeExtensions } from "./utils/path.js";
 
-/**
- * The modes to run: the requested ones without repeats — a mode listed
- * twice would be reported twice — or all of them when none is requested.
- */
 export function resolveModes(modes: readonly string[] | undefined): AnalyzerMode[] {
   if (!modes || modes.length === 0) {
     return [...DEFAULT_MODES];
@@ -53,7 +49,6 @@ function resolveTypeFilter(typesOnly: string | undefined): TypeFilter {
   return typesOnly as TypeFilter;
 }
 
-/** {@link AnalyzeProjectOptions} with every default filled in. */
 export interface ResolvedAnalyzeOptions {
   cwd: string;
   paths: string[];
@@ -140,15 +135,9 @@ export function resolveAnalyzeOptions(input: AnalyzeProjectOptions): ResolvedAna
     sizePenalty: !input.noSizePenalty,
     sameFileOnly: Boolean(input.sameFileOnly),
     crossFileOnly: Boolean(input.crossFileOnly),
-    // A list that names no extension — empty, or nothing but "" and "." —
-    // means "unspecified" instead of silently matching no file.
     extensions: extensions.length > 0 ? extensions : [...DEFAULT_EXTENSIONS],
     exclude: input.exclude ?? [],
     typesOnly: resolveTypeFilter(input.typesOnly),
-    // Default to cross-kind comparison so an `interface User` and a
-    // structurally identical `type User = {...}` show up as a refactoring
-    // candidate. Pass `false` explicitly when the caller wants to restrict
-    // results to same-kind pairs only.
     allowCrossKind: input.allowCrossKind ?? true,
     includeTypeLiterals: Boolean(input.includeTypeLiterals),
     overlapMinWindow,
@@ -172,7 +161,6 @@ async function loadFiles(
       }),
     ),
   );
-  // In the order of `filePaths`, whatever order the reads finished in.
   return {
     files: loaded.filter((entry): entry is LoadedFile => "content" in entry),
     unreadable: loaded.filter((entry): entry is AnalyzerWarning => "message" in entry),
@@ -211,9 +199,6 @@ export async function analyzeProject(input: AnalyzeProjectOptions): Promise<Anal
   const clusters = buildClusters(engineReport.byMode);
   return {
     ...engineReport,
-    // Everything that was found or named and not analyzed: files the
-    // engine could not parse, files that could not be read, and files an
-    // ignore rule or the extension filter left out.
     skippedFiles: [
       ...engineReport.skippedFiles,
       ...unreadable.flatMap((warning) => warning.filePath ?? []),

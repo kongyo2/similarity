@@ -7,7 +7,6 @@ import { isCliEntrypoint, runCli } from "../src/cli.js";
 import type { AnalyzeReport } from "../src/index.js";
 import { withTempProject, writeTree } from "./helpers.js";
 
-/** Two files, each with one object type of the same shape. */
 async function createCliFixture(projectDir: string) {
   await writeTree(projectDir, {
     "src/a.ts": "\nexport type User = {\n  id: string;\n  name: string;\n};\n",
@@ -37,9 +36,7 @@ const ESCAPE = "\u001b";
 
 interface CliRun {
   exitCode: number;
-  /** What went to standard output, one entry per write. */
   logs: string[];
-  /** What went to standard error, one entry per write. */
   errors: string[];
 }
 
@@ -53,13 +50,11 @@ async function run(args: string[], cli: typeof runCli = runCli): Promise<CliRun>
   return { exitCode, logs, errors };
 }
 
-/** The JSON report a run printed as its only output. */
 function jsonReport(result: CliRun): AnalyzeReport {
   expect(result.logs).toHaveLength(1);
   return JSON.parse(result.logs[0] as string) as AnalyzeReport;
 }
 
-/** A run that must fail before it analyzes anything, with its message. */
 async function rejected(args: string[]): Promise<string> {
   const result = await run(args);
   expect(result.exitCode, args.join(" ")).toBe(1);
@@ -127,7 +122,6 @@ describe("runCli", () => {
     expect(result.errors).toHaveLength(0);
     const usage = result.logs.join("\n");
     expect(usage).toContain("Usage: similarity-ts");
-    // Every option the README documents is offered.
     for (const flag of [
       "--modes",
       "--threshold",
@@ -213,8 +207,6 @@ describe("runCli", () => {
   it("falls back to default extensions when --extensions names none", async () => {
     await withTempProject(async (projectDir) => {
       await createCliFixture(projectDir);
-      // Empty, or nothing but separators and dots: a lone "." used to be
-      // taken for an extension, which matched no file.
       for (const extensions of ["", ".", " , ."]) {
         const result = await run([
           path.join(projectDir, "src"),
@@ -274,8 +266,6 @@ describe("runCli", () => {
         ["--overlap-min-window", "30", "--overlap-max-window", "5"],
         "overlap-min-window must be less than or equal to overlap-max-window",
       ],
-      // A window of a million nodes is a size for every one of which
-      // every function is walked.
       [
         ["--overlap-max-window", "1000000"],
         "overlap-max-window must be less than or equal to 1000",
@@ -305,7 +295,6 @@ describe("runCli", () => {
   it("writes the rendered report to an output file", async () => {
     await withTempProject(async (projectDir) => {
       await createCliFixture(projectDir);
-      // The directory does not exist yet.
       const outputPath = path.join(projectDir, "reports", "nested", "report.json");
       const result = await run([
         path.join(projectDir, "src"),
@@ -380,9 +369,6 @@ describe("runCli", () => {
       const broken = path.join(projectDir, "src", "broken.ts");
       const result = await run([path.join(projectDir, "src"), "--format", "json"]);
 
-      // Without --fail-on-warnings the run is still successful because at
-      // least one file was analyzed, but parse warnings must still surface
-      // on stderr for visibility — and say which file they are about.
       expect(result.exitCode).toBe(0);
       expect(result.errors).toHaveLength(1);
       expect(result.errors[0]).toMatch(/broken\.ts: skipped: Parse errors: /);
@@ -433,9 +419,6 @@ describe("runCli", () => {
       });
       const result = await run([path.join(projectDir, "app", "ignored.ts"), "--format", "json"]);
 
-      // Explicitly invoked file matches the local .gitignore and must be
-      // skipped rather than analyzed; the run is otherwise warning-free so
-      // the exit code stays 0 (mirroring "pointed at an empty directory").
       expect(result.exitCode).toBe(0);
       expect(result.errors).toHaveLength(0);
       const report = jsonReport(result);
@@ -447,9 +430,6 @@ describe("runCli", () => {
 
   it("accepts --no-size-penalty without affecting other flag parsing", async () => {
     await withTempProject(async (projectDir) => {
-      // Regression: previously the `--no-size-penalty` option had a
-      // `false` default registered on Commander, which suppressed the
-      // negation behavior and silently ignored the flag.
       await createCliFixture(projectDir);
       const result = await run([
         path.join(projectDir, "src"),
@@ -468,10 +448,6 @@ describe("runCli", () => {
 
   it("walks ancestor .gitignore files above the scan target", async () => {
     await withTempProject(async (projectDir) => {
-      // Simulate running `similarity-ts /abs/path/to/repo/app/src` from
-      // outside the project. The `.git` marker in `app/` lets the walker
-      // identify the enclosing repository root so that `app/.gitignore`
-      // applies to files discovered under `app/src`.
       await writeTree(projectDir, {
         "app/.git/HEAD": "ref: refs/heads/main\n",
         "app/.gitignore": "src/ignored.ts\n",
@@ -549,7 +525,6 @@ export function tinyB(): number {
 
       expect((await run([...base, "--fail-on-duplicates"])).exitCode).toBe(1);
       expect((await run(base)).exitCode).toBe(0);
-      // Nothing reported: nothing to fail on.
       expect((await run([...base, "--fail-on-duplicates", "--min-tokens", "500"])).exitCode).toBe(0);
     });
   });
@@ -575,7 +550,6 @@ export type Purse = { id: string; owner: string; balance: number };
       expect(await typePairs(["--no-allow-cross-kind"])).toEqual(["Purse+Wallet"]);
       expect(await typePairs(["--types-only", "type"])).toEqual(["Purse+Wallet"]);
       expect(await typePairs(["--types-only", "interface"])).toEqual([]);
-      // The deprecated positive flag is still accepted.
       expect(await typePairs(["--allow-cross-kind"])).toHaveLength(3);
     });
   });
@@ -587,7 +561,6 @@ describe("runCli colors", () => {
     vi.resetModules();
   });
 
-  /** `runCli` as it behaves when the standard output is a color terminal. */
   async function runCliOnColorTerminal(): Promise<typeof runCli> {
     vi.resetModules();
     vi.doMock("chalk", async () => {
@@ -607,8 +580,6 @@ describe("runCli colors", () => {
       expect(onTerminal.exitCode).toBe(0);
       expect(onTerminal.logs[0]).toContain(`${ESCAPE}[1mAnalyzing code similarity...`);
 
-      // A report written to a file used to carry the escape codes of the
-      // terminal the command was typed in.
       const outputPath = path.join(projectDir, "report.txt");
       const toFile = await run([...args, "--output", outputPath], cli);
       expect(toFile.exitCode).toBe(0);
@@ -617,7 +588,6 @@ describe("runCli colors", () => {
       expect(written).toContain("alphaSum");
       expect(written).not.toContain(ESCAPE);
 
-      // JSON is data whatever it is printed on.
       const json = await run([...args, "--format", "json"], cli);
       expect(json.logs[0]).not.toContain(ESCAPE);
     });
@@ -626,7 +596,6 @@ describe("runCli colors", () => {
   it("prints plain text when the output is not a terminal", async () => {
     await withTempProject(async (projectDir) => {
       await writeTree(projectDir, { "a.ts": SUM_TWINS });
-      // Under the test runner the standard output is a pipe.
       const result = await run([projectDir, "--modes", "functions"]);
       expect(result.exitCode).toBe(0);
       expect(result.logs[0]).toContain("alphaSum");

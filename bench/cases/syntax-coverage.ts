@@ -1,27 +1,6 @@
-/**
- * Corpus for the syntax the engine used to drop or flatten: JSX, call and
- * construct signatures, overloads, accessors, members keyed by a number or
- * a symbol, rest and default parameters, function-typed parameters,
- * destructuring assignments, and classes written as expressions.
- *
- * Each of these was invisible to the comparison in some way, and
- * invisible in both declarations of a pair: two components rendering
- * unrelated markup were the same tree, two interfaces that are all
- * signature were two empty shapes, an overloaded member was its last
- * signature, the left side of `({ x, y } = point)` was one leaf, a class
- * bound to a `const` was no class. The positives pin the other side — the
- * same declarations still pair up now that the syntax counts.
- *
- * Evaluated with the CLI defaults from the README invocation
- * (threshold 0.8, minLines 3) in the mode each case targets.
- */
-
 import type { BenchCase } from "../cases.js";
 
 export const syntaxCoverageCases: BenchCase[] = [
-  // -------------------------------------------------------------------
-  // functions — JSX is structure, not one opaque leaf
-  // -------------------------------------------------------------------
   {
     id: "XF-N47",
     mode: "functions",
@@ -224,9 +203,6 @@ export function Banner(props: NoticeProps) {
     },
     expectPairs: [["Notice", "Banner"]],
   },
-  // -------------------------------------------------------------------
-  // functions — directives and rest parameters are part of a function
-  // -------------------------------------------------------------------
   {
     id: "XF-P58",
     mode: "functions",
@@ -277,9 +253,6 @@ export function resolveUrl(root: string, ...parts: string[]): string {
     },
     expectPairs: [["joinPath", "resolveUrl"]],
   },
-  // -------------------------------------------------------------------
-  // functions — a destructuring assignment says what goes where
-  // -------------------------------------------------------------------
   {
     id: "XF-N51",
     mode: "functions",
@@ -338,9 +311,6 @@ export function sortEnds(span: Range): Range {
     expectPairs: [["orderBounds", "sortEnds"]],
   },
 
-  // -------------------------------------------------------------------
-  // functions — a class expression bound to a name has methods too
-  // -------------------------------------------------------------------
   {
     id: "XF-P60",
     mode: "functions",
@@ -379,9 +349,6 @@ export class TokenCache {
     expectPairs: [["SessionCache.lookup", "TokenCache.find"]],
   },
 
-  // -------------------------------------------------------------------
-  // types — call and construct signatures are members
-  // -------------------------------------------------------------------
   {
     id: "XT-N26",
     mode: "types",
@@ -472,9 +439,6 @@ export interface Middleware {
     },
     expectPairs: [["RequestHandler", "Middleware"]],
   },
-  // -------------------------------------------------------------------
-  // types — members keyed by a number or a symbol
-  // -------------------------------------------------------------------
   {
     id: "XT-N30",
     mode: "types",
@@ -536,9 +500,6 @@ export interface Stream {
     },
     forbidPairs: [["Sequence", "Stream"]],
   },
-  // -------------------------------------------------------------------
-  // types — overloads, accessors, parameter lists
-  // -------------------------------------------------------------------
   {
     id: "XT-N32",
     mode: "types",
@@ -652,9 +613,6 @@ export interface Planner {
     expectPairs: [["Scheduler", "Planner"]],
   },
 
-  // -------------------------------------------------------------------
-  // classes — method bodies that hold JSX
-  // -------------------------------------------------------------------
   {
     id: "XC-N16",
     mode: "classes",
@@ -736,9 +694,6 @@ export class TeamMenu extends Component<MenuProps> {
     },
     expectPairs: [["UserMenu", "TeamMenu"]],
   },
-  // -------------------------------------------------------------------
-  // classes — a class expression bound to a name is a class
-  // -------------------------------------------------------------------
   {
     id: "XC-P20",
     mode: "classes",

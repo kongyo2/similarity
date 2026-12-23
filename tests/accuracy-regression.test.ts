@@ -9,7 +9,6 @@ function hasPair(pairs: SimilarityPair[], leftName: string, rightName: string): 
   return similarityOf(pairs, leftName, rightName) !== undefined;
 }
 
-/** The similarity the report gives a pair of symbols, if it lists the pair. */
 function similarityOf(
   pairs: SimilarityPair[],
   leftName: string,
@@ -75,11 +74,6 @@ export function computeTotal(values: number[]): number {
   });
 
   it("separates rename twins from operator twins at a high threshold", async () => {
-    // `add`/`sum` differ only in local names — with alpha-renaming they
-    // are exactly equal trees and stay visible even at threshold 0.95
-    // (they ARE the same function). `add`/`subtract` share every token
-    // except the operator, which is the behavioral difference the
-    // atom cap exists to keep out of the report.
     await withTempProject(async (projectDir) => {
       await writeSource(
         projectDir,
@@ -182,9 +176,6 @@ export function aggregateAmount(items: number[]): number {
 
       expect(report.stats.fileCount).toBe(1);
       expect(report.analyzedFiles[0]?.endsWith("src/app.ts")).toBe(true);
-      // The directory is never entered, so what it holds is not listed
-      // either: a real `node_modules` would add tens of thousands of
-      // entries to the report.
       expect(report.skippedFiles).toEqual([]);
     });
   });
@@ -262,10 +253,6 @@ export interface Person {
   });
 
   it("matches an interface to an equivalent type alias by default and can be opted out", async () => {
-    // Cross-kind comparison is on by default so a refactoring run flags
-    // an `interface User { ... }` and an equivalent `type User = { ... }`
-    // automatically; pass `allowCrossKind: false` to restrict the report
-    // to same-kind pairs only.
     await withTempProject(async (projectDir) => {
       await writeSource(
         projectDir,
@@ -301,11 +288,6 @@ export type TUser = {
   });
 
   it("separates full skeleton twins from contract-changing lookalikes", async () => {
-    // Response and ApiResult are the same wrapper with every member
-    // renamed — the exact shape the rename-tolerant matcher exists to
-    // surface. ServerResponse changes the CONTRACT (`error?` is optional
-    // where the others require `message`/`description`), so those pairs
-    // must stay out of the report.
     await withTempProject(async (projectDir) => {
       await writeSource(
         projectDir,
@@ -430,7 +412,6 @@ export class IgnoredCache {
 
       expect(hasPair(report.byMode.functions, "calculateTotal", "computeTotal")).toBe(false);
       expect(hasPair(report.byMode.types, "User", "IgnoredUser")).toBe(false);
-      // Class mode recorded the directive but never consulted it.
       expect(hasPair(report.byMode.classes, "ActiveCache", "IgnoredCache")).toBe(false);
     });
   });
@@ -801,12 +782,6 @@ export class CustomerRepository {
   });
 
   it("scores property-less type aliases with identical bodies as duplicates", async () => {
-    // Regression: two type aliases like `type X = "a" | "b" | "c"` used to
-    // collapse onto a flat 0.6 similarity score regardless of how close their
-    // bodies were, because the type-alias extractor produced an empty
-    // property list for non-object bodies. The synthetic `<type-body>`
-    // property added during extraction now lets the comparator distinguish
-    // identical-body aliases from merely-named-similarly ones.
     await withTempProject(async (projectDir) => {
       await writeSource(
         projectDir,
@@ -833,12 +808,6 @@ export type Unrelated = "left" | "right";
   });
 
   it("flags an arrow function and a regular function with identical bodies as duplicates", async () => {
-    // Regression: the structural distance used to be dominated by the
-    // FunctionDeclaration vs ArrowFunctionExpression wrapping, so e.g.
-    // `function sum(a, b) { return a + b; }` and
-    // `const sum = (a, b) => { return a + b; }` reported around 0.6 even
-    // though the bodies were byte-identical. The normalization wrapper
-    // applied during comparison erases that wrapping difference.
     await withTempProject(async (projectDir) => {
       await writeSource(
         projectDir,
@@ -872,11 +841,6 @@ export const totalArray = (values: number[]): number => {
   });
 
   it("keeps identical short helpers visible instead of crushing them by size penalty", async () => {
-    // Regression: two byte-identical 3-line helpers used to land at ~0.13
-    // similarity because the compounded short-function and node-count
-    // penalties were applied even when the structural edit distance was
-    // exactly zero. The penalty layer now releases the discount when the
-    // trees match exactly.
     await withTempProject(async (projectDir) => {
       await writeSource(
         projectDir,
@@ -904,11 +868,6 @@ export function smallB(value: number): number {
   });
 
   it("extracts anonymous type literals from exports and arrow function parameters", async () => {
-    // Regression: the `--type-literals` extractor only walked top-level
-    // FunctionDeclaration / VariableDeclaration nodes, so anonymous type
-    // literals attached to exported or arrow-bound functions never made
-    // it into the type comparison pool and `--type-literals` reported zero
-    // additional pairs.
     await withTempProject(async (projectDir) => {
       await writeSource(
         projectDir,
@@ -934,10 +893,6 @@ export const createAdmin = (payload: { id: string; name: string; email: string }
   });
 
   it("does not treat async and sync functions with the same body as duplicates", async () => {
-    // Review regression: the normalization wrapper used to drop `async`,
-    // so `async function f() { ... }` and `function f() { ... }` collapsed
-    // into the same tree even though their runtime contracts differ
-    // (`Promise<T>` vs `T`).
     await withTempProject(async (projectDir) => {
       await writeSource(
         projectDir,
@@ -967,14 +922,6 @@ export function loadValueSync(): number {
   });
 
   it("scores static and instance methods below identical pairs", async () => {
-    // Review regression: the normalization wrapper used to strip `static`
-    // (and `get` / `set`) so a static helper and an instance method with
-    // identical bodies parsed into byte-identical trees. The wrapper now
-    // carries the `static` prefix into the parsed class fragment, so the
-    // pair still scores high (they share most structure) but it sits
-    // measurably below a static-vs-static or instance-vs-instance match
-    // — enough that the modifier reaches APTED as a label difference
-    // instead of being silently erased.
     await withTempProject(async (projectDir) => {
       await writeSource(
         projectDir,
@@ -1015,9 +962,7 @@ export class HelperC {
         similarityOf(functions, "HelperA.createAlpha", "HelperC.createAlpha"),
       ];
 
-      // Two identical instance methods are a perfect tree match.
       expect(instanceTwins).toBeGreaterThan(0.97);
-      // The static method against either of them must score visibly lower.
       for (const similarity of staticAndInstance) {
         expect(similarity).toBeDefined();
         expect(similarity).toBeLessThan((instanceTwins as number) - 0.02);
@@ -1026,10 +971,6 @@ export class HelperC {
   });
 
   it("treats `type X = {}` and `interface X {}` as the same empty shape", async () => {
-    // Review regression: the property-less fallback injected a
-    // `<type-body>` property even for `type X = {}` (a real empty object
-    // type), so the cross-kind match between an empty interface and an
-    // empty type alias fell apart at threshold 0.9.
     await withTempProject(async (projectDir) => {
       await writeSource(
         projectDir,
@@ -1049,10 +990,6 @@ export type EmptyB = {};
   });
 
   it("respects whitespace inside string literals when comparing type-alias bodies", async () => {
-    // Review regression: the body-signature collapser called
-    // `split_whitespace().join(" ")` on the raw source text, which also
-    // normalized whitespace inside `"…"` literals — so distinct aliases
-    // like `"a b"` and `"a   b"` collapsed onto the same signature.
     await withTempProject(async (projectDir) => {
       await writeSource(
         projectDir,
@@ -1072,9 +1009,6 @@ export type DoubleSpace = "a   b";
   });
 
   it("accepts the legacy --allow-cross-kind CLI flag as a no-op", async () => {
-    // Review regression: removing `--allow-cross-kind` in favor of the new
-    // `--no-allow-cross-kind` form made commander exit non-zero on any
-    // existing CI command that still passed the old flag.
     const { runCli } = await import("../src/cli.js");
     await withTempProject(async (projectDir) => {
       await writeSource(
@@ -1107,10 +1041,6 @@ export type DoubleSpace = "a   b";
   });
 
   it("keeps private method identifiers distinguishable through the wrapper", async () => {
-    // Review regression: `sanitize_function_name` rejected names starting
-    // with `#`, so `#load` and `#save` were both rewritten to `__sim__`
-    // before parsing. Distinct private methods with similar bodies then
-    // looked identical at the tree level.
     await withTempProject(async (projectDir) => {
       await writeSource(
         projectDir,
@@ -1139,19 +1069,11 @@ export class Storage {
       const similarity = similarityOf(report.byMode.functions, "Storage.#load", "Storage.#save");
 
       expect(similarity).toBeDefined();
-      // The bodies differ only by a string literal, so similarity is high,
-      // but it must stay below the perfect-match floor the broken wrapper
-      // produced — two distinct private identifiers should never compare
-      // as identical.
       expect(similarity).toBeLessThan(0.999);
     });
   });
 
   it("ignores comments inside non-object type alias bodies", async () => {
-    // Review regression: the type-body signature was built from raw source
-    // text with whitespace collapsed but comments kept verbatim, so a
-    // comment-only edit produced a fresh signature and caused otherwise
-    // identical aliases to miss the match.
     await withTempProject(async (projectDir) => {
       await writeSource(
         projectDir,
@@ -1173,11 +1095,6 @@ export type WithBlockComment = "foo" /* legacy */ | "bar";
   });
 
   it("extracts type literals from default-exported arrow functions", async () => {
-    // Review regression: the ExportDefaultDeclaration unwrap path only
-    // handled FunctionDeclaration, leaving
-    // `export default (arg: { id: string; name: string }) => arg`
-    // outside the comparison pool even though equivalent non-default
-    // forms were captured.
     await withTempProject(async (projectDir) => {
       await writeSource(
         projectDir,
@@ -1199,18 +1116,11 @@ export const createUser = (arg: { id: string; name: string; email: string }) => 
         includeTypeLiterals: true,
       });
 
-      // Two anonymous parameter literals with identical shape must show up
-      // as a pair regardless of whether they came from a named export or
-      // a default export.
       expect(report.byMode.types.length).toBeGreaterThan(0);
     });
   });
 
   it("extracts return type literals from function expression initializers", async () => {
-    // Review regression: only arrow-function return type literals were
-    // captured during variable-initializer extraction. A `const f =
-    // function(): { id: string } { ... }` therefore lost its return type
-    // literal even though equivalent arrow forms were captured.
     await withTempProject(async (projectDir) => {
       await writeSource(
         projectDir,
@@ -1238,10 +1148,6 @@ export const fromFunctionExpr = function (): { id: string; name: string; email: 
   });
 
   it("distinguishes string-literal and computed method keys in the wrapper", async () => {
-    // Review regression: the normalization wrapper used `name` directly,
-    // and the underlying extractor reduced non-identifier keys (string
-    // literals, computed expressions) to `"anonymous"`. Two methods with
-    // distinct literal keys therefore collapsed to identical fragments.
     await withTempProject(async (projectDir) => {
       await writeSource(
         projectDir,
@@ -1269,10 +1175,6 @@ export class Mapper {
 
       const pair = report.byMode.functions[0];
       expect(pair).toBeDefined();
-      // The bodies are byte-identical, so similarity is high, but the
-      // distinct literal keys must not collapse to a perfect-match score
-      // — `"alpha"` vs `"beta"` is a real rename at the class-element
-      // label and has to register as such.
       expect(pair!.similarity).toBeLessThan(0.999);
     });
   });

@@ -1,10 +1,3 @@
-// Checks a packed tarball the way a user meets it: installed into an empty
-// project, run through its command, imported as a library — on the Node
-// that runs this script, which may be older than the one the toolchain
-// needs. The package supports Node 20; nothing else in the repository
-// runs there.
-//
-// usage: node scripts/smoke-package.mjs <tarball.tgz>
 import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
@@ -14,7 +7,6 @@ import process from "node:process";
 
 const PACKAGE_NAME = "@kongyo2/similarity-ts";
 
-/** Two files that hold a copy of one function, one interface and one class. */
 const FIXTURES = {
   "src/orders.ts": `
 export interface OrderRecord {
@@ -72,7 +64,6 @@ export class InvoiceCache {
 `,
 };
 
-/** A check that did not hold; anything else thrown is a bug in this script. */
 class SmokeFailure extends Error {}
 
 function check(condition, message) {
@@ -81,12 +72,10 @@ function check(condition, message) {
   }
 }
 
-/** Run a command in `cwd`; its output is returned, not printed. */
 function run(command, args, cwd) {
   const result = spawnSync(command, args, {
     cwd,
     encoding: "utf8",
-    // npm and the installed command are `.cmd` shims on Windows.
     shell: process.platform === "win32",
   });
   check(!result.error, `${command} could not be started: ${result.error?.message}`);
@@ -107,7 +96,6 @@ async function smokeTest(tarball) {
   }
 }
 
-/** Install `tarball` into the empty directory `project` and use it. */
 async function exercise(tarball, project) {
   await writeFile(
     join(project, "package.json"),
@@ -121,7 +109,6 @@ async function exercise(tarball, project) {
   const install = run("npm", ["install", "--no-audit", "--no-fund", tarball], project);
   check(install.status === 0, `npm install exited with ${install.status}\n${install.stderr}`);
 
-  // What ships: the build and the documents, not the sources.
   const installed = join(project, "node_modules", ...PACKAGE_NAME.split("/"));
   const shipped = (await readdir(installed)).sort();
   for (const entry of shipped) {
@@ -142,7 +129,6 @@ async function exercise(tarball, project) {
   }
   const manifest = JSON.parse(await readFile(join(installed, "package.json"), "utf8"));
 
-  // The command, as npm links it.
   const command = join(project, "node_modules", ".bin", "similarity-ts");
   const version = run(command, ["--version"], project);
   check(
@@ -174,7 +160,6 @@ async function exercise(tarball, project) {
     `the pretty report does not show the function pair:\n${pretty.stdout}`,
   );
 
-  // The library, through the package's own entry point.
   await writeFile(
     join(project, "library.mjs"),
     `import { analyzeProject, formatJsonReport } from ${JSON.stringify(PACKAGE_NAME)};

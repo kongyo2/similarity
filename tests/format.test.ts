@@ -98,8 +98,6 @@ describe("formatPrettyReport", () => {
     const report = createReport({ warnings: [{ message: "Path not found: missing.ts" }] });
     const escape = "\u001b";
 
-    // Plain by default: the text is as fit for a file or a pipe as for a
-    // terminal, table borders and header included.
     const plain = formatPrettyReport(report, "/repo", ["functions"]);
     expect(plain).not.toContain(escape);
     expect(plain).toContain("│ Similarity │");
@@ -109,7 +107,6 @@ describe("formatPrettyReport", () => {
     expect(styled).toContain(`${escape}[1mAnalyzing code similarity...${escape}[22m`);
     expect(styled).toContain(`${escape}[1m=== Function Similarity ===${escape}[22m`);
     expect(styled).toContain(`${escape}[33mWarnings:${escape}[39m`);
-    // The same text once the styling is taken away.
     // eslint-disable-next-line no-control-regex
     expect(styled.replace(/\u001b\[\d+m/g, "")).toBe(plain);
   });
@@ -119,7 +116,6 @@ describe("formatPrettyReport", () => {
       warnings: [
         { filePath: "/repo/src/broken.ts", message: "skipped: Parse errors: Unexpected token" },
         { filePath: "/external/deep.ts", message: "skipped: code is nested too deeply to parse" },
-        // A message that names its file already is not prefixed again.
         {
           filePath: "/repo/src/locked.ts",
           message: "Failed to read /repo/src/locked.ts: EACCES: permission denied",
@@ -141,7 +137,6 @@ describe("formatPrettyReport", () => {
   });
 
   it("words a warning the same wherever it is printed", () => {
-    // The report lists warnings and the command repeats them on stderr.
     expect(
       formatWarning({ filePath: "/repo/src/broken.ts", message: "skipped: Parse errors: 1" }, "/repo"),
     ).toBe("src/broken.ts: skipped: Parse errors: 1");
@@ -184,7 +179,6 @@ describe("formatPrettyReport", () => {
     expect(rendered).toContain("/external/right.ts:10-12 outside");
   });
 
-  /** The text of a table column, its cells joined the way they were wrapped. */
   function columnText(rendered: string, column: number): string {
     return rendered
       .split("\n")
@@ -204,7 +198,6 @@ describe("formatPrettyReport", () => {
         kind: "class",
       },
       right: {
-        // No separator to break at: one name wider than the column.
         filePath: path.join("/repo", `${"generated".repeat(8)}.ts`),
         startLine: 7,
         endLine: 9,
@@ -219,21 +212,16 @@ describe("formatPrettyReport", () => {
 
     const rendered = formatPrettyReport(report, "/repo", ["functions"]);
 
-    // The file name and the lines are what the row is for.
     expect(rendered).not.toContain("…");
     expect(columnText(rendered, 2)).toContain(`${deep}/withPing.test.ts:108-115`);
     expect(columnText(rendered, 3)).toContain(`${"generated".repeat(8)}.ts:7-9`);
-    // Path segments stay whole where a line can end between them.
     expect(rendered).toContain("│ packages/server/src/unstable-core-do-not-import/       │");
     expect(rendered).toContain("│ stream/utils/withPing.test.ts:108-115                  │");
-    // Every row keeps the table's width.
     const rows = rendered.split("\n").filter((line) => /^[│├┌└]/.test(line));
     expect(new Set(rows.map((row) => row.length)).size).toBe(1);
   });
 
   it("measures a location in columns, not in characters", () => {
-    // 20 characters of two columns each, then a file: 44 characters that
-    // take 64 columns, in a cell of 54.
     const wide = "機能".repeat(10);
     const pair = createPair({
       left: {
@@ -273,7 +261,6 @@ describe("formatPrettyReport", () => {
 
     expect(rendered).toContain("=== custom ===");
     expect(rendered).toContain("No similar pairs found.");
-    // Also when the name is one every object answers to.
     expect(formatPrettyReport(report as AnalyzeReport, "/repo", ["toString" as never])).toContain(
       "=== toString ===",
     );
@@ -310,13 +297,10 @@ describe("formatPrettyReport", () => {
     );
     expect(rendered).toContain("  src/alpha.ts:1-5 alpha");
     expect(rendered).toContain("  src/gamma.ts:3-7 gamma");
-    // The two-member component stays a plain pair row.
     expect(rendered).toContain("src/delta.ts:4-8 delta");
     expect(rendered).toContain("Total pairs: 4 (3 in 1 cluster, 1 standalone)");
     expect(rendered).not.toContain("Cluster 2");
 
-    // The blocks are the report's clusters, the same list the summary line
-    // counts: a report without clusters lists every pair as a row.
     const unclustered = formatPrettyReport({ ...report, clusters: [] }, "/repo", ["functions"]);
     expect(unclustered).not.toContain("Duplicate clusters");
     expect(unclustered).not.toContain("Cluster 1");
@@ -346,7 +330,6 @@ describe("formatPrettyReport", () => {
     const rendered = formatPrettyReport(report, "/repo", ["overlap"]);
 
     expect(rendered).toContain("Duplicate clusters: 1");
-    // Every pair of the cluster scores the same: one number, no average.
     expect(rendered).toContain(
       "Cluster 1: 3 fragments (IfStatement, 26 nodes), 3 pairwise matches, similarity 1.000\n",
     );
@@ -358,7 +341,6 @@ describe("formatPrettyReport", () => {
   });
 });
 
-/** An overlap pair between two fragments of functions in one file. */
 function fragmentPair(
   left: [name: string, startLine: number, endLine: number],
   right: [name: string, startLine: number, endLine: number],
@@ -403,10 +385,8 @@ describe("clusterPairs", () => {
     expect(clusters[0]?.averageSimilarity).toBeCloseTo(0.9, 10);
     expect(standalone.map((pair) => pair.left.symbolName)).toEqual(["x"]);
     expect(standalonePairs("functions", pairs, clusters)).toEqual(standalone);
-    // A declaration is no fragment, and the cluster says nothing of one.
     expect(clusters[0]).not.toHaveProperty("fragment");
 
-    // Every mode clusters, in the order reports list the modes.
     const all = buildClusters({ classes: pairs, functions: pairs });
     expect(all.map((cluster) => cluster.mode)).toEqual(["functions", "classes"]);
   });
@@ -414,9 +394,6 @@ describe("clusterPairs", () => {
   it("groups the copies of one fragment and tells fragments on the same lines apart", () => {
     const loop = { nodeCount: 40, nodeType: "ForOfStatement" };
     const body = { nodeCount: 37, nodeType: "BlockStatement" };
-    // `sum`, `total` and `count` hold the same loop; the loop of `sum` and
-    // its body span the same lines, and the body alone recurs in `drain`
-    // and `flush`.
     const pairs: SimilarityPair[] = [
       fragmentPair(["sum", 4, 9], ["total", 14, 19], loop),
       fragmentPair(["total", 14, 19], ["count", 24, 29], loop),
@@ -436,7 +413,6 @@ describe("clusterPairs", () => {
     expect(clusters[0]).toMatchObject({ mode: "overlap", pairCount: 2, minSimilarity: 1 });
     expect(standalone).toEqual([pairs[4]]);
     expect(standalonePairs("overlap", pairs, clusters)).toEqual(standalone);
-    // The clusters of another mode cover none of these pairs.
     expect(standalonePairs("functions", pairs, clusters)).toEqual(pairs);
   });
 
@@ -455,8 +431,6 @@ describe("clusterPairs", () => {
 
     const { clusters } = clusterPairs("functions", pairs);
 
-    // A locale-aware comparison sorts "a" before "B"; code-unit order puts
-    // the uppercase letter first on every machine.
     expect(clusters[0]?.members.map((member) => member.symbolName)).toEqual(["B", "a", "c"]);
   });
 });

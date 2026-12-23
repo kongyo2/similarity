@@ -1,30 +1,3 @@
-/**
- * Accuracy benchmark for the README refactoring flow.
- *
- * Runs every labeled case from `bench/cases.ts` through `analyzeProject`
- * with the CLI defaults (`threshold 0.8`, `minLines 3`) and scores the
- * report against the case's ground truth:
- *
- *   - expected pair reported      → true positive
- *   - expected pair missing       → false negative
- *   - forbidden pair reported     → false positive
- *   - forbidden pair not reported → true negative
- *
- * A label must also resolve, or it measures nothing: a pair labeled under
- * a name the report no longer uses is "not reported" whatever the engine
- * does. Expected and forbidden pairs must have a score at some threshold;
- * unscored pairs — declarations the mode does not compare — must have
- * none.
- *
- * Usage:
- *   tsx scripts/accuracy-benchmark.ts            # markdown summary
- *   tsx scripts/accuracy-benchmark.ts --json     # machine-readable output
- *   tsx scripts/accuracy-benchmark.ts --verbose  # per-pair detail rows
- *
- * Exits with status 1 when a pair is mislabeled or a label does not
- * resolve.
- */
-
 import fs from "node:fs/promises";
 import { createRequire } from "node:module";
 import os from "node:os";
@@ -45,12 +18,7 @@ interface PairOutcome {
   expected: "duplicate" | "distinct";
   reported: boolean;
   correct: boolean;
-  /** Best observed similarity for the pair regardless of threshold. */
   observed: number | null;
-  /**
-   * Whether the label names what it means to: a pair the engine scores,
-   * or, for an unscored pair, one it does not.
-   */
   resolved: boolean;
 }
 
@@ -91,7 +59,6 @@ async function runCase(benchCase: BenchCase): Promise<PairOutcome[]> {
       left: string;
       right: string;
       expected: "duplicate" | "distinct";
-      /** Whether the engine is expected to compare the two at all. */
       scored: boolean;
     }
     const labels = (
@@ -105,10 +72,6 @@ async function runCase(benchCase: BenchCase): Promise<PairOutcome[]> {
       ...labels(benchCase.unscoredPairs, "distinct", false),
     ];
 
-    // A second pass at threshold 0 recovers the raw similarity for
-    // diagnostics; it never affects scoring. Only run it when at least
-    // one labeled pair needs the number (missing duplicate or any
-    // distinct pair, whose observed score is informative either way).
     let unfiltered: SimilarityPair[] | null = null;
     const needUnfiltered = labeled.some(({ left, right, expected }) => {
       const reported = findPair(reportedPairs, left, right) !== undefined;
@@ -144,7 +107,6 @@ async function runCase(benchCase: BenchCase): Promise<PairOutcome[]> {
   }
 }
 
-/** The version of the package whose engine is measured. */
 const { version } = createRequire(import.meta.url)("../package.json") as { version: string };
 
 interface Summary {
@@ -161,7 +123,6 @@ interface Summary {
   errorRate: number;
   byMode: Record<string, { total: number; errors: number }>;
   failures: PairOutcome[];
-  /** Labels that do not resolve (see {@link PairOutcome.resolved}). */
   unresolved: PairOutcome[];
 }
 
@@ -289,7 +250,6 @@ export async function runBenchmark(): Promise<{ summary: Summary; outcomes: Pair
   return { summary: summarize(outcomes), outcomes };
 }
 
-// Run as a script, as opposed to imported by the test suite.
 const isDirectRun =
   process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href;
 

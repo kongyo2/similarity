@@ -10,7 +10,6 @@ function collect(cwd: string, paths: string[], exclude: string[] = [], extension
   return collectTypeScriptFiles({ cwd, paths, extensions, exclude });
 }
 
-/** Paths relative to `root`, with forward slashes. */
 function relativeTo(root: string, files: string[]): string[] {
   return files.map((file) => path.relative(root, file).split(path.sep).join("/"));
 }
@@ -32,7 +31,6 @@ describe("collectTypeScriptFiles", () => {
     await withTempProject(async (projectDir) => {
       await writeTree(projectDir, { "first.ts": SOURCE, "second.ts": SOURCE, "src/third.ts": SOURCE });
 
-      // `second.ts` is named twice and found again under `.`.
       const result = await collect(projectDir, ["second.ts", "first.ts", ".", "second.ts"]);
 
       expect(relativeTo(projectDir, result.files)).toEqual(["first.ts", "second.ts", "src/third.ts"]);
@@ -62,7 +60,6 @@ describe("collectTypeScriptFiles", () => {
 
       const result = await collect(projectDir, ["plain.js", "view.TSX"], [], [".tsx"]);
 
-      // Extensions compare without their dot and without regard to case.
       expect(relativeTo(projectDir, result.files)).toEqual(["view.TSX"]);
       expect(relativeTo(projectDir, result.skipped)).toEqual(["plain.js"]);
       expect(result.warnings).toEqual([]);
@@ -121,14 +118,10 @@ describe("collectTypeScriptFiles", () => {
         "node_modules/pkg/index.ts": SOURCE,
         "dist/app.ts": SOURCE,
         "coverage/report.ts": SOURCE,
-        // Only the top-level directories used to be excluded: the
-        // dependencies and build output of every workspace package were
-        // analyzed.
         "packages/a/src/a.ts": SOURCE,
         "packages/a/node_modules/dep/index.ts": SOURCE,
         "packages/a/dist/a.ts": SOURCE,
         "packages/b/coverage/lcov-report/b.ts": SOURCE,
-        // Files of those names are not directories.
         "src/dist.ts": SOURCE,
       });
 
@@ -139,7 +132,6 @@ describe("collectTypeScriptFiles", () => {
         "src/app.ts",
         "src/dist.ts",
       ]);
-      // What an ignored directory holds is never read, let alone listed.
       expect(result.skipped).toEqual([]);
       expect(result.warnings).toEqual([]);
     });
@@ -155,7 +147,6 @@ describe("collectTypeScriptFiles", () => {
       });
 
       const directory = await collect(projectDir, ["dist"]);
-      // The target itself is exempt; what lies below it is not.
       expect(relativeTo(projectDir, directory.files)).toEqual(["dist/app.ts"]);
 
       const file = await collect(projectDir, ["node_modules/pkg/index.ts"]);
@@ -174,7 +165,6 @@ describe("collectTypeScriptFiles", () => {
         "src/local.ts": SOURCE,
         "src/plain.ts": SOURCE,
         "other/keep.gen.ts": SOURCE,
-        // A file cannot be re-included when its directory is ignored.
         "build/.gitignore": "!out.ts\n",
         "build/out.ts": SOURCE,
       });
@@ -209,8 +199,6 @@ describe("collectTypeScriptFiles", () => {
 
   it("applies the .gitignore files of the repository above the working directory", async () => {
     await withTempProject(async (projectDir) => {
-      // The scan runs in a package of a repository whose root ignores
-      // generated sources.
       await writeTree(projectDir, {
         ".git/HEAD": "ref: refs/heads/main\n",
         ".gitignore": "generated/\n*.snap.ts\n",
@@ -225,7 +213,6 @@ describe("collectTypeScriptFiles", () => {
       expect(relativeTo(cwd, result.files)).toEqual(["src/app.ts"]);
       expect(relativeTo(cwd, result.skipped)).toEqual(["src/view.snap.ts"]);
 
-      // `--exclude` patterns stay relative to the working directory.
       const excluded = await collect(cwd, ["."], ["/src/app.ts"]);
       expect(excluded.files).toEqual([]);
     });
@@ -244,7 +231,6 @@ describe("collectTypeScriptFiles", () => {
       const result = await collect(projectDir, ["generated", "secret.ts", "generated/client.ts"]);
 
       expect(result.files).toEqual([]);
-      // The directory is listed, not everything in it.
       expect(relativeTo(projectDir, result.skipped)).toEqual([
         "generated",
         "generated/client.ts",
@@ -271,7 +257,6 @@ describe("collectTypeScriptFiles", () => {
       const result = await collect(projectDir, ["src"]);
       expect(relativeTo(projectDir, result.files)).toEqual(["src/app.ts"]);
 
-      // A dot directory named as the target is scanned.
       const hidden = await collect(projectDir, [".cache"]);
       expect(relativeTo(projectDir, hidden.files)).toEqual([".cache/generated.ts"]);
     });
@@ -290,7 +275,6 @@ describe("collectTypeScriptFiles", () => {
 
       const result = await collect(projectDir, ["."]);
 
-      // Locale order would interleave the cases and put `ä` next to `a`.
       expect(relativeTo(projectDir, result.files)).toEqual([
         "B.ts",
         "Z/z.ts",

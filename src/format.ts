@@ -1,7 +1,6 @@
 import { Chalk, type ChalkInstance } from "chalk";
 import Table from "cli-table3";
-// The release the table library itself measures cells with: a line this
-// module makes to fit, the table sees as fitting.
+
 import stringWidth from "string-width";
 import { standalonePairs } from "./clusters.js";
 import type {
@@ -15,25 +14,16 @@ import type {
 import { toRelativePath } from "./utils/path.js";
 
 export interface PrettyReportOptions {
-  /**
-   * Style the report with ANSI escape codes. Off by default: the text is
-   * as fit for a file or a pipe as for a terminal.
-   */
   color?: boolean;
 }
 
-/** How the report is styled: with escape codes, or not at all. */
 interface Styles {
   bold: (text: string) => string;
   warning: (text: string) => string;
-  /** cli-table3 colors for the header row and the borders. */
   table: { head: string[]; border: string[] };
 }
 
 function stylesFor(color: boolean): Styles {
-  // An instance of its own: the level of the shared `chalk` follows the
-  // process's standard output, which is not necessarily where the report
-  // goes.
   const paint: ChalkInstance = new Chalk({ level: color ? 1 : 0 });
   return {
     bold: (text) => paint.bold(text),
@@ -42,9 +32,7 @@ function stylesFor(color: boolean): Styles {
   };
 }
 
-/** Width of the pair table's columns, borders excluded, padding included. */
 const COLUMN_WIDTHS = { similarity: 12, location: 56 };
-/** Columns of text a location cell holds: its width less the padding. */
 const LOCATION_TEXT_WIDTH = COLUMN_WIDTHS.location - 2;
 
 function formatLocation(location: AnalyzerLocation, cwd: string): string {
@@ -52,20 +40,13 @@ function formatLocation(location: AnalyzerLocation, cwd: string): string {
   return `${relativePath}:${location.startLine}-${location.endLine} ${location.symbolName}`;
 }
 
-/**
- * `word` in pieces of at most `width` columns, each ending after a path
- * separator where one fits.
- */
 function breakWord(word: string, width: number): string[] {
   const pieces: string[] = [];
   let piece = "";
   let pieceWidth = 0;
-  // Length of `piece` up to and including its last path separator.
   let separatorEnd = 0;
   for (const character of word) {
     const characterWidth = stringWidth(character);
-    // Twice at most: what follows the separator can still be too wide for
-    // a character of two columns, and then goes out whole.
     while (piece.length > 0 && pieceWidth + characterWidth > width) {
       const cut = separatorEnd > 0 ? separatorEnd : piece.length;
       pieces.push(piece.slice(0, cut));
@@ -83,11 +64,6 @@ function breakWord(word: string, width: number): string[] {
   return pieces;
 }
 
-/**
- * `text` with a line break inside every word wider than `width` columns.
- * The table wraps between words and cuts off a word it cannot fit, which
- * for a location is the end of the path: the file name and the lines.
- */
 function wrapLongWords(text: string, width: number): string {
   return text
     .split(" ")
@@ -95,7 +71,6 @@ function wrapLongWords(text: string, width: number): string {
     .join(" ");
 }
 
-/** How a mode is called in the report: its section, and what it pairs. */
 const MODE_WORDING: Record<AnalyzerMode, { heading: string; members: string }> = {
   functions: { heading: "Function Similarity", members: "functions" },
   types: { heading: "Type Similarity", members: "types" },
@@ -103,21 +78,12 @@ const MODE_WORDING: Record<AnalyzerMode, { heading: string; members: string }> =
   overlap: { heading: "Overlap Detection", members: "fragments" },
 };
 
-/**
- * The wording for `mode`. A report is data, and may name a mode this
- * version does not know: it gets a section under its own name.
- */
 function wordingOf(mode: AnalyzerMode): { heading: string; members: string } {
   return Object.hasOwn(MODE_WORDING, mode)
     ? MODE_WORDING[mode]
     : { heading: mode, members: "declarations" };
 }
 
-/**
- * A warning as one line. A warning about a file names the file, relative
- * to `cwd` — "skipped: Parse errors: …" on its own says nothing about
- * which — unless the message names it already.
- */
 export function formatWarning(warning: AnalyzerWarning, cwd: string): string {
   if (warning.filePath === undefined || warning.message.includes(warning.filePath)) {
     return warning.message;
@@ -136,7 +102,6 @@ function renderCluster(
   cwd: string,
   styles: Styles,
 ): string[] {
-  // One number says it all when every pair scores the same.
   const similarity = cluster.minSimilarity === cluster.maxSimilarity
     ? cluster.maxSimilarity.toFixed(3)
     : `${cluster.minSimilarity.toFixed(3)}–${cluster.maxSimilarity.toFixed(3)} ` +
@@ -187,10 +152,6 @@ function renderMode(
     return lines.join("\n");
   }
 
-  // Three or more copies of one declaration — or, in overlap mode, of one
-  // fragment — are listed once, as a cluster, instead of as every pair
-  // among them. The clusters are the report's own, so the blocks agree
-  // with the summary's cluster count and with the JSON report.
   const clusters = reportClusters.filter((cluster) => cluster.mode === mode);
   const standalone = standalonePairs(mode, pairs, clusters);
   clusters.forEach((cluster, index) => {
@@ -214,10 +175,6 @@ function renderMode(
   return lines.join("\n");
 }
 
-/**
- * The report as text for people: a summary, then one section per mode in
- * `modes`, then the warnings. Paths are shown relative to `cwd`.
- */
 export function formatPrettyReport(
   report: AnalyzeReport,
   cwd: string,
@@ -236,8 +193,6 @@ export function formatPrettyReport(
   lines.push("");
 
   for (const mode of modes) {
-    // Guard against engine/report drift: a requested mode missing from
-    // `byMode` renders as an empty section instead of crashing.
     const pairs = Object.hasOwn(report.byMode, mode) ? report.byMode[mode] : [];
     lines.push(renderMode(mode, pairs, report.clusters, cwd, styles));
   }

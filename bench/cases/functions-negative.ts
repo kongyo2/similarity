@@ -1,25 +1,6 @@
-/**
- * Negative-only corpus for `functions` mode: near-twin lookalikes.
- *
- * Every case pairs functions that share length, overall shape, and
- * statement sequence yet differ in behavior — a flipped operator, literal,
- * callee, boundary, or evaluation contract. Reporting any `forbidPairs`
- * entry as a duplicate is a false positive that would pollute a
- * refactoring plan, so an analyzer must keep the pair apart even after
- * aggressive style canonicalization (rename-, formatting-, and
- * idiom-insensitive matching).
- *
- * Evaluated with the CLI defaults from the README invocation
- * (threshold 0.8, minLines 3) in `functions` mode.
- */
-
 import type { BenchCase } from "../cases.js";
 
 export const functionNegativeCases: BenchCase[] = [
-  // -------------------------------------------------------------------
-  // boundary-loose-strict — nullish/truthiness checks that are NOT
-  // interchangeable even though they canonicalize to the same shape
-  // -------------------------------------------------------------------
   {
     id: "XF-N01",
     mode: "functions",
@@ -152,10 +133,6 @@ export function delayWithFalsyDefault(configured: number | undefined): number {
     forbidPairs: [["delayWithNullishDefault", "delayWithFalsyDefault"]],
   },
 
-  // -------------------------------------------------------------------
-  // boundary-demorgan — negations that look like De Morgan rewrites but
-  // distribute wrongly, so the predicates are not equivalent
-  // -------------------------------------------------------------------
   {
     id: "XF-N06",
     mode: "functions",
@@ -234,10 +211,6 @@ export function laneForRestock(order: { paid: boolean; inStock: boolean }): stri
     forbidPairs: [["laneForCheckout", "laneForRestock"]],
   },
 
-  // -------------------------------------------------------------------
-  // boundary-loop — iteration idioms whose shapes canonicalize together
-  // but whose visit set, order, or lifetime differs
-  // -------------------------------------------------------------------
   {
     id: "XF-N09",
     mode: "functions",
@@ -400,9 +373,6 @@ export function replayTraceBackward(events: string[]): string {
     forbidPairs: [["replayTraceForward", "replayTraceBackward"]],
   },
 
-  // -------------------------------------------------------------------
-  // boundary-index — same access shape, different element selected
-  // -------------------------------------------------------------------
   {
     id: "XF-N15",
     mode: "functions",
@@ -481,9 +451,6 @@ export function dropTopJobs(jobs: string[], cut: number): string[] {
     forbidPairs: [["takeTopJobs", "dropTopJobs"]],
   },
 
-  // -------------------------------------------------------------------
-  // operator-twin — bodies identical except for one operator
-  // -------------------------------------------------------------------
   {
     id: "XF-N18",
     mode: "functions",
@@ -641,10 +608,6 @@ export function lowestPing(samples: number[]): number {
     forbidPairs: [["highestPing", "lowestPing"]],
   },
 
-  // -------------------------------------------------------------------
-  // free-callee — identical wrappers around different free functions;
-  // the call target IS the behavior
-  // -------------------------------------------------------------------
   {
     id: "XF-N24",
     mode: "functions",
@@ -814,9 +777,6 @@ export function scrubSubmission(fields: string[]): string[] {
     forbidPairs: [["checkSubmission", "scrubSubmission"]],
   },
 
-  // -------------------------------------------------------------------
-  // literal-twin — same shape, one critical literal apart
-  // -------------------------------------------------------------------
   {
     id: "XF-N29",
     mode: "functions",
@@ -953,9 +913,6 @@ export function allowsAdministration(roles: string[]): boolean {
     ],
   },
 
-  // -------------------------------------------------------------------
-  // contract — same statements, different caller-visible contract
-  // -------------------------------------------------------------------
   {
     id: "XF-N33",
     mode: "functions",
@@ -1055,10 +1012,6 @@ export function quoteTaxThenFee(base: number, fee: number, rate: number): number
     forbidPairs: [["quoteFeeThenTax", "quoteTaxThenFee"]],
   },
 
-  // -------------------------------------------------------------------
-  // then-shape — promise/object idioms that naive canonicalization maps
-  // onto each other despite different semantics
-  // -------------------------------------------------------------------
   {
     id: "XF-N37",
     mode: "functions",
@@ -1169,13 +1122,6 @@ export function buildTrailReversed(segments: string[]): string {
     forbidPairs: [["buildTrailForward", "buildTrailReversed"]],
   },
 
-  // -------------------------------------------------------------------
-  // signature-only — declarations without a body. Modeled on the
-  // `visitNode` overload signatures in the TypeScript compiler's
-  // `visitor.generated.ts`, which v0.6.0 reported as 1.000 duplicates of
-  // each other: their (type-less) parameter lists are identical, but there
-  // is no code behind them to deduplicate.
-  // -------------------------------------------------------------------
   {
     id: "XF-N41",
     mode: "functions",
@@ -1245,10 +1191,6 @@ export abstract class RecordStore {
     ],
   },
 
-  // -------------------------------------------------------------------
-  // 0.8.0 — call-contract lookalikes from the sync and async API
-  // packages of the TypeScript and tsrs repositories
-  // -------------------------------------------------------------------
   {
     id: "XF-N42",
     mode: "functions",
@@ -1328,12 +1270,6 @@ export function isTupleType(type: Type): type is TupleTypeReference {
     forbidPairs: [["Checker.isTupleType", "isTupleType"]],
   },
 
-  // -------------------------------------------------------------------
-  // 0.8.1 — methods delegating to a helper named like themselves. A
-  // member key binds nothing inside the body, so `debug(…)` in a `debug`
-  // method calls the outer `debug`, and two facades over different sinks
-  // call different functions
-  // -------------------------------------------------------------------
   {
     id: "XF-N45",
     mode: "functions",
