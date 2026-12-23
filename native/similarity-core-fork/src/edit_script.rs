@@ -18,14 +18,18 @@
 //!     ([`replacements`]).
 //!
 //! The script is that of the APTED algorithm (Pawlik and Augsten), which
-//! gives the mapping next to the distance.
+//! gives the mapping next to the distance. It keeps to the order of the
+//! nodes; what has changed its place in a list is laid over itself after
+//! that ([`Laid`]).
 
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use apted::{CostModel, Node, APTED};
 
 use crate::assignment::best_assignment;
+use crate::contract::{Contract, ParameterSpelling, SharedContract};
 use crate::function_fragment::{FragmentPlace, FragmentPlaces};
 use crate::parser::is_reorderable_declaration;
 use crate::tree::TreeNode;
@@ -35,6 +39,11 @@ use crate::tree_distance::{EditCosts, PreparedTree, Symbol, SymbolTable};
 /// for every pair of nodes, which is nothing for functions people write; two
 /// generated ones of ten thousand nodes each are compared without a script.
 const MEMORY_LIMIT: usize = 256 << 20;
+
+/// The longest list of which the members are looked for in other places
+/// than their own. Tables have thousands of rows, and those that differ are
+/// compared in order.
+const LONGEST_LIST: usize = 64;
 
 /// How often the locals are told apart again by what they are made of, which
 /// are locals too: `const row = rows[index]; const cell = row[column];`.
@@ -49,10 +58,11 @@ const MENTION: f64 = 1.0;
 const SAME_VALUE: f64 = 3.0;
 
 /// … that both are declared in the same slot, as the same of so many
-/// parameters or as the variable of a loop: more than one mention does — in
-/// `total += fee; total *= rate;` against `total *= rate; total += fee;`
-/// each is in the place of the other once — and less than two do: the
-/// parameters of a copy may be in another order.
+/// parameters or as the variable of a loop, or that the callers know both by
+/// one name: more than one mention does — in `total += fee; total *= rate;`
+/// against `total *= rate; total += fee;` each is in the place of the other
+/// once — and less than two do: the parameters of a copy may be in another
+/// order.
 const SAME_SLOT: f64 = 1.25;
 
 /// … that both are declared in the same place otherwise: little. A
@@ -78,21 +88,30 @@ enum Role {
     Other,
 }
 
-/// Which children of a node do something else in another order.
+/// What the order of a node's children says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Ordered {
-    None,
-    /// The sides of a comparison.
+    /// Which of them is what: the target of an assignment and its value.
+    /// None can be in the place of another.
+    Roles,
+    /// Nothing, or little: statements, what is added up, what has to hold.
+    /// One that is elsewhere in the list is still there.
+    Nothing,
+    /// Nothing, and each child is known by its first part: properties by
+    /// their keys, cases by what they are the case of.
+    Keyed,
+    // Something else is done in another order of…
+    /// the sides of a comparison;
     Compared,
-    /// The sides of a subtraction, a division and the like. (`+` is not
-    /// among them: what it adds up is most often numbers.)
+    /// the sides of a subtraction, a division and the like (`+` is not among
+    /// them: what it adds up is most often numbers);
     Sides,
-    /// The elements of an array pattern, which are told apart by where they
-    /// are: `[key, value]`.
+    /// the elements of an array pattern, which are told apart by where they
+    /// are: `[key, value]`;
     Elements,
-    /// The arguments of a call.
+    /// the arguments of a call;
     AfterFirst,
-    /// The parameters of a function that is handed to someone else, who
+    /// the parameters of a function that is handed to someone else, who
     /// calls it with what it is called with: `(a, b) => a - b`. (Those of
     /// the function that is compared are up to its callers.)
     First(usize),
@@ -123,6 +142,12 @@ struct Condition {
     fails: Option<usize>,
 }
 
+impl Condition {
+    fn branches(&self) -> [Option<usize>; 2] {
+        [self.holds, self.fails]
+    }
+}
+
 /// The node that says what `statement`, the node at `index`, does first:
 /// the start of a block, the test of an `if` — what comes after that test
 /// is not what comes first.
@@ -143,12 +168,16 @@ pub(crate) struct ScriptTree {
     anonymous: PreparedTree,
     roles: Vec<Role>,
     ordered: Vec<Ordered>,
+    /// What holds each node.
+    parents: Vec<Option<usize>>,
     locals: Vec<LocalNode>,
-    /// What the local declared at a node is: its initializer, or the key it
-    /// is picked by from an object.
+    /// What the local declared at a node is: its initializer, the function
+    /// it names, or the key it is picked by from an object.
     values: HashMap<usize, Range<usize>>,
     /// The slot it is declared in, where only one local can be.
     slots: HashMap<usize, Slot>,
+    /// Which of the locals the callers of the function know.
+    contract: Contract,
     conditions: Vec<Condition>,
     /// The statements of the function's own body, and whether each is a
     /// constant that may be computed before or after any other.
@@ -156,28 +185,37 @@ pub(crate) struct ScriptTree {
 }
 
 impl ScriptTree {
-    pub(crate) fn of(tree: &TreeNode, table: &mut SymbolTable) -> Self {
+    /// `parameters` are those of the function, in order.
+    pub(crate) fn of(
+        tree: &TreeNode,
+        parameters: &[ParameterSpelling],
+        table: &mut SymbolTable,
+    ) -> Self {
         let prepared = table.prepare(tree);
         let mut reader = Reader {
             table,
+            parameters,
             places: FragmentPlaces::of(tree),
             roles: Vec::with_capacity(prepared.len()),
             ordered: Vec::with_capacity(prepared.len()),
             locals: Vec::new(),
             values: HashMap::new(),
             slots: HashMap::new(),
+            contract: Contract::default(),
             conditions: Vec::new(),
         };
         reader.read(tree, Place::default());
-        let Reader { roles, ordered, locals, values, slots, conditions, .. } = reader;
+        let Reader { roles, ordered, locals, values, slots, contract, conditions, .. } = reader;
         let mut out = Self {
             anonymous: prepared.clone(),
+            parents: prepared.parents(),
             prepared,
             roles,
             ordered,
             locals,
             values,
             slots,
+            contract,
             conditions,
             statements: Vec::new(),
         };
@@ -243,9 +281,11 @@ impl ScriptTree {
             anonymous: self.anonymous.clone(),
             roles,
             ordered: self.ordered.clone(),
+            parents: self.parents.clone(),
             locals,
             values: self.values.clone(),
             slots: self.slots.clone(),
+            contract: self.contract.renumbered(renamed),
             conditions: self.conditions.clone(),
             statements: self.statements.clone(),
         }
@@ -272,7 +312,7 @@ impl ScriptTree {
     /// order.
     fn ordered_children(&self, index: usize) -> Vec<Nodes<'_>> {
         let (skipped, taken) = match self.ordered[index] {
-            Ordered::None => return Vec::new(),
+            Ordered::Roles | Ordered::Nothing | Ordered::Keyed => return Vec::new(),
             Ordered::Compared | Ordered::Sides | Ordered::Elements => (0, usize::MAX),
             Ordered::AfterFirst => (1, usize::MAX),
             Ordered::First(count) => (0, count),
@@ -283,6 +323,37 @@ impl ScriptTree {
 
     fn subtree(&self, index: usize) -> Nodes<'_> {
         self.prepared.run(self.prepared.nodes_of(index))
+    }
+
+    /// Whether two nodes, one in the other, are one chain of operands: the
+    /// two additions of `a + b + c`.
+    fn is_one_chain(&self, outer: usize, inner: usize) -> bool {
+        let role = self.roles[outer];
+        matches!(role, Role::Operator(_) | Role::Logical(_)) && role == self.roles[inner]
+    }
+
+    /// The members of the list the node at `index` is: the statements of a
+    /// block, the arguments of a call, the operands of `a + b + c`. None for
+    /// a node that is no list, or the inner part of one.
+    fn members(&self, index: usize) -> Vec<usize> {
+        let is_inner = self.parents[index].is_some_and(|outer| self.is_one_chain(outer, index));
+        if is_inner {
+            return Vec::new();
+        }
+        let children = self.prepared.children(index);
+        match self.ordered[index] {
+            Ordered::Roles => Vec::new(),
+            Ordered::AfterFirst => children.skip(1).collect(),
+            Ordered::First(count) => children.take(count).collect(),
+            _ => {
+                let mut operands: Vec<usize> = children.collect();
+                while let Some(at) = operands.iter().position(|&o| self.is_one_chain(index, o)) {
+                    let inner: Vec<usize> = self.prepared.children(operands[at]).collect();
+                    operands.splice(at..=at, inner);
+                }
+                operands
+            }
+        }
     }
 }
 
@@ -325,12 +396,14 @@ struct Place {
 /// Reads a tree in the order its nodes are numbered.
 struct Reader<'t> {
     table: &'t mut SymbolTable,
+    parameters: &'t [ParameterSpelling],
     places: FragmentPlaces<'t>,
     roles: Vec<Role>,
     ordered: Vec<Ordered>,
     locals: Vec<LocalNode>,
     values: HashMap<usize, Range<usize>>,
     slots: HashMap<usize, Slot>,
+    contract: Contract,
     conditions: Vec<Condition>,
 }
 
@@ -341,7 +414,7 @@ impl Reader<'_> {
         self.roles.push(role);
         // (Those of a parameter are up to the callers, like the parameters.)
         self.ordered.push(match place.fragment {
-            FragmentPlace::Contract if node.kind == "ArrayPattern" => Ordered::None,
+            FragmentPlace::Contract if node.kind == "ArrayPattern" => Ordered::Nothing,
             _ => ordered_children_of(node),
         });
 
@@ -368,6 +441,9 @@ impl Reader<'_> {
             }
             ("BindingProperty", [_, target]) if target.local().is_some() => {
                 self.values.insert(starts[1], nodes_of(0));
+            }
+            ("FunctionDeclaration" | "ClassDeclaration", _) if node.local().is_some() => {
+                self.values.insert(index, index + 1..start);
             }
             ("ArrayPattern" | "RestElement", targets) => {
                 for (position, target) in targets.iter().enumerate() {
@@ -403,8 +479,18 @@ impl Reader<'_> {
         }
 
         for (position, child) in node.children.iter().enumerate() {
+            let fragment = self.places.of_child(place.fragment, node, child);
+            if fragment == FragmentPlace::Contract && place.fragment != fragment {
+                match node.children.get(1).and_then(|value| value.local()) {
+                    // `const { size, ...rest } = options;`
+                    Some((_, options)) if node.kind == "VariableDeclarator" => {
+                        self.contract.add_parts_of(options, child);
+                    }
+                    _ => self.contract.add_parameter(child, self.parameters.get(position)),
+                }
+            }
             let place = Place {
-                fragment: self.places.of_child(place.fragment, node, child),
+                fragment,
                 is_pattern_key: node.kind == "BindingProperty" && position == 0,
                 next: node
                     .children
@@ -444,7 +530,7 @@ impl Reader<'_> {
 
 fn ordered_children_of(node: &TreeNode) -> Ordered {
     match (node.kind, node.label.as_str()) {
-        ("CallExpression", _) if is_symmetric(node) => Ordered::None,
+        ("CallExpression", _) if is_symmetric(node) => Ordered::Nothing,
         ("CallExpression" | "NewExpression", _) => Ordered::AfterFirst,
         ("BinaryExpression", "LessThan" | "LessEqualThan" | "GreaterThan" | "GreaterEqualThan") => {
             Ordered::Compared
@@ -454,12 +540,29 @@ fn ordered_children_of(node: &TreeNode) -> Ordered {
             "Subtraction" | "Division" | "Remainder" | "Exponential" | "ShiftLeft" | "ShiftRight"
             | "ShiftRightZeroFill",
         ) => Ordered::Sides,
+        ("BinaryExpression", "In" | "Instanceof") => Ordered::Roles,
         ("ArrayPattern", _) => Ordered::Elements,
         ("ArrowFunctionExpression" | "FunctionExpression", _) => {
             let parameters = node.children.iter().take_while(|child| child.kind == "Parameter");
             Ordered::First(parameters.count())
         }
-        _ => Ordered::None,
+        ("ObjectExpression" | "ObjectPattern" | "SwitchStatement", _) => Ordered::Keyed,
+        (
+            "Program"
+            | "BlockStatement"
+            | "ClassDeclaration"
+            | "VariableDeclaration"
+            | "SwitchCase"
+            | "ArrayExpression"
+            | "BinaryExpression"
+            | "LogicalExpression"
+            | "SequenceExpression"
+            | "TemplateLiteral"
+            | "JSXElement"
+            | "JSXFragment",
+            _,
+        ) => Ordered::Nothing,
+        _ => Ordered::Roles,
     }
 }
 
@@ -512,9 +615,12 @@ impl CostModel<Symbol> for Costs {
     }
 }
 
-/// The nodes the cheapest edit script maps onto each other, and — with
-/// `None` on the other side — those it deletes or inserts. `None` when the
-/// trees are too large for one.
+/// Which node of one tree is which of the other: pairs of nodes, by their
+/// indices.
+type Mapping = Vec<(usize, usize)>;
+
+/// The nodes in the subtrees at `a` and `b` that the cheapest edit script
+/// maps onto each other. `None` when the trees are too large for one.
 ///
 /// What the two trees begin and end with in common is mapped onto itself,
 /// and only what is left between is looked at: two equal roots, and equal
@@ -525,19 +631,16 @@ impl CostModel<Symbol> for Costs {
 /// Two copies of a function that differ in one statement are compared by
 /// that statement.
 fn edit_mapping(
-    left: &PreparedTree,
-    right: &PreparedTree,
+    (left, mut a): (&PreparedTree, usize),
+    (right, mut b): (&PreparedTree, usize),
     table: &SymbolTable,
     costs: &EditCosts,
-) -> Option<Vec<(Option<usize>, Option<usize>)>> {
-    let mut mapping = Vec::with_capacity(left.len().max(right.len()));
-    let (mut a, mut b) = (0, 0);
+) -> Option<Mapping> {
+    let mut mapping = Vec::with_capacity(left.nodes_of(a).len().max(right.nodes_of(b).len()));
     loop {
         let same = |a: usize, b: usize| left.run(left.nodes_of(a)) == right.run(right.nodes_of(b));
-        let mut map_onto = |a: usize, b: usize| {
-            mapping
-                .extend(left.nodes_of(a).zip(right.nodes_of(b)).map(|(a, b)| (Some(a), Some(b))));
-        };
+        let mut map_onto =
+            |a: usize, b: usize| mapping.extend(left.nodes_of(a).zip(right.nodes_of(b)));
         if same(a, b) {
             map_onto(a, b);
             return Some(mapping);
@@ -556,7 +659,7 @@ fn edit_mapping(
             map_onto(a, b);
         }
         if let ([next_a], [next_b]) = (of_a.as_slice(), of_b.as_slice()) {
-            mapping.push((Some(a), Some(b)));
+            mapping.push((a, b));
             (a, b) = (*next_a, *next_b);
             continue;
         }
@@ -572,7 +675,7 @@ fn script_between(
     (right, b, of_b): (&PreparedTree, usize, &[usize]),
     table: &SymbolTable,
     costs: &EditCosts,
-    mapping: &mut Vec<(Option<usize>, Option<usize>)>,
+    mapping: &mut Mapping,
 ) -> Option<()> {
     /// The node at `index` with `children` for the algorithm, which numbers
     /// the nodes in post-order: `order` gets the index of each.
@@ -601,14 +704,213 @@ fn script_between(
         usize::try_from(number).ok()?.checked_sub(1).map(|position| order[position])
     };
     let pairs = apted.try_compute_edit_mapping().ok()?;
-    mapping.extend(pairs.iter().map(|&[a, b]| (index(a, &left_order), index(b, &right_order))));
+    let pairs = pairs.iter().map(|&[a, b]| (index(a, &left_order), index(b, &right_order)));
+    mapping.extend(pairs.filter_map(|(a, b)| Some((a?, b?))));
     Some(())
+}
+
+/// Two trees laid over each other: which node of the one is which of the
+/// other.
+///
+/// An edit script keeps to the order of the nodes. Where two statements have
+/// changed places, or two properties, it finds each in the place of the
+/// other, and every name in them replaced. So the members of each list are
+/// looked for in the whole of the other list, and laid over their like when
+/// the two trees agree more for it. (`open(a); close(b);` agrees as much
+/// with `open(b); close(a);` in either order, and stays: nothing has moved.)
+struct Laid<'t> {
+    left: &'t PreparedTree,
+    right: &'t PreparedTree,
+    onto: HashMap<usize, usize>,
+    back: HashMap<usize, usize>,
+}
+
+impl<'t> Laid<'t> {
+    /// `of` says which of its trees the locals of a function are taken from:
+    /// the one with their numbers, or the one with all of them alike.
+    /// `None` when the trees are too large to tell.
+    fn over(
+        (left, right): (&'t ScriptTree, &'t ScriptTree),
+        of: fn(&'t ScriptTree) -> &'t PreparedTree,
+        table: &SymbolTable,
+        costs: &EditCosts,
+    ) -> Option<Self> {
+        let (onto, back) = (HashMap::new(), HashMap::new());
+        let mut laid = Self { left: of(left), right: of(right), onto, back };
+        let between =
+            |a: usize, b: usize| edit_mapping((of(left), a), (of(right), b), table, costs);
+        laid.lay(between(0, 0)?);
+        // From the outside in: what is inside of a list has its place when
+        // the list has its own.
+        for index in 0..left.roles.len() {
+            let Some(&other) = laid.onto.get(&index) else {
+                continue;
+            };
+            // Two conditions are one when their tests are, or what holds
+            // these.
+            let branches = |tree: &ScriptTree, index: usize| -> Option<Vec<usize>> {
+                let mut conditions = tree.conditions.iter();
+                let condition = conditions
+                    .find(|asked| asked.test == index || tree.parents[asked.test] == Some(index))?;
+                Some(condition.branches().into_iter().flatten().collect())
+            };
+            let lists = [
+                Some((left.members(index), right.members(other), left.ordered[index])),
+                branches(left, index)
+                    .zip(branches(right, other))
+                    .map(|(branches, others)| (branches, others, Ordered::Nothing)),
+            ];
+            for (members, others, ordered) in lists.into_iter().flatten() {
+                let pairs = laid.closest(&members, &others, ordered);
+                let mut mapping = Mapping::new();
+                for &(a, b) in &pairs {
+                    mapping.extend(between(a, b)?);
+                }
+                let lifted = laid.lift(&pairs);
+                let is_better = laid.agreement(&mapping) > laid.agreement(&lifted);
+                laid.lay(if is_better { mapping } else { lifted });
+            }
+        }
+        Some(laid)
+    }
+
+    fn are_like(&self, a: usize, b: usize) -> bool {
+        self.left.symbols()[a] == self.right.symbols()[b]
+    }
+
+    fn are_same(&self, a: usize, b: usize) -> bool {
+        self.left.run(self.left.nodes_of(a)) == self.right.run(self.right.nodes_of(b))
+    }
+
+    /// How many nodes are over their like, less those that are over
+    /// something else.
+    fn agreement(&self, mapping: &Mapping) -> isize {
+        mapping.iter().map(|&(a, b)| if self.are_like(a, b) { 1 } else { -1 }).sum()
+    }
+
+    fn lay(&mut self, mapping: Mapping) {
+        for (a, b) in mapping {
+            self.onto.insert(a, b);
+            self.back.insert(b, a);
+        }
+    }
+
+    /// Takes up everything that is in one of the given subtrees.
+    fn lift(&mut self, pairs: &Mapping) -> Mapping {
+        let mut lifted = Mapping::new();
+        for &(a, b) in pairs {
+            for a in self.left.nodes_of(a) {
+                if let Some(b) = self.onto.remove(&a) {
+                    self.back.remove(&b);
+                    lifted.push((a, b));
+                }
+            }
+            for b in self.right.nodes_of(b) {
+                if let Some(a) = self.back.remove(&b) {
+                    self.onto.remove(&a);
+                    lifted.push((a, b));
+                }
+            }
+        }
+        lifted
+    }
+
+    /// Which members of a list may be which of the other list, when that is
+    /// not what they are laid over.
+    fn closest(&self, members: &[usize], others: &[usize], ordered: Ordered) -> Mapping {
+        // Whoever is over its like stays.
+        let members =
+            members.iter().filter(|a| !self.onto.get(a).is_some_and(|&b| self.are_same(**a, b)));
+        let others =
+            others.iter().filter(|b| !self.back.get(b).is_some_and(|&a| self.are_same(a, **b)));
+        let (members, others): (Vec<usize>, Vec<usize>) =
+            (members.copied().collect(), others.copied().collect());
+        if members.len().max(others.len()) > LONGEST_LIST {
+            return Mapping::new();
+        }
+
+        let sorted = |tree: &PreparedTree, nodes: &[usize]| -> Vec<Vec<u32>> {
+            let symbols = nodes.iter().map(|&node| {
+                let mut symbols = tree.symbols()[tree.nodes_of(node)].to_vec();
+                symbols.sort_unstable();
+                symbols
+            });
+            symbols.collect()
+        };
+        let (of_members, of_others) = (sorted(self.left, &members), sorted(self.right, &others));
+        let have_one_key = |a: usize, b: usize| {
+            let keys = self.left.children(a).next().zip(self.right.children(b).next());
+            keys.is_some_and(|(a, b)| self.are_same(a, b))
+        };
+        let is_over_nothing = |a: usize| !self.left.nodes_of(a).any(|a| self.onto.contains_key(&a));
+        let is_under_nothing =
+            |b: usize| !self.right.nodes_of(b).any(|b| self.back.contains_key(&b));
+        // How much two members agree when they may be one: they are of a
+        // kind, and have the same key or, where they have none, more than
+        // half of what they are in common. What is only here and what is
+        // only there are two things, however alike.
+        let brings = |at: usize, of_other: usize| {
+            let (a, b) = (members[at], others[of_other]);
+            let (symbols, of_b) = (&of_members[at], &of_others[of_other]);
+            let common = count_common(symbols, of_b);
+            let are_two = is_over_nothing(a) && is_under_nothing(b);
+            if !self.are_like(a, b) || are_two {
+                return 0;
+            }
+            match ordered {
+                Ordered::Keyed => {
+                    if have_one_key(a, b) {
+                        common
+                    } else {
+                        0
+                    }
+                }
+                _ if 4 * common > symbols.len() + of_b.len() => {
+                    2 * common - symbols.len().min(of_b.len())
+                }
+                _ => 0,
+            }
+        };
+        let brought: Vec<Vec<usize>> = (0..members.len())
+            .map(|at| (0..others.len()).map(|of_other| brings(at, of_other)).collect())
+            .collect();
+        #[allow(clippy::cast_precision_loss)]
+        let best = best_assignment(members.len(), others.len(), |a, b| brought[a][b] as f64);
+        let mut pairs: Mapping = best.into_iter().map(|(a, b)| (members[a], others[b])).collect();
+        // Where the order says something, what is left on either side is in
+        // each other's place: `a` and `c` in `f(a, b)` against `f(b, c)`.
+        if !matches!(ordered, Ordered::Nothing | Ordered::Keyed) {
+            let of_left = members.iter().filter(|&a| !pairs.iter().any(|pair| pair.0 == *a));
+            let of_right = others.iter().filter(|&b| !pairs.iter().any(|pair| pair.1 == *b));
+            let left_over: Mapping = of_left.copied().zip(of_right.copied()).collect();
+            pairs.extend(left_over);
+        }
+        pairs.retain(|(a, b)| self.onto.get(a) != Some(b));
+        pairs
+    }
+}
+
+/// How many items two sorted lists have in common.
+fn count_common(mut left: &[u32], mut right: &[u32]) -> usize {
+    let mut common = 0;
+    while let ([a, rest_a @ ..], [b, rest_b @ ..]) = (left, right) {
+        match a.cmp(b) {
+            Ordering::Less => left = rest_a,
+            Ordering::Greater => right = rest_b,
+            Ordering::Equal => {
+                common += 1;
+                (left, right) = (rest_a, rest_b);
+            }
+        }
+    }
+    common
 }
 
 /// Which local of `left` each local of `right` is: the one-to-one
 /// correspondence that most places agree on when the two trees are laid over
-/// each other with all locals alike. `None` when the trees are too large to
-/// tell.
+/// each other with all locals alike, and that leaves the callers what they
+/// know (see [`SharedContract::swapped_in`]). `None` when the trees are too
+/// large to tell.
 pub(crate) fn corresponding_locals(
     left: &ScriptTree,
     right: &ScriptTree,
@@ -619,12 +921,10 @@ pub(crate) fn corresponding_locals(
     let declared_alike = |a: usize, b: usize| {
         let values = left.values.get(&a).zip(right.values.get(&b));
         let is_same_value = values.is_some_and(|(a, b)| {
-            let roles = &left.roles[a.clone()];
             // `taxRate(region)`, or a key. Two sums that start at zero are
             // not the same sum, and `rows[index]` is for later.
-            let says_what = roles.iter().any(|role| matches!(role, Role::Name(_)));
-            (says_what || roles == [Role::Other])
-                && left.anonymous.run(a.clone()) == right.anonymous.run(b.clone())
+            let says_what = left.roles[a.clone()].iter().any(|role| matches!(role, Role::Name(_)));
+            says_what && left.anonymous.run(a.clone()) == right.anonymous.run(b.clone())
         });
         let is_same_slot = left.slots.get(&a).zip(right.slots.get(&b)).is_some_and(|(a, b)| a == b);
         match (is_same_value, is_same_slot) {
@@ -633,24 +933,42 @@ pub(crate) fn corresponding_locals(
             _ => DECLARATION,
         }
     };
-    let mut votes: HashMap<(u32, u32), f64> = HashMap::new();
-    for pair in edit_mapping(&left.anonymous, &right.anonymous, table, costs)? {
-        let (Some(a), Some(b)) = pair else {
-            continue;
-        };
+    let contract = SharedContract::between(&left.contract, &right.contract);
+    let alike = contract.alike().into_iter();
+    let mut votes: HashMap<(u32, u32), f64> = alike.map(|locals| (locals, SAME_SLOT)).collect();
+    let laid = Laid::over((left, right), ScriptTree::anonymous, table, costs)?;
+    for (&a, &b) in &laid.onto {
         let (locals, vote) = match (left.roles[a], right.roles[b]) {
             (Role::Local(left), Role::Local(right)) => ((left, right), MENTION),
-            (Role::Declared(left), Role::Declared(right)) => ((left, right), declared_alike(a, b)),
+            (Role::Declared(one), Role::Declared(other)) => {
+                // (What the callers know of both is counted.)
+                let are_known = left.contract.knows(one) && right.contract.knows(other);
+                ((one, other), if are_known { DECLARATION } else { declared_alike(a, b) })
+            }
             _ => continue,
         };
         *votes.entry(locals).or_default() += vote;
     }
     let (of_left, of_right) = (left.local_numbers(), right.local_numbers());
     let most_votes = |votes: &HashMap<(u32, u32), f64>| -> HashMap<u32, u32> {
-        let pairs = best_assignment(of_left.len(), of_right.len(), |a, b| {
-            votes.get(&(of_left[a], of_right[b])).copied().unwrap_or(0.0)
-        });
-        pairs.into_iter().map(|(a, b)| (of_right[b], of_left[a])).collect()
+        let mut settled: HashMap<u32, u32> = HashMap::new();
+        loop {
+            let pairs = best_assignment(of_left.len(), of_right.len(), |a, b| {
+                let (a, b) = (of_left[a], of_right[b]);
+                let vote = votes.get(&(a, b)).copied().unwrap_or(0.0);
+                match settled.get(&b) {
+                    Some(&settled) if settled == a => vote.max(DECLARATION),
+                    None if !settled.values().any(|&settled| settled == a) => vote,
+                    _ => 0.0,
+                }
+            });
+            let found = pairs.into_iter().map(|(a, b)| (of_right[b], of_left[a])).collect();
+            let swapped = contract.swapped_in(&found);
+            if swapped.is_empty() {
+                return found;
+            }
+            settled.extend(swapped.into_iter().map(|(a, b)| (b, a)));
+        }
     };
 
     let mut found = most_votes(&votes);
@@ -687,6 +1005,17 @@ pub(crate) fn corresponding_locals(
         found = next;
     }
     Some(found)
+}
+
+/// Whether the locals of one number are the same for the callers of both
+/// functions. They are numbered in the order they are declared in, which is
+/// none for the keys of an object: `({ from, to }) => to - from` and `({ to,
+/// from }) => from - to` have one tree.
+pub(crate) fn are_numbered_alike(left: &ScriptTree, right: &ScriptTree) -> bool {
+    let of_right: HashSet<u32> = right.local_numbers().into_iter().collect();
+    let common = left.local_numbers().into_iter().filter(|number| of_right.contains(number));
+    let contract = SharedContract::between(&left.contract, &right.contract);
+    contract.swapped_in(&common.map(|number| (number, number)).collect()).is_empty()
 }
 
 /// How many operations of one function the other does to the same two
@@ -727,6 +1056,44 @@ pub(crate) fn rewritten_operations(left: &ScriptTree, right: &ScriptTree) -> usi
     count_changed(operations(left), operations(right), is_rewritten)
 }
 
+/// One of two functions that are laid over each other.
+struct Side<'t> {
+    tree: &'t ScriptTree,
+    /// The node of the other tree that a node is laid over.
+    onto: HashMap<usize, usize>,
+    counts: HashMap<Role, usize>,
+}
+
+impl<'t> Side<'t> {
+    fn new(tree: &'t ScriptTree, onto: HashMap<usize, usize>) -> Self {
+        Self { tree, onto, counts: tree.role_counts() }
+    }
+
+    fn has(&self, role: Role) -> bool {
+        self.counts.contains_key(&role)
+    }
+
+    /// How much more of `role` there is than in the other function.
+    fn surplus(&self, other: &Side, role: Role) -> usize {
+        let count = |side: &Side| side.counts.get(&role).copied().unwrap_or(0);
+        count(self).saturating_sub(count(other))
+    }
+
+    /// Whether the node at `index`, a comparison without a counterpart, is
+    /// what the other function does without: `if (rows.length > 1)` for `if
+    /// (rows.length)`. The value has a counterpart, in the place of the
+    /// comparison.
+    fn is_compared_only_here(&self, index: usize, other: &Side) -> bool {
+        let place = self.tree.parents[index].and_then(|parent| self.onto.get(&parent));
+        self.tree.ordered[index] == Ordered::Compared
+            && place.is_some()
+            && self.tree.prepared.children(index).any(|operand| {
+                let value = self.onto.get(&operand);
+                value.is_some_and(|&value| other.tree.parents[value].as_ref() == place)
+            })
+    }
+}
+
 /// How many of the nodes that carry the behavior of a function the cheapest
 /// edit script replaces: a name by another, a variable by another, an
 /// operator by another, a regular expression by another, a condition by its
@@ -739,72 +1106,76 @@ pub(crate) fn replacements(
     table: &SymbolTable,
     costs: &EditCosts,
 ) -> usize {
-    let Some(mapping) = edit_mapping(&left.prepared, &right.prepared, table, costs) else {
+    let Some(laid) = Laid::over((left, right), ScriptTree::prepared, table, costs) else {
         return 0;
     };
-    let (left_counts, right_counts) = (left.role_counts(), right.role_counts());
-    // How much more of something the one function has than the other.
-    let surplus = |counts: &HashMap<Role, usize>, other: &HashMap<Role, usize>, role: Role| {
-        let count = |counts: &HashMap<Role, usize>| counts.get(&role).copied().unwrap_or(0);
-        count(counts).saturating_sub(count(other))
-    };
-    let more_in_left = |role: Role| surplus(&left_counts, &right_counts, role);
-    let more_in_right = |role: Role| surplus(&right_counts, &left_counts, role);
+    let (left, right) = (Side::new(left, laid.onto), Side::new(right, laid.back));
     let is_known = |local: u32| {
         let declared = Role::Declared(local);
-        left_counts.contains_key(&declared) && right_counts.contains_key(&declared)
+        left.has(declared) && right.has(declared)
     };
     // Whether one of the two in the place of the other is one behavior in the
-    // place of another. A name where a literal was is no such thing — that
-    // is how a constant becomes a parameter — and neither is a parameter
-    // where a name was, unless the other function has that parameter too and
-    // leaves it out here.
-    let is_another = |before: Role, after: Role| match (before, after) {
+    // place of another of its kind.
+    let are_of_a_kind = |before: Role, after: Role| match (before, after) {
         (Role::Name(_), Role::Name(_))
         | (Role::Regex(_), Role::Regex(_))
         | (Role::Local(_), Role::Local(_))
         | (Role::Operator(_) | Role::Negation, Role::Operator(_) | Role::Negation) => {
             before != after
         }
+        _ => false,
+    };
+    // … or a variable in the place of a name. A name where a literal was is
+    // no such thing — that is how a constant becomes a parameter — and
+    // neither is a parameter where a name was, unless the other function has
+    // that parameter too and leaves it out here.
+    let is_another = |before: Role, after: Role| match (before, after) {
         (Role::Local(local), Role::Name(_)) | (Role::Name(_), Role::Local(local)) => {
             is_known(local)
         }
-        _ => false,
+        _ => are_of_a_kind(before, after),
     };
     // In the same place: what holds the one is what holds the other. `new
     // Uint8Array(0)` and a constant that is one are both names somewhere.
-    let (left_parents, right_parents) = (left.prepared.parents(), right.prepared.parents());
-    let onto: HashMap<usize, usize> = mapping.iter().filter_map(|&(a, b)| Some((a?, b?))).collect();
-    let in_one_place = |a: usize, b: usize| match (left_parents[a], right_parents[b]) {
-        (Some(a), Some(b)) => onto.get(&a) == Some(&b),
+    let in_one_place = |a: usize, b: usize| match (left.tree.parents[a], right.tree.parents[b]) {
+        (Some(a), Some(b)) => left.onto.get(&a) == Some(&b),
         _ => false,
     };
     // What the one function has less of where one thing is in the place of
-    // another, and what it has more of. The two sides of `const x = to.x -
-    // from.x; const y = to.y - from.y;` stand against each other in any
-    // order, so what is lost here may be got there: only the difference is
-    // replaced. And of several scripts that are equally cheap, the one found
-    // may put `admin` in the place of `hash` where `{ admin, hash }` stands
-    // against `{ hash }`: what is replaced is also less in the function as a
-    // whole, and what replaces it more.
+    // another, and what it has more of. Of several scripts that are equally
+    // cheap, the one found may put `admin` in the place of `hash` where `{
+    // admin, hash }` stands against `{ hash }`: what is replaced is also less
+    // in the function as a whole, and what replaces it more — or it is got
+    // in one place as often as it is lost in another, as in `open(from);
+    // close(to);` against `open(to); close(from);`.
+    let inverted = inverted_conditions(left.tree, right.tree);
     let mut balance: HashMap<Role, isize> = HashMap::new();
-    for (&a, &b) in &onto {
-        let (before, after) = (left.roles[a], right.roles[b]);
-        if is_another(before, after) && in_one_place(a, b) {
-            *balance.entry(before).or_default() -= 1;
-            *balance.entry(after).or_default() += 1;
+    let mut exchanged: HashMap<Role, (usize, usize)> = HashMap::new();
+    for (&a, &b) in &left.onto {
+        let (before, after) = (left.tree.roles[a], right.tree.roles[b]);
+        if !is_another(before, after) || !in_one_place(a, b) {
+            continue;
+        }
+        *balance.entry(before).or_default() -= 1;
+        *balance.entry(after).or_default() += 1;
+        // (The branches of a condition and of its negation are in each
+        // other's place too; that counts below.)
+        if inverted == 0 && are_of_a_kind(before, after) {
+            exchanged.entry(before).or_default().0 += 1;
+            exchanged.entry(after).or_default().1 += 1;
         }
     }
     let renamed_of = |is_of_kind: fn(&Role) -> bool| -> usize {
         let (mut lost, mut got) = (0, 0);
         for (&role, &change) in balance.iter().filter(|(role, _)| is_of_kind(role)) {
             if change < 0 {
-                lost += change.unsigned_abs().min(more_in_left(role));
+                lost += change.unsigned_abs().min(left.surplus(&right, role));
             } else {
-                got += change.unsigned_abs().min(more_in_right(role));
+                got += change.unsigned_abs().min(right.surplus(&left, role));
             }
         }
-        lost.min(got)
+        let exchanged = exchanged.iter().filter(|(role, _)| is_of_kind(role));
+        lost.min(got) + exchanged.map(|(_, (lost, got))| lost.min(got)).sum::<usize>()
     };
     let renamed = renamed_of(|role| matches!(role, Role::Name(_) | Role::Local(_)))
         + renamed_of(|role| matches!(role, Role::Operator(_) | Role::Negation))
@@ -816,78 +1187,60 @@ pub(crate) fn replacements(
     // have may hold what the expression gives.)
     let filled_differently = |a: usize, b: usize| {
         let (of_a, of_b): (Vec<usize>, Vec<usize>) =
-            (left.prepared.children(a).collect(), right.prepared.children(b).collect());
-        if left.prepared.symbols()[a] != right.prepared.symbols()[b] || of_a.len() != of_b.len() {
+            (left.tree.prepared.children(a).collect(), right.tree.prepared.children(b).collect());
+        let symbols = (left.tree.prepared.symbols()[a], right.tree.prepared.symbols()[b]);
+        if symbols.0 != symbols.1 || of_a.len() != of_b.len() {
             return 0;
         }
         let is_expression = |tree: &ScriptTree, index: usize| {
-            tree.prepared.nodes_of(index).len() > 1
-                && tree.roles[tree.prepared.nodes_of(index)]
+            let nodes = tree.prepared.nodes_of(index);
+            nodes.len() > 1
+                && tree.roles[nodes]
                     .iter()
                     .any(|role| matches!(role, Role::Name(_) | Role::Local(_)))
         };
         let slots = of_a.into_iter().zip(of_b);
         slots
-            .filter(|&(a, b)| match (left.roles[a], right.roles[b]) {
-                (Role::Local(local), _) if is_expression(right, b) => {
-                    is_known(local) && more_in_left(Role::Local(local)) > 0
+            .filter(|&(a, b)| match (left.tree.roles[a], right.tree.roles[b]) {
+                (local @ Role::Local(number), _) if is_expression(right.tree, b) => {
+                    is_known(number) && left.surplus(&right, local) > 0
                 }
-                (_, Role::Local(local)) if is_expression(left, a) => {
-                    is_known(local) && more_in_right(Role::Local(local)) > 0
+                (_, local @ Role::Local(number)) if is_expression(left.tree, a) => {
+                    is_known(number) && right.surplus(&left, local) > 0
                 }
                 _ => false,
             })
             .count()
     };
-    // A value where the other function asks whether it is over a limit: `if
-    // (rows.length)` for `if (rows.length > 1)`. The comparison, the node at
-    // `index` of `tree`, has no counterpart in the other function; the value
-    // has, in the place of the comparison.
-    let is_compared_here = |tree: &ScriptTree,
-                            parents: &[Option<usize>],
-                            other_parents: &[Option<usize>],
-                            counterpart: &HashMap<usize, usize>,
-                            index: usize| {
-        let place = parents[index].and_then(|parent| counterpart.get(&parent));
-        tree.ordered[index] == Ordered::Compared
-            && place.is_some()
-            && tree.prepared.children(index).any(|operand| {
-                let value = counterpart.get(&operand);
-                value.is_some_and(|&value| other_parents[value].as_ref() == place)
-            })
+    let count_only_in = |side: &Side, other: &Side| {
+        let is_changed = |&index: &usize| {
+            side.tree.roles[index] == Role::Negation && side.surplus(other, Role::Negation) > 0
+                || side.is_compared_only_here(index, other)
+        };
+        let nodes = 0..side.tree.roles.len();
+        nodes.filter(|index| !side.onto.contains_key(index)).filter(is_changed).count()
     };
-    let back: HashMap<usize, usize> = onto.iter().map(|(&a, &b)| (b, a)).collect();
-    let replaced: usize = mapping
-        .into_iter()
-        .map(|pair| match pair {
-            (Some(a), Some(b)) => {
-                let is_reordered =
-                    is_reordered(left.ordered_children(a), right.ordered_children(b));
-                usize::from(is_reordered) + filled_differently(a, b)
-            }
-            (Some(a), None) => usize::from(
-                left.roles[a] == Role::Negation && more_in_left(Role::Negation) > 0
-                    || is_compared_here(left, &left_parents, &right_parents, &onto, a),
-            ),
-            (None, Some(b)) => usize::from(
-                right.roles[b] == Role::Negation && more_in_right(Role::Negation) > 0
-                    || is_compared_here(right, &right_parents, &left_parents, &back, b),
-            ),
-            (None, None) => 0,
+    let replaced: usize = left
+        .onto
+        .iter()
+        .map(|(&a, &b)| {
+            let is_reordered =
+                is_reordered(left.tree.ordered_children(a), right.tree.ordered_children(b));
+            usize::from(is_reordered) + filled_differently(a, b)
         })
         .sum();
+    let replaced = replaced + count_only_in(&left, &right) + count_only_in(&right, &left);
 
     // `a || b` in the place of `a && b` regroups the conditions around it, so
     // the two are not in one place; what one function has more of the one
     // and the other more of the other is replaced wherever it is.
-    let logical = |counts: &HashMap<Role, usize>, more: &dyn Fn(Role) -> usize| -> usize {
-        let roles = counts.keys().filter(|role| matches!(role, Role::Logical(_)));
-        roles.map(|&role| more(role)).sum()
+    let more_logic = |side: &Side, other: &Side| -> usize {
+        let roles = side.counts.keys().filter(|role| matches!(role, Role::Logical(_)));
+        roles.map(|&role| side.surplus(other, role)).sum()
     };
-    let regrouped =
-        logical(&left_counts, &more_in_left).min(logical(&right_counts, &more_in_right));
+    let regrouped = more_logic(&left, &right).min(more_logic(&right, &left));
 
-    renamed + replaced + regrouped + inverted_conditions(left, right)
+    renamed + replaced + regrouped + inverted
 }
 
 /// Whether the two lists hold the same nodes in another order.
@@ -919,7 +1272,7 @@ fn inverted_conditions(left: &ScriptTree, right: &ScriptTree) -> usize {
     }
     fn conditions(tree: &ScriptTree) -> Vec<Reading<'_>> {
         let conditions = tree.conditions.iter().map(|condition| {
-            let branches = [condition.holds, condition.fails];
+            let branches = condition.branches();
             let anonymous = |index| tree.anonymous.run(tree.anonymous.nodes_of(index));
             Reading {
                 test: tree.subtree(condition.test),
@@ -967,7 +1320,8 @@ fn count_changed<T: PartialEq>(
 /// Whether the two bodies are the same statements in another order, and two
 /// of those that changed places use a name in common: `total += fee; total
 /// *= rate;` is not the reverse, while two constants that only read may
-/// change places freely, whatever both of them read.
+/// change places freely, whatever both of them read — unless one reads the
+/// other.
 ///
 /// `right` is in the names of `left` (see [`ScriptTree::in_the_names_of`]).
 pub(crate) fn reorders_dependent_statements(left: &ScriptTree, right: &ScriptTree) -> bool {
@@ -1008,11 +1362,21 @@ pub(crate) fn reorders_dependent_statements(left: &ScriptTree, right: &ScriptTre
         })
         .collect();
     let only_reads = |statement: usize| left.statements[statement].1;
+    let reads_what_is_declared_by = |reader: usize, statement: usize| {
+        let nodes = left.prepared.nodes_of(left.statements[statement].0);
+        left.roles[nodes].iter().any(|role| {
+            matches!(role, Role::Declared(number) if names[reader].contains(&Role::Local(*number)))
+        })
+    };
     (0..places.len()).any(|first| {
         (first + 1..places.len()).any(|second| {
-            places[first] > places[second]
-                && !(only_reads(first) && only_reads(second))
-                && !names[first].is_disjoint(&names[second])
+            let are_constants = only_reads(first) && only_reads(second);
+            let depend = if are_constants {
+                reads_what_is_declared_by(second, first) || reads_what_is_declared_by(first, second)
+            } else {
+                !names[first].is_disjoint(&names[second])
+            };
+            places[first] > places[second] && depend
         })
     })
 }
@@ -1020,18 +1384,23 @@ pub(crate) fn reorders_dependent_statements(left: &ScriptTree, right: &ScriptTre
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::function_comparator::spellings_of_parameters;
+    use crate::function_extractor::extract_functions;
     use crate::parser::parse_and_convert_to_tree_canonical;
+
+    /// The tree of the function `code` declares.
+    fn script(code: &str, table: &mut SymbolTable) -> ScriptTree {
+        let tree = parse_and_convert_to_tree_canonical("test.ts", code).unwrap();
+        let function = extract_functions("test.ts", code).unwrap().remove(0);
+        ScriptTree::of(&tree, &spellings_of_parameters(&function, code), table)
+    }
 
     const COSTS: EditCosts = EditCosts { rename_cost: 0.3, delete_cost: 1.0, insert_cost: 1.0 };
 
     /// The trees of two functions, the second in the names of the first.
     fn scripts(left: &str, right: &str) -> (ScriptTree, ScriptTree, SymbolTable) {
         let mut table = SymbolTable::new();
-        let mut script = |code: &str| {
-            let tree = parse_and_convert_to_tree_canonical("test.ts", code).unwrap();
-            ScriptTree::of(&tree, &mut table)
-        };
-        let (left, right) = (script(left), script(right));
+        let (left, right) = (script(left, &mut table), script(right, &mut table));
         let locals = corresponding_locals(&left, &right, &table, &COSTS).unwrap();
         let right = right.in_the_names_of(&left, &locals, &mut table);
         (left, right, table)
@@ -1161,6 +1530,76 @@ mod tests {
         assert_eq!(rewritten("log(a / b, b / a);", "log(b / a, a / b);"), 0);
         assert_eq!(rewritten(&both("a < b"), &both("a < b.size")), 0);
         assert_eq!(rewritten(&both("a < b"), &both("a < b || b < a")), 0);
+    }
+
+    #[test]
+    fn two_things_in_each_others_place_are_replaced() {
+        for (left, right) in [
+            ("open(a); log(1); return close(b);", "open(b); log(1); return close(a);"),
+            ("const c = a.get(); return go(c, b);", "const c = b.get(); return go(c, a);"),
+            ("return { from: a, to: b };", "return { from: b, to: a };"),
+            ("return { from: a.x, to: a.y };", "return { from: a.y, to: a.x };"),
+            ("open(a.x); return close(a.y);", "open(a.y); return close(a.x);"),
+            ("up(a + 1); return b - 1;", "up(a - 1); return b + 1;"),
+            ("return a(b);", "return b(a);"),
+            ("a.at = b.at;", "b.at = a.at;"),
+            ("return a[b];", "return b[a];"),
+            (
+                "return a.map((x) => up(x)).filter((x) => down(x));",
+                "return a.map((x) => down(x)).filter((x) => up(x));",
+            ),
+        ] {
+            assert_eq!(replaced_in(("a, b", left), ("a, b", right)), 2, "{left}\n{right}");
+        }
+        // A function is known by what it does, not by where it is used, and
+        // is no parameter of another.
+        assert_eq!(
+            replaced_in(
+                ("a", "function up(x) { return go(x); } return (e) => { const s = code(e, up); return s; };"),
+                ("a", "function up(x) { return go(x); } return (e) => { const s = code(up, e); return s; };"),
+            ),
+            1
+        );
+        // All of three, in a circle.
+        assert_eq!(
+            replaced_in(
+                ("a, b, c", "one(a); two(b); three(c);"),
+                ("a, b, c", "one(b); two(c); three(a);")
+            ),
+            3
+        );
+        // What has only changed its place is what it was, also when there is
+        // more to it now.
+        for (left, right) in [
+            ("open(a); log(1); close(b);", "close(b); log(1); open(a);"),
+            ("return { from: a, to: b };", "return { to: b, from: a };"),
+            ("return '<' + a.x + '|' + a.y + '>';", "return '<' + a.y + '|' + a.x + '>';"),
+            ("return a.x && a.y && b.z;", "return b.z && a.y && a.x;"),
+            (
+                "up((x) => x.up(a)); down((x) => x.go(b));",
+                "down((x) => x.go(b)); up((x) => x.up(a));",
+            ),
+            (
+                "open(a); const c = close(b); return c;",
+                "const c = close(b, 1); open(a, true); return c;",
+            ),
+            (
+                "return { from: up(a), to: down(b) };",
+                "return { to: down(b, 1), size: 2, from: up(a) };",
+            ),
+            // One that is gone here, and one that has come there.
+            ("log(a.x); go(a, b); up(b);", "go(a, b); up(b); trace(b.y);"),
+            ("return { x: a.x, y: a.y, at: a.at };", "return { size: b.size, x: a.x, y: a.y };"),
+            // A property is known by its key: `x` was left as it is, and `y`
+            // set, and now it is the other way round.
+            ("return { x: b, y: a.y, at: 1 };", "return { x: a.x, y: b, at: 1 };"),
+            (
+                "if (a) return keep(b); return go(a, b);",
+                "if (isNo(a)) return go(a, b); return keep(b.x);",
+            ),
+        ] {
+            assert_eq!(replaced_in(("a, b", left), ("a, b", right)), 0, "{left}\n{right}");
+        }
     }
 
     #[test]
@@ -1307,6 +1746,72 @@ mod tests {
     }
 
     #[test]
+    fn parameters_change_places_only_for_a_reason() {
+        let ascending = "if (a.rank < b.rank) return -1; if (a.rank > b.rank) return 1; if (a.id < b.id) return -1; if (a.id > b.id) return 1; return 0;";
+        let turned = ascending.replace("a.", "_.").replace("b.", "a.").replace("_.", "b.");
+        // Each function is the other with its two parameters in each other's
+        // place, and sorts the other way round.
+        for (left, right) in [
+            ("a, b", "a, b"),
+            ("a: Item, b: Item", "a: Item, b: Item"),
+            ("a: Item, b", "a, b: Item"),
+        ] {
+            assert!(replaced_in((left, ascending), (right, &turned)) > 0, "{left} / {right}");
+        }
+        // So it is when they are called something else.
+        let renamed = turned.replace("a.", "one.").replace("b.", "two.");
+        assert!(
+            replaced_in(("a: Item, b: Item", ascending), ("one: Item, two: Item", &renamed)) > 0
+        );
+        assert!(replaced_in(("a, b", ascending), ("one, two", &renamed)) > 0);
+        // In a longer list the names still tell.
+        assert!(replaced_in(("a, b", ascending), ("log, a, b", &turned)) > 0);
+
+        // The same names, or types that only fit in the other place.
+        let page = "if (rows.length < limit) return rows; trace(rows, limit); if (limit < 1) return []; return rows.slice(0, limit);";
+        assert_eq!(replaced_in(("rows, limit", page), ("limit, rows", page)), 0);
+        let renamed = page.replace("rows", "items").replace("limit", "max");
+        assert_eq!(
+            replaced_in(
+                ("rows: Row[], limit: number", page),
+                ("max: number, items: Row[]", &renamed)
+            ),
+            0
+        );
+        assert_eq!(
+            replaced_in(
+                ("rows: Row[], ...limits: number[]", &page.replace("limit", "limits")),
+                ("items: Row[], ...max: number[]", &renamed)
+            ),
+            0
+        );
+    }
+
+    #[test]
+    fn a_parameter_may_be_a_constant_of_the_copy() {
+        let body = "const page = rows.slice(0, limit); trace(page, limit); return page.length < limit ? page : page.slice(limit);";
+        assert_eq!(
+            replaced_in(
+                ("rows, limit", body),
+                ("rows, options", &format!("const limit = options.limit ?? 10; {body}"))
+            ),
+            0
+        );
+    }
+
+    #[test]
+    fn two_sums_that_start_at_zero_are_told_apart_by_what_they_add_up() {
+        let sums = |first: &str, second: &str| {
+            let loops = "for (const row of rows) { sum += row.amount; tax += row.tax; }";
+            format!("let {first} = 0; let {second} = 0; {loops} return (sum + tax) / 2;")
+        };
+        let [declared, turned] =
+            [sums("sum", "tax"), sums("tax", "sum")].map(|body| ("rows", body));
+        let count = replaced_in((declared.0, &declared.1), (turned.0, &turned.1));
+        assert_eq!(count, 0);
+    }
+
+    #[test]
     fn locals_correspond_by_how_they_are_declared() {
         // Each of the two is mentioned once and in the place of the other,
         // so only where they come from says which is which.
@@ -1355,6 +1860,10 @@ mod tests {
         assert!(!reordered(
             &format!("log(a); {} {} {used}", constants[1], constants[2]),
             &format!("log(a); {} {} {used}", constants[2], constants[1]),
+        ));
+        assert!(reordered(
+            "log(a); const x = a.x; const y = x.y; use(x, x); use(y, y);",
+            "log(a); const y = x.y; const x = a.x; use(x, x); use(y, y);",
         ));
         assert!(reordered(
             &format!("log(a); {} {} {used}", constants[0], constants[1]),
@@ -1409,16 +1918,14 @@ mod tests {
             let tree = random_tree(1 + round % 40, &mut random);
             let other = mutated(&tree, &mut random);
             let (left, right) = (table.prepare(&tree), table.prepare(&other));
-            let cost = |mapping: &[(Option<usize>, Option<usize>)]| -> f64 {
-                let steps = mapping.iter().map(|&pair| match pair {
-                    (Some(a), Some(b)) => {
-                        let [a, b] =
-                            [left.symbols()[a], right.symbols()[b]].map(|s| table.described(s));
-                        a.rename_cost(b, &COSTS)
-                    }
-                    _ => 1.0,
+            let cost = |mapping: &Mapping| -> f64 {
+                let renames = mapping.iter().map(|&(a, b)| {
+                    let [a, b] =
+                        [left.symbols()[a], right.symbols()[b]].map(|s| table.described(s));
+                    a.rename_cost(b, &COSTS)
                 });
-                steps.sum()
+                let alone = left.len() + right.len() - 2 * mapping.len();
+                renames.sum::<f64>() + f64::from(u32::try_from(alone).unwrap())
             };
             let mut whole = Vec::new();
             let children = |tree: &PreparedTree| tree.children(0).collect::<Vec<_>>();
@@ -1430,22 +1937,17 @@ mod tests {
                 &mut whole,
             )
             .unwrap();
-            let found = edit_mapping(&left, &right, &table, &COSTS).unwrap();
+            let found = edit_mapping((&left, 0), (&right, 0), &table, &COSTS).unwrap();
             assert!(
                 (cost(&whole) - cost(&found)).abs() < 1e-4,
                 "{} / {}",
                 cost(&whole),
                 cost(&found)
             );
-            // Every node is accounted for once.
-            let sides: [Vec<usize>; 2] = [
-                found.iter().filter_map(|pair| pair.0).collect(),
-                found.iter().filter_map(|pair| pair.1).collect(),
-            ];
-            for (mut nodes, tree) in sides.into_iter().zip([&left, &right]) {
-                nodes.sort_unstable();
-                assert_eq!(nodes, (0..tree.len()).collect::<Vec<_>>());
-            }
+            // No node is there twice.
+            let (of_left, of_right): (HashSet<usize>, HashSet<usize>) =
+                found.iter().copied().unzip();
+            assert_eq!([of_left.len(), of_right.len()], [found.len(); 2]);
             shorter += usize::from(cost(&found) > 0.0);
         }
         assert!(shorter > 200, "{shorter} pairs differ");
@@ -1460,11 +1962,8 @@ mod tests {
             format!("function f(x) {{ return [{}]; }}", rows.join(", "))
         };
         let mut symbols = SymbolTable::new();
-        let mut script = |code: &str| {
-            let tree = parse_and_convert_to_tree_canonical("test.ts", code).unwrap();
-            ScriptTree::of(&tree, &mut symbols)
-        };
-        let (left, right) = (script(&table(2_000)), script(&table(2_001)));
+        let (left, right) =
+            (script(&table(2_000), &mut symbols), script(&table(2_001), &mut symbols));
         assert!(corresponding_locals(&left, &right, &symbols, &COSTS).is_none());
         assert_eq!(replacements(&left, &right, &symbols, &COSTS), 0);
         // Equal ones need none.

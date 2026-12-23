@@ -49,7 +49,8 @@ fn test_extract_functions() {
     let add_func = functions.iter().find(|f| f.name == "add").unwrap();
     assert_eq!(add_func.class_name, None);
     assert_eq!(add_func.function_type, FunctionType::Function);
-    assert_eq!(add_func.parameters, vec!["a", "b"]);
+    let names: Vec<_> = add_func.parameters.iter().map(|p| p.name.as_deref()).collect();
+    assert_eq!(names, [Some("a"), Some("b")]);
 
     let multiply_func = functions.iter().find(|f| f.name == "multiply").unwrap();
     assert_eq!(multiply_func.function_type, FunctionType::Arrow);
@@ -2334,5 +2335,107 @@ export async function {name}(accounts: Accounts, id: string): Promise<string> {{
         let similarity =
             similarity_in(&format!("{}{}", read("ownerOf", left), read("payerOf", right)));
         assert!(similarity <= 0.75, "got {similarity} for {left}");
+    }
+}
+
+#[test]
+fn a_function_is_found_at_the_threshold_whatever_an_edit_costs() {
+    // Where nodes come for nothing, the trees with all locals alike are at
+    // no distance and score less for it than the named ones.
+    let code = r"
+function f(a) { audit(); record(); publish(); return a; }
+function g(p0, p1, p2, p3, p4, p5, a) {
+    audit(); record(); publish(); return a;
+}
+";
+    let functions = extract_functions("test.ts", code).unwrap();
+    let options = TSEDOptions {
+        costs: crate::tree_distance::EditCosts {
+            rename_cost: 0.3,
+            delete_cost: 1.0,
+            insert_cost: 0.0,
+        },
+        min_lines: 1,
+        size_penalty: false,
+        ..Default::default()
+    };
+    let similarity = compare_functions(&functions[0], &functions[1], code, code, &options).unwrap();
+    let reported = |threshold: f64| {
+        !find_similar_functions_in_file("test.ts", code, threshold, &options).unwrap().is_empty()
+    };
+    assert!(reported(similarity - 1e-6), "a score of {similarity} is not found below it");
+    assert!(!reported(similarity + 1e-6), "a score of {similarity} is found above it");
+}
+
+#[test]
+fn two_things_the_callers_know_are_not_each_other() {
+    // What they are given they do the same to, but for which is which: the
+    // two orders, and a component with its texts the other way round.
+    let twins = |given: (&str, &str), body: &str, turned: &str| {
+        similarity_in(&format!(
+            "export function one({}) {{{body}}}\nexport function two({}) {{{turned}}}\n",
+            given.0, given.1
+        ))
+    };
+    let order = |a: &str, b: &str| {
+        format!(
+            r"
+    if ({a}.rank < {b}.rank) return -1;
+    if ({a}.rank > {b}.rank) return 1;
+    if ({a}.name < {b}.name) return -1;
+    if ({a}.name > {b}.name) return 1;
+    return 0;
+"
+        )
+    };
+    let opened = |a: &str, b: &str| {
+        format!(
+            r"
+    const source = open({a}.path);
+    const target = create({b});
+    audit(source, target);
+    return target.write(source);
+"
+        )
+    };
+    for given in [("a: Item, b: Item", "a: Item, b: Item"), ("{ a, b }: Pair", "{ a, b }: Pair")] {
+        for body in [&order as &dyn Fn(&str, &str) -> String, &opened] {
+            assert!((twins(given, &body("a", "b"), &body("a", "b")) - 1.0).abs() < 1e-9);
+            let turned = twins(given, &body("a", "b"), &body("b", "a"));
+            assert!(turned < 0.8, "got {turned} for {given:?}: {}", body("b", "a"));
+        }
+    }
+    // The keys of an object have no order of their own, so the two would be
+    // one tree by the order they are declared in.
+    let turned = twins(("{ a, b }", "{ b, a }"), &order("a", "b"), &order("b", "a"));
+    assert!(turned < 0.8, "got {turned}");
+    assert!(twins(("{ a, b }", "{ b, a }"), &order("a", "b"), &order("a", "b")) > 0.95);
+}
+
+#[test]
+fn a_parameter_list_may_be_written_in_another_order() {
+    for (list, other, body) in [
+        // The one parameter that is used, in the one place that uses it.
+        (
+            "_: unknown, row: Row",
+            "row: Row, _: unknown",
+            "const cells = split(row); if (cells.length === 0) { return []; } return cells.map(trim);",
+        ),
+        // What is taken out of a parameter goes with it.
+        (
+            "a, b",
+            "b, a",
+            "const { id: one, ...left } = a; const { id: two, ...right } = b; return equal(left, right) && one === two;",
+        ),
+        (
+            "_index: number, onMessage: (data: Data) => void, onError: (error: Error) => void",
+            "onMessage: (data: Data) => void, onError: (error: Error) => void, _index: number",
+            "worker.onmessage = (e) => onMessage(e.data); worker.onerror = (e) => onError(e.error); return worker;",
+        ),
+    ] {
+        let similarity = similarity_in(&format!(
+            "export function one({list}) {{ {body} }}\nexport function two({other}) {{ {body} }}\n"
+        ));
+        assert!(similarity > 0.9, "got {similarity} for {other}");
     }
 }

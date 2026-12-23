@@ -23,6 +23,7 @@
 mod assignment;
 mod class_comparator;
 mod class_extractor;
+mod contract;
 mod declarations;
 mod edit_script;
 mod function_atoms;

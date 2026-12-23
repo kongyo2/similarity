@@ -3,18 +3,21 @@
 use std::cell::OnceCell;
 use std::rc::Rc;
 
+use crate::contract::ParameterSpelling;
 use crate::edit_script::{
-    corresponding_locals, reorders_dependent_statements, replacements, rewritten_operations,
-    ScriptTree,
+    are_numbered_alike, corresponding_locals, reorders_dependent_statements, replacements,
+    rewritten_operations, ScriptTree,
 };
 use crate::function_atoms::AtomSets;
 #[cfg(test)]
 use crate::function_extractor::extract_functions;
 use crate::function_extractor::FunctionDefinition;
 use crate::function_fragment::{is_function_like_node, parse_function_for_comparison};
+use crate::source::slice;
 use crate::tree::TreeNode;
 use crate::tree_distance::SymbolTable;
 use crate::tsed::{prepared_tsed, prepared_tsed_with_threshold, TSEDOptions};
+use crate::type_syntax::{spell, Names};
 
 #[derive(Debug, Clone)]
 pub struct SimilarityResult {
@@ -44,8 +47,9 @@ struct View {
 }
 
 impl View {
-    fn of(tree: Rc<TreeNode>, symbols: &mut SymbolTable) -> Self {
-        Self { script: ScriptTree::of(&tree, symbols), tree, atoms: OnceCell::new() }
+    fn of(tree: Rc<TreeNode>, parameters: &[ParameterSpelling], symbols: &mut SymbolTable) -> Self {
+        let script = ScriptTree::of(&tree, parameters, symbols);
+        Self { script, tree, atoms: OnceCell::new() }
     }
 
     /// Number of nodes of the tree.
@@ -84,10 +88,11 @@ impl<'a> ComparableFunction<'a> {
         symbols: &mut SymbolTable,
     ) -> Result<Self, String> {
         let views = parse_function_for_comparison(filename, func, source)?;
+        let parameters = spellings_of_parameters(func, source);
         Ok(Self {
             func,
-            view: View::of(views.tree, symbols),
-            with_loops: views.with_loops.map(|tree| View::of(tree, symbols)),
+            view: View::of(views.tree, &parameters, symbols),
+            with_loops: views.with_loops.map(|tree| View::of(tree, &parameters, symbols)),
             yields_promise: OnceCell::new(),
         })
     }
@@ -108,6 +113,22 @@ impl<'a> ComparableFunction<'a> {
                 fragment_awaits(&self.view.tree) || fragment_returns_promise(&self.view.tree)
             })
     }
+}
+
+/// The parameters of `func`, their types in the canonical spelling.
+pub(crate) fn spellings_of_parameters(
+    func: &FunctionDefinition,
+    source: &str,
+) -> Vec<ParameterSpelling> {
+    let names = Names { declared: &func.type_parameters, ..Names::default() };
+    let parameters = func.parameters.iter().map(|parameter| ParameterSpelling {
+        name: parameter.name.clone(),
+        type_spelling: parameter
+            .type_span
+            .and_then(|span| slice(source, span))
+            .map(|text| spell(text, names)),
+    });
+    parameters.collect()
 }
 
 /// The similarity of two functions, each parsed from its own source.
@@ -219,7 +240,9 @@ fn score_views(
     }
     // …or when the trees are with all locals alike, which is as close as any
     // naming of the locals can bring them; the distance can give up at
-    // exactly the threshold.
+    // exactly the threshold. (Where nodes come or go for free, two trees of
+    // different size may be at no distance, and score less for it than at a
+    // small one.)
     let (left_script, right_script) = (&left_view.script, &right_view.script);
     let bound = prepared_tsed_with_threshold(
         left_script.anonymous(),
@@ -228,7 +251,8 @@ fn score_views(
         options,
         threshold,
     );
-    if with_line_penalty(bound, left, right, options) < threshold {
+    let is_bound = options.costs.delete_cost > 0.0 && options.costs.insert_cost > 0.0;
+    if is_bound && with_line_penalty(bound, left, right, options) < threshold {
         return 0.0;
     }
 
@@ -236,23 +260,47 @@ fn score_views(
     // same ones line up. When they do not, they are named by what takes
     // whose place: what is another local by its number alone — because one
     // of the two copies declares one more before it — is the same local.
-    let mut similarity =
-        prepared_tsed(left_script.prepared(), right_script.prepared(), symbols, options);
-    let mut renamed = None;
-    if similarity < bound {
-        if let Some(locals) =
-            corresponding_locals(left_script, right_script, symbols, &options.costs)
-        {
-            let script = right_script.in_the_names_of(left_script, &locals, symbols);
-            let named = prepared_tsed(left_script.prepared(), script.prepared(), symbols, options);
-            if named >= similarity {
-                similarity = named;
-                renamed = Some(script);
-            }
-        }
+    //
+    // Which of the two names what stands in the place of something else is
+    // not always the one that is closer: a parameter list in another order
+    // differs in every parameter, and in the one place that uses one of them
+    // when they go by their places.
+    let score = |right_script: &ScriptTree, symbols: &SymbolTable| {
+        score_scripts((left, left_script), (right, right_script), cap, symbols, options, threshold)
+    };
+    let numbered = prepared_tsed(left_script.prepared(), right_script.prepared(), symbols, options);
+    let are_numbered_alike = are_numbered_alike(left_script, right_script);
+    if are_numbered_alike && is_bound && numbered >= bound {
+        return score(right_script, symbols);
     }
-    let right_script = renamed.as_ref().unwrap_or(right_script);
-    similarity = with_line_penalty(similarity, left, right, options);
+    let Some(locals) = corresponding_locals(left_script, right_script, symbols, &options.costs)
+    else {
+        return score(right_script, symbols);
+    };
+    let named = right_script.in_the_names_of(left_script, &locals, symbols);
+    let similarity = score(&named, symbols);
+    // (Two readings, unless every local has kept its number.)
+    if are_numbered_alike && named.prepared() != right_script.prepared() {
+        similarity.max(score(right_script, symbols))
+    } else {
+        similarity
+    }
+}
+
+/// The similarity of two functions whose locals of one number are the same
+/// local. `cap` is the [`behavior_cap`] of the two.
+#[allow(clippy::cast_precision_loss)]
+fn score_scripts(
+    (left, left_script): (&ComparableFunction, &ScriptTree),
+    (right, right_script): (&ComparableFunction, &ScriptTree),
+    cap: f64,
+    symbols: &SymbolTable,
+    options: &TSEDOptions,
+    threshold: f64,
+) -> f64 {
+    let similarity =
+        prepared_tsed(left_script.prepared(), right_script.prepared(), symbols, options);
+    let mut similarity = with_line_penalty(similarity, left, right, options);
     if similarity < threshold {
         return 0.0;
     }

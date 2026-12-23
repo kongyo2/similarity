@@ -4,13 +4,22 @@
 
 use oxc_ast::ast::{
     ArrowFunctionExpression, BindingPattern, Class, FormalParameters, Function, FunctionBody,
-    PropertyKey, TSType, TSTypeAnnotation, TSTypeName,
+    PropertyKey, TSType, TSTypeAnnotation, TSTypeName, TSTypeParameterDeclaration,
 };
 use oxc_span::{GetSpan, Span};
 
 #[cfg(test)]
 use crate::declarations::{extract_declarations, DeclarationKinds};
 use crate::source::{slice, LineIndex};
+
+/// A parameter as the declaration spells it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Parameter {
+    /// `None` for one that is taken apart (`{ id }`).
+    pub name: Option<String>,
+    /// Where its type is written.
+    pub type_span: Option<Span>,
+}
 
 #[derive(Debug, Clone)]
 pub struct FunctionDefinition {
@@ -22,7 +31,10 @@ pub struct FunctionDefinition {
     /// name alone.
     pub name: String,
     pub function_type: FunctionType,
-    pub parameters: Vec<String>,
+    /// The names of its type parameters.
+    pub type_parameters: Vec<String>,
+    /// The parameters in order, a rest parameter last.
+    pub parameters: Vec<Parameter>,
     /// Span of the whole declaration: the function or arrow itself, or the
     /// class or object member that holds it. Its text parses on its own the
     /// way [`Self::form`] says; nested functions sit strictly inside it.
@@ -176,6 +188,7 @@ pub fn extract_functions(
 /// The parts every function form shares, whether it is written as a
 /// `function` or as an arrow.
 pub(crate) struct Callable<'a, 'b> {
+    type_parameters: Option<&'b TSTypeParameterDeclaration<'a>>,
     pub(crate) params: &'b FormalParameters<'a>,
     pub(crate) body: &'b FunctionBody<'a>,
     return_type: Option<&'b TSTypeAnnotation<'a>>,
@@ -193,6 +206,7 @@ impl<'a, 'b> Callable<'a, 'b> {
     /// as a 1.0 duplicate of the next one.
     pub(crate) fn of_function(func: &'b Function<'a>) -> Option<Self> {
         Some(Self {
+            type_parameters: func.type_parameters.as_deref(),
             params: &func.params,
             body: func.body.as_deref()?,
             return_type: func.return_type.as_deref(),
@@ -204,6 +218,7 @@ impl<'a, 'b> Callable<'a, 'b> {
 
     pub(crate) fn of_arrow(arrow: &'b ArrowFunctionExpression<'a>) -> Self {
         Self {
+            type_parameters: arrow.type_parameters.as_deref(),
             params: &arrow.params,
             body: &arrow.body,
             return_type: arrow.return_type.as_deref(),
@@ -244,7 +259,13 @@ impl FunctionDefinition {
         Self {
             name: site.name.clone(),
             function_type: site.function_type,
-            parameters: parameter_names(callable.params),
+            type_parameters: callable
+                .type_parameters
+                .iter()
+                .flat_map(|declared| &declared.params)
+                .map(|parameter| parameter.name.to_string())
+                .collect(),
+            parameters: parameters_of(callable.params),
             span: site.span,
             form: site.form,
             params_span: callable.params.span,
@@ -314,15 +335,21 @@ pub(crate) fn member_key_text(
     Some(if computed && !text.starts_with('[') { format!("[{text}]") } else { text.to_string() })
 }
 
-fn parameter_names(params: &FormalParameters) -> Vec<String> {
-    params
-        .items
-        .iter()
-        .filter_map(|param| match &param.pattern {
+fn parameters_of(params: &FormalParameters) -> Vec<Parameter> {
+    let parameter = |pattern: &BindingPattern, annotation: Option<&TSTypeAnnotation>| Parameter {
+        name: match pattern {
             BindingPattern::BindingIdentifier(ident) => Some(ident.name.to_string()),
             _ => None,
-        })
-        .collect()
+        },
+        type_span: annotation.map(|annotation| annotation.type_annotation.span()),
+    };
+    let items =
+        params.items.iter().map(|item| parameter(&item.pattern, item.type_annotation.as_deref()));
+    let rest = params
+        .rest
+        .iter()
+        .map(|rest| parameter(&rest.rest.argument, rest.type_annotation.as_deref()));
+    items.chain(rest).collect()
 }
 
 /// `Promise<…>` or `PromiseLike<…>` as a declared return type.
