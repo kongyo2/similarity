@@ -6,9 +6,10 @@
 //! convert to the same tree whether they were written as a declaration, an
 //! arrow, a method or an object member.
 
-use crate::function_extractor::{
-    is_plain_identifier, FunctionDefinition, FunctionType, MethodKind, SourceForm,
-};
+use oxc_syntax::identifier::is_identifier_name;
+use oxc_syntax::keyword::is_reserved_keyword;
+
+use crate::function_extractor::{FunctionDefinition, FunctionType, MethodKind, SourceForm};
 use crate::parser::{parse_canonical_views, CanonicalViews};
 
 /// The comparison fragment of a function and the top-level binding it
@@ -210,74 +211,20 @@ fn method_normalizes_to_function(func: &FunctionDefinition) -> bool {
     func.function_type == FunctionType::Method
         && func.method_kind == MethodKind::Normal
         && !func.is_static
-        && is_plain_identifier(&func.display_name)
+        && is_identifier_name(&func.display_name)
 }
 
 fn sanitize_function_name(name: &str) -> String {
-    if !is_plain_identifier(name) {
+    if !is_identifier_name(name) {
         ANONYMOUS_FRAGMENT_NAME.to_string()
-    } else if is_reserved_function_name(name) {
-        // `export default function () {…}` is recorded as `default`,
-        // which cannot head a `function` declaration.
+    } else if is_reserved_keyword(name) {
+        // A valid key (`delete(key)` on a cache class) or a recorded name
+        // (`default`, for `export default function () {…}`) that cannot
+        // head a `function` declaration.
         format!("__f_{name}")
     } else {
         name.to_string()
     }
-}
-
-/// Words that cannot appear as a `function <name>` in a strict-mode
-/// module even though they are perfectly valid method keys (`delete(key)`
-/// on a cache class being the canonical example).
-fn is_reserved_function_name(name: &str) -> bool {
-    matches!(
-        name,
-        "await"
-            | "break"
-            | "case"
-            | "catch"
-            | "class"
-            | "const"
-            | "continue"
-            | "debugger"
-            | "default"
-            | "delete"
-            | "do"
-            | "else"
-            | "enum"
-            | "export"
-            | "extends"
-            | "false"
-            | "finally"
-            | "for"
-            | "function"
-            | "if"
-            | "implements"
-            | "import"
-            | "in"
-            | "instanceof"
-            | "interface"
-            | "let"
-            | "new"
-            | "null"
-            | "package"
-            | "private"
-            | "protected"
-            | "public"
-            | "return"
-            | "static"
-            | "super"
-            | "switch"
-            | "this"
-            | "throw"
-            | "true"
-            | "try"
-            | "typeof"
-            | "var"
-            | "void"
-            | "while"
-            | "with"
-            | "yield"
-    )
 }
 
 /// A declaration's own source text in a form that parses by itself.

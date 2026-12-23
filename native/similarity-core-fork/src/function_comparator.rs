@@ -3,13 +3,13 @@
 use std::cell::OnceCell;
 use std::rc::Rc;
 
-use crate::apted::{PreparedTree, SymbolTable};
 use crate::function_atoms::{dependent_statements_permuted, AtomSets, BodyStatements};
 #[cfg(test)]
 use crate::function_extractor::extract_functions;
 use crate::function_extractor::FunctionDefinition;
 use crate::function_fragment::parse_function_for_comparison;
 use crate::tree::TreeNode;
+use crate::tree_distance::{PreparedTree, SymbolTable};
 use crate::tsed::{prepared_tsed, prepared_tsed_with_threshold, TSEDOptions};
 
 #[derive(Debug, Clone)]
@@ -179,15 +179,15 @@ fn score_views(
     // WASM CLI ever sets and the documented default) this collapses to
     // `size_ratio`, which gives us a clean `size_ratio < threshold` gate.
     //
-    // Direct callers can override `apted_options` though, and with
+    // Direct callers can override `costs` though, and with
     // smaller per-op costs the bound is looser — pairs that the simple
     // `size_ratio` formula would discard might still legitimately clear
     // the threshold. Skip the prune entirely in that case rather than
     // attempt a more elaborate bound; the threshold-aware cutoff below
     // still keeps the worst case bounded.
     if threshold > 0.0 && size1 > 0.0 && size2 > 0.0 {
-        let delete_cost = options.apted_options.delete_cost;
-        let insert_cost = options.apted_options.insert_cost;
+        let delete_cost = options.costs.delete_cost;
+        let insert_cost = options.costs.insert_cost;
         if delete_cost >= 1.0 && insert_cost >= 1.0 {
             let size_ratio = size1.min(size2) / size1.max(size2);
             if size_ratio < threshold {

@@ -3,15 +3,15 @@
 use std::rc::Rc;
 
 use super::{parse_and_convert_to_tree, parse_and_convert_to_tree_canonical};
-use crate::apted::{compute_edit_distance, APTEDOptions};
 use crate::tree::TreeNode;
+use crate::tree_distance::{compute_edit_distance, EditCosts};
 
 fn canonical_tree(source: &str) -> Rc<TreeNode> {
     parse_and_convert_to_tree_canonical("test.ts", source).expect("source must parse")
 }
 
-fn structural_options() -> APTEDOptions {
-    APTEDOptions { rename_cost: 0.3, delete_cost: 1.0, insert_cost: 1.0 }
+fn structural_options() -> EditCosts {
+    EditCosts { rename_cost: 0.3, delete_cost: 1.0, insert_cost: 1.0 }
 }
 
 fn assert_canonically_equal(source1: &str, source2: &str) {
@@ -2147,5 +2147,22 @@ fn a_using_declaration_is_no_let_with_two_assignments() {
     assert_canonically_distinct(
         "function f(c: boolean) { using b = c ? openA() : openB(); use(b); }",
         "function f(c: boolean) { let b; if (c) { b = openA(); } else { b = openB(); } use(b); }",
+    );
+}
+
+#[test]
+fn the_base_of_a_class_is_part_of_the_code() {
+    // A mixin is all about what the class it returns extends.
+    assert_canonically_distinct(
+        "const Timed = (Base) => class extends Base { at = clock.now(); };",
+        "const Timed = (Base) => class { at = clock.now(); };",
+    );
+    assert_canonically_distinct(
+        "function f(run) { class Job extends Task {} return run(Job); }",
+        "function f(run) { class Job extends Batch {} return run(Job); }",
+    );
+    assert_canonically_equal(
+        "const Timed = (Base) => class extends Base { at = clock.now(); };",
+        "const Stamped = (Parent) => class extends Parent { at = clock.now(); };",
     );
 }

@@ -1,32 +1,32 @@
-//! Class discovery: the shape of every class declaration of a source file.
+//! What a class is to the comparison: its members, each with its type in
+//! the one spelling of [`crate::type_syntax`], and what its constructor
+//! wires. Where classes are found is the business of
+//! [`crate::declarations`].
 
 use oxc_ast::ast::{
-    ArrowFunctionExpression, AssignmentOperator, AssignmentTarget, BindingPattern, Class,
-    ClassElement, Declaration, ExportDefaultDeclarationKind, Expression, FormalParameter,
-    FormalParameters, Function, MethodDefinition, MethodDefinitionKind, Program, PropertyKey,
-    Statement, TSModuleDeclaration, TSModuleDeclarationBody, TSType, TSTypeAnnotation,
-    TSTypeParameterDeclaration, UnaryOperator, VariableDeclaration,
+    AccessorProperty, ArrowFunctionExpression, AssignmentOperator, AssignmentTarget,
+    BindingPattern, Class, ClassElement, Expression, FormalParameter, FormalParameters, Function,
+    MethodDefinition, MethodDefinitionKind, PropertyDefinition, PropertyKey, Statement,
+    TSThisParameter, TSTypeAnnotation, TSTypeParameterDeclaration, UnaryOperator,
 };
 use oxc_span::{GetSpan, Span};
 use std::hash::{Hash, Hasher};
 
-use crate::function_fragment::{unused_synthetic_name, CLASS_WRAPPER_NAME, METHOD_FRAGMENT_NAME};
-use crate::ignore_directive::has_ignore_directive_above;
-use crate::module_scope::{module_qualifier, qualified_name};
-use crate::parser::parse_and_convert_to_tree_canonical;
 #[cfg(test)]
-use crate::source::with_checked_program;
-use crate::source::{slice, LineIndex};
+use crate::declarations::{extract_declarations, DeclarationKinds};
+use crate::function_extractor::member_name;
+use crate::function_fragment::{unused_synthetic_name, CLASS_WRAPPER_NAME, METHOD_FRAGMENT_NAME};
+use crate::parser::parse_and_convert_to_tree_canonical;
+use crate::source::slice;
 use crate::tree::TreeNode;
-use crate::type_extractor::TypeExtractor;
-use crate::type_normalizer::{normalize_type_name, split_top_level};
+use crate::type_extractor::{Scope, TypeExtractor};
+use crate::type_syntax::optional_member;
 
 #[derive(Debug, Clone)]
 pub struct ClassDefinition {
     pub name: String,
     pub properties: Vec<ClassProperty>,
     pub methods: Vec<ClassMethod>,
-    pub constructor_params: Vec<String>,
     /// Where the constructor stores its parameters: `(parameter, target)`
     /// pairs, the parameter named by position (`#0`, `#1.host` for a
     /// destructured member, `...` for the rest parameter) and the target a
@@ -53,20 +53,36 @@ pub struct ClassProperty {
 #[derive(Debug, Clone)]
 pub struct ClassMethod {
     pub name: String,
-    pub parameters: Vec<String>,
-    pub return_type: String,
+    /// The names of the parameters, in order. They are local to the method
+    /// and take no part in [`Self::signature`].
+    pub parameter_names: Vec<String>,
+    /// The function type the method has, spelled like that of an interface
+    /// member.
+    pub signature: String,
     pub is_static: bool,
-    pub is_async: bool,
-    pub is_generator: bool,
     /// `f?(): T` — an optional method may be absent on an instance.
     pub is_optional: bool,
     pub kind: MethodKind,
-    /// Structural hash of the method's canonicalized params+body tree
-    /// (name excluded, locals alpha-renamed). Two methods with the same
-    /// fingerprint have behaviorally-equivalent bodies up to the
-    /// canonicalizer's equivalences; `None` when the body could not be
-    /// parsed standalone.
-    pub body_fingerprint: Option<u64>,
+    /// What the method does; `None` when its body could not be parsed
+    /// standalone.
+    pub body: Option<MethodBody>,
+}
+
+/// A method's canonicalized params+body tree, reduced to what two methods
+/// are compared by.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MethodBody {
+    /// Structural hash of the tree (the method's name excluded, locals
+    /// alpha-renamed, and the members of `this` numbered). Two methods with
+    /// the same fingerprint have behaviorally-equivalent bodies up to the
+    /// canonicalizer's equivalences — provided that the members with the
+    /// same number are the same member.
+    pub fingerprint: u64,
+    /// The members of `this` the method uses, by number: in the order it
+    /// first mentions them. Renaming private storage fields is the
+    /// class-level analogue of renaming locals, so their names are no part
+    /// of the fingerprint.
+    pub this_members: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,16 +98,40 @@ pub enum MethodKind {
 struct ClassMembers {
     properties: Vec<ClassProperty>,
     methods: Vec<ClassMethod>,
-    constructor_params: Vec<String>,
     constructor_wiring: Vec<(String, String)>,
 }
 
-/// Extracts the class declarations of one source file.
-pub struct ClassExtractor<'s> {
-    source_text: &'s str,
-    file_path: &'s str,
-    lines: &'s LineIndex,
-    /// Type mode's renderer: member annotations are spelled exactly the way
+/// The parts of a signature, whether of a `function` or of an arrow.
+struct Signature<'t, 'a> {
+    generics: Option<&'t TSTypeParameterDeclaration<'a>>,
+    this: Option<&'t TSThisParameter<'a>>,
+    parameters: &'t FormalParameters<'a>,
+    return_type: Option<&'t TSTypeAnnotation<'a>>,
+}
+
+impl<'t, 'a> Signature<'t, 'a> {
+    fn of_function(function: &'t Function<'a>) -> Self {
+        Self {
+            generics: function.type_parameters.as_deref(),
+            this: function.this_param.as_deref(),
+            parameters: &function.params,
+            return_type: function.return_type.as_deref(),
+        }
+    }
+
+    fn of_arrow(arrow: &'t ArrowFunctionExpression<'a>) -> Self {
+        Self {
+            generics: arrow.type_parameters.as_deref(),
+            this: None,
+            parameters: &arrow.params,
+            return_type: arrow.return_type.as_deref(),
+        }
+    }
+}
+
+/// Reads one class of a source file.
+pub(crate) struct ClassExtractor<'e, 's> {
+    /// Type mode's reader: member annotations are spelled exactly the way
     /// an interface member's would be. The class extractor used to carry a
     /// renderer of its own that collapsed every qualified reference
     /// (`SyntaxKind.Block`, `React.ComponentType<P>`) onto `unknown`,
@@ -99,164 +139,92 @@ pub struct ClassExtractor<'s> {
     /// rendered as `Promise`) and turned literal, tuple, `keyof`,
     /// `readonly`, `typeof` and every other type onto `any` — so classes
     /// whose members disagreed on all of those compared as identical.
-    types: TypeExtractor<'s>,
+    types: &'e TypeExtractor<'s>,
+    /// What the names in the class stand for. `Alpha<TItem> extends
+    /// Base<TItem>` and `Beta<UItem> extends Base<UItem>` are the same
+    /// contract, so every member annotation and heritage clause spells the
+    /// type parameters by position.
+    scope: Scope,
 }
 
-impl<'s> ClassExtractor<'s> {
-    #[must_use]
-    pub fn new(source_text: &'s str, file_path: &'s str, lines: &'s LineIndex) -> Self {
-        let types = TypeExtractor::new(source_text, file_path, lines);
-        Self { source_text, file_path, lines, types }
+impl<'e, 's> ClassExtractor<'e, 's> {
+    pub(crate) fn new(types: &'e TypeExtractor<'s>, class: &Class) -> Self {
+        Self { types, scope: types.scope(class.span, class.type_parameters.as_deref()) }
     }
 
-    /// Every class the file declares at the top level or in a namespace:
-    /// class declarations, and class expressions bound to a name.
-    #[must_use]
-    pub fn extract_classes(&self, program: &Program) -> Vec<ClassDefinition> {
-        self.types.enter(program);
-        let mut classes = Vec::new();
-        for statement in &program.body {
-            self.extract_classes_from_statement(statement, &mut classes, "", false);
-        }
-        classes
-    }
+    /// The class, reported as `name`.
+    pub(crate) fn define(&self, class: &Class, name: String, ignored: bool) -> ClassDefinition {
+        // Heritage is spelled in full. Only bare identifiers used to
+        // survive, so a qualified base (`React.Component`), a mixin call
+        // (`Mixin(Base)`) or type arguments (`Base<string>`) all looked
+        // like *no* superclass — invisible to the comparator's heritage
+        // check.
+        let extends = class.super_class.as_ref().map(|base| {
+            let end = class.super_type_arguments.as_ref().map_or(base.span().end, |a| a.span.end);
+            self.spell(self.types.text(Span::new(base.span().start, end)))
+        });
+        let implements = class
+            .implements
+            .iter()
+            .map(|clause| self.spell(self.types.text(clause.span)))
+            .collect();
 
-    fn line_of(&self, offset: u32) -> usize {
-        self.lines.line_of(offset) as usize
-    }
-
-    /// Whether a `similarity-ignore` directive sits right above the line
-    /// `offset` is on.
-    fn directive_above(&self, offset: u32) -> bool {
-        has_ignore_directive_above(self.source_text, self.lines, self.lines.line_of(offset))
-    }
-
-    /// `qualifier` is the dotted path of the enclosing `namespace`/`module`
-    /// blocks (`""` at the top level); see [`crate::module_scope`].
-    /// `ignored` says whether an enclosing declaration carries the
-    /// `similarity-ignore` directive.
-    fn extract_classes_from_statement(
-        &self,
-        statement: &Statement,
-        classes: &mut Vec<ClassDefinition>,
-        qualifier: &str,
-        ignored: bool,
-    ) {
-        let ignored = ignored || self.directive_above(statement.span().start);
-        match statement {
-            Statement::ExportDefaultDeclaration(export) => match &export.declaration {
-                ExportDefaultDeclarationKind::ClassDeclaration(class) => {
-                    classes.push(self.extract_class(class, None, qualifier, ignored));
+        let mut members = ClassMembers::default();
+        for element in &class.body.body {
+            match element {
+                ClassElement::PropertyDefinition(field) => self.field(field, &mut members),
+                ClassElement::AccessorProperty(accessor) => {
+                    members.properties.push(self.auto_accessor(accessor));
                 }
-                // `export default (class { … })`.
-                other => {
-                    if let Some(Expression::ClassExpression(class)) =
-                        other.as_expression().map(Expression::get_inner_expression)
-                    {
-                        classes.push(self.extract_class(class, None, qualifier, ignored));
+                ClassElement::MethodDefinition(method) => {
+                    if method.kind == MethodDefinitionKind::Constructor {
+                        self.constructor(method, &mut members);
+                    } else {
+                        members.methods.push(self.method(method));
                     }
                 }
-            },
-            Statement::ExportNamedDeclaration(export) => match &export.declaration {
-                Some(Declaration::ClassDeclaration(class)) => {
-                    classes.push(self.extract_class(class, None, qualifier, ignored));
-                }
-                Some(Declaration::VariableDeclaration(declaration)) => {
-                    self.extract_bound_classes(declaration, classes, qualifier, ignored);
-                }
-                Some(Declaration::TSModuleDeclaration(module)) => {
-                    self.extract_classes_from_module(module, classes, qualifier, ignored);
-                }
-                _ => {}
-            },
-            Statement::ClassDeclaration(class) => {
-                classes.push(self.extract_class(class, None, qualifier, ignored));
+                ClassElement::StaticBlock(_) | ClassElement::TSIndexSignature(_) => {}
             }
-            Statement::VariableDeclaration(declaration) => {
-                self.extract_bound_classes(declaration, classes, qualifier, ignored);
-            }
-            // `namespace`/`module` blocks are ordinary declaration scopes
-            // for the classes inside them; they used to be skipped. Their
-            // classes are reported under the qualified name
-            // (`Legacy.Pager`).
-            Statement::TSModuleDeclaration(module) => {
-                self.extract_classes_from_module(module, classes, qualifier, ignored);
-            }
-            _ => {}
+        }
+
+        ClassDefinition {
+            name,
+            properties: members.properties,
+            methods: members.methods,
+            constructor_wiring: members.constructor_wiring,
+            extends,
+            implements,
+            start_line: self.types.line_of(class.span.start),
+            end_line: self.types.line_of(class.span.end),
+            file_path: self.types.file_path.to_string(),
+            has_ignore_directive: ignored,
         }
     }
 
-    /// `const Store = class { … }` declares a class as much as `class Store
-    /// { … }` does. Parentheses and `as`/`satisfies` wrappers around the
-    /// expression are transparent, as they are around a bound function.
-    fn extract_bound_classes(
-        &self,
-        declaration: &VariableDeclaration,
-        classes: &mut Vec<ClassDefinition>,
-        qualifier: &str,
-        ignored: bool,
-    ) {
-        for declarator in &declaration.declarations {
-            let BindingPattern::BindingIdentifier(binding) = &declarator.id else {
-                continue;
-            };
-            if let Some(Expression::ClassExpression(class)) =
-                declarator.init.as_ref().map(Expression::get_inner_expression)
-            {
-                classes.push(self.extract_class(
-                    class,
-                    Some(binding.name.as_str()),
-                    qualifier,
-                    ignored,
-                ));
-            }
-        }
+    fn spell(&self, text: &str) -> String {
+        self.types.spell(text, &self.scope)
     }
 
-    fn extract_classes_from_module(
-        &self,
-        module: &TSModuleDeclaration,
-        classes: &mut Vec<ClassDefinition>,
-        qualifier: &str,
-        ignored: bool,
-    ) {
-        let qualifier = module_qualifier(&module.id, qualifier);
-        match &module.body {
-            Some(TSModuleDeclarationBody::TSModuleDeclaration(inner)) => {
-                self.extract_classes_from_module(inner, classes, &qualifier, ignored);
-            }
-            Some(TSModuleDeclarationBody::TSModuleBlock(block)) => {
-                for stmt in &block.body {
-                    self.extract_classes_from_statement(stmt, classes, &qualifier, ignored);
-                }
-            }
-            None => {}
-        }
+    fn key(&self, key: &PropertyKey, computed: bool) -> String {
+        member_name(key, computed, self.types.source_text)
     }
 
-    /// A member annotation, rendered by type mode's renderer and normalized
-    /// the way type mode compares annotations (`Array<T>` ⇔ `T[]`, sorted
-    /// union arms, boxed primitives).
-    fn render_type(&self, ts_type: &TSType) -> String {
-        normalize_type_name(&self.types.render_type(ts_type))
-    }
-
-    fn render_annotation(&self, annotation: Option<&TSTypeAnnotation>) -> String {
-        annotation.map_or_else(|| "any".to_string(), |ta| self.render_type(&ta.type_annotation))
-    }
-
-    /// The type of a field or parameter property: its annotation when it
+    /// A field or parameter property. Its type is its annotation when it
     /// has one, else what its initializer pins down, else `any`.
-    fn member_type(
+    fn property(
         &self,
+        name: String,
         annotation: Option<&TSTypeAnnotation>,
         initializer: Option<&Expression>,
-    ) -> String {
-        match (annotation, initializer) {
-            (Some(annotation), _) => self.render_type(&annotation.type_annotation),
+        is_static: bool,
+        is_optional: bool,
+    ) -> ClassProperty {
+        let spelling = match (annotation, initializer) {
             (None, Some(value)) => self.initializer_type(value),
-            (None, None) => "any".to_string(),
-        }
+            (annotation, _) => self.spell(self.types.annotation_text(annotation)),
+        };
+        let (type_annotation, is_optional) = optional_member(spelling, is_optional);
+        ClassProperty { name, type_annotation, is_static, is_optional }
     }
 
     /// The type a field's initializer pins down when it carries no
@@ -266,11 +234,11 @@ impl<'s> ClassExtractor<'s> {
     /// rendering all of them `any` made `enabled = false` and `enabled =
     /// 0` the same member while `count = 0` and `count: number` differed.
     fn initializer_type(&self, initializer: &Expression) -> String {
-        match initializer.get_inner_expression() {
-            Expression::NumericLiteral(_) => "number".to_string(),
-            Expression::StringLiteral(_) | Expression::TemplateLiteral(_) => "string".to_string(),
-            Expression::BooleanLiteral(_) => "boolean".to_string(),
-            Expression::BigIntLiteral(_) => "bigint".to_string(),
+        let primitive = match initializer.get_inner_expression() {
+            Expression::NumericLiteral(_) => "number",
+            Expression::StringLiteral(_) | Expression::TemplateLiteral(_) => "string",
+            Expression::BooleanLiteral(_) => "boolean",
+            Expression::BigIntLiteral(_) => "bigint",
             // A signed literal is still a literal: `offset = -1` is the
             // same `number` field as `offset = 0`.
             Expression::UnaryExpression(unary) => {
@@ -278,253 +246,104 @@ impl<'s> ClassExtractor<'s> {
                     (
                         UnaryOperator::UnaryNegation | UnaryOperator::UnaryPlus,
                         Expression::NumericLiteral(_),
-                    ) => "number".to_string(),
-                    (UnaryOperator::UnaryNegation, Expression::BigIntLiteral(_)) => {
-                        "bigint".to_string()
-                    }
-                    (UnaryOperator::LogicalNot, _) => "boolean".to_string(),
-                    (UnaryOperator::Typeof, _) => "string".to_string(),
-                    _ => "any".to_string(),
+                    ) => "number",
+                    (UnaryOperator::UnaryNegation, Expression::BigIntLiteral(_)) => "bigint",
+                    (UnaryOperator::LogicalNot, _) => "boolean",
+                    (UnaryOperator::Typeof, _) => "string",
+                    _ => "any",
                 }
             }
-            Expression::NewExpression(new_expr) => {
-                let callee = match new_expr.callee.get_inner_expression() {
-                    Expression::Identifier(ident) => ident.name.to_string(),
-                    other => match slice(self.source_text, other.span()) {
-                        Some(text) => text.chars().filter(|c| !c.is_whitespace()).collect(),
-                        None => return "any".to_string(),
-                    },
-                };
-                match &new_expr.type_arguments {
-                    Some(args) if !args.params.is_empty() => {
-                        let rendered: Vec<String> =
-                            args.params.iter().map(|arg| self.types.render_type(arg)).collect();
-                        normalize_type_name(&format!("{callee}<{}>", rendered.join(", ")))
-                    }
-                    _ => callee,
-                }
+            Expression::NewExpression(new) => {
+                let callee = self.types.text(new.callee.get_inner_expression().span());
+                let arguments = new.type_arguments.as_ref().map_or("", |a| self.types.text(a.span));
+                return self.spell(&format!("{callee}{arguments}"));
             }
-            _ => "any".to_string(),
-        }
+            _ => "any",
+        };
+        primitive.to_string()
     }
 
-    /// A parameter list as `name: type` pieces. Optional and defaulted
-    /// parameters keep their `?` and the rest parameter its `...`: the
-    /// rest parameter used to be dropped, so `log(...args: unknown[])` and
-    /// `log()` had the same signature.
-    fn extract_function_params(&self, params: &FormalParameters) -> String {
-        let mut pieces: Vec<String> = params
-            .items
-            .iter()
-            .map(|param| {
-                let optional = param.optional || param.initializer.is_some();
-                format!(
-                    "{}{}: {}",
-                    parameter_name(param),
-                    if optional { "?" } else { "" },
-                    self.render_annotation(param.type_annotation.as_deref())
-                )
-            })
-            .collect();
-        if let Some(rest) = &params.rest {
-            let name = match &rest.rest.argument {
-                BindingPattern::BindingIdentifier(ident) => ident.name.as_str(),
-                _ => "rest",
-            };
-            pieces.push(format!(
-                "...{name}: {}",
-                self.render_annotation(rest.type_annotation.as_deref())
-            ));
+    /// `handle = (event) => { … }` class fields are methods in everything
+    /// but declaration syntax; extract them as methods so the arrow-field
+    /// and method spellings of the same class compare member-for-member.
+    /// Parentheses and `as`/`satisfies` wrappers are transparent.
+    fn field(&self, field: &PropertyDefinition, members: &mut ClassMembers) {
+        let name = self.key(&field.key, field.computed);
+        if let Some(Expression::ArrowFunctionExpression(arrow)) =
+            field.value.as_ref().map(Expression::get_inner_expression)
+        {
+            let signature = Signature::of_arrow(arrow);
+            members.methods.push(ClassMethod {
+                name,
+                parameter_names: parameter_names(signature.parameters),
+                signature: self.function_type(&signature),
+                is_static: field.r#static,
+                is_optional: field.optional,
+                kind: MethodKind::Method,
+                body: self.arrow_body(arrow),
+            });
+            return;
         }
-        pieces.join(", ")
-    }
-
-    /// `binding` is the name a class expression is bound to — the name the
-    /// rest of the module knows the class by, whatever it calls itself.
-    /// `qualifier` is the dotted path of the enclosing `namespace`/`module`
-    /// blocks (`""` at the top level); see [`crate::module_scope`].
-    fn extract_class(
-        &self,
-        class: &Class,
-        binding: Option<&str>,
-        qualifier: &str,
-        ignored: bool,
-    ) -> ClassDefinition {
-        let own_name = class.id.as_ref().map(|id| id.name.as_str());
-        let name = qualified_name(qualifier, binding.or(own_name).unwrap_or("AnonymousClass"));
-
-        // Heritage is recorded as written. Only bare identifiers used to
-        // survive, so a qualified base (`React.Component`), a mixin call
-        // (`Mixin(Base)`) or type arguments (`Base<string>`) all looked
-        // like *no* superclass — invisible to the comparator's heritage
-        // check.
-        let extends = class.super_class.as_ref().map(|super_class| {
-            let mut text = self.heritage_text(super_class.span());
-            if let Some(args) = &class.super_type_arguments {
-                text.push_str(&self.heritage_text(args.span));
-            }
-            text
-        });
-        let implements: Vec<String> =
-            class.implements.iter().map(|clause| self.heritage_text(clause.span)).collect();
-
-        let mut members = ClassMembers::default();
-        for element in &class.body.body {
-            match element {
-                ClassElement::PropertyDefinition(prop) => {
-                    let Some(name) = self.member_key_name(&prop.key, prop.computed) else {
-                        continue;
-                    };
-                    // `handle = (event) => { … }` class fields are methods
-                    // in everything but declaration syntax; extract them as
-                    // methods so the arrow-field and method spellings of the
-                    // same class compare member-for-member. Parentheses and
-                    // `as`/`satisfies` wrappers are transparent.
-                    if let Some(Expression::ArrowFunctionExpression(arrow)) =
-                        prop.value.as_ref().map(Expression::get_inner_expression)
-                    {
-                        let generics = type_parameter_names(arrow.type_parameters.as_deref());
-                        members.methods.push(ClassMethod {
-                            name,
-                            parameters: vec![scoped_parameters(
-                                &self.extract_function_params(&arrow.params),
-                                &generics,
-                            )],
-                            return_type: scoped_type(
-                                &self.render_return_type(arrow.return_type.as_deref()),
-                                &generics,
-                            ),
-                            is_static: prop.r#static,
-                            is_async: arrow.r#async,
-                            is_generator: false,
-                            is_optional: prop.optional,
-                            kind: MethodKind::Method,
-                            body_fingerprint: self.arrow_body_fingerprint(arrow),
-                        });
-                        continue;
-                    }
-                    members.properties.push(ClassProperty {
-                        name,
-                        type_annotation: self
-                            .member_type(prop.type_annotation.as_deref(), prop.value.as_ref()),
-                        is_static: prop.r#static,
-                        is_optional: prop.optional,
-                    });
-                }
-                // `accessor count = 0` (an auto-accessor) is a field behind a
-                // generated getter/setter pair — a member like any other,
-                // which the scan used to skip.
-                ClassElement::AccessorProperty(accessor) => {
-                    let Some(name) = self.member_key_name(&accessor.key, accessor.computed) else {
-                        continue;
-                    };
-                    members.properties.push(ClassProperty {
-                        name,
-                        type_annotation: self.member_type(
-                            accessor.type_annotation.as_deref(),
-                            accessor.value.as_ref(),
-                        ),
-                        is_static: accessor.r#static,
-                        is_optional: false,
-                    });
-                }
-                ClassElement::MethodDefinition(method) => {
-                    let Some(name) = self.member_key_name(&method.key, method.computed) else {
-                        continue;
-                    };
-                    if method.kind == MethodDefinitionKind::Constructor {
-                        self.extract_constructor(name, &method.value, &mut members);
-                    } else {
-                        members.methods.push(self.extract_method(name, method));
-                    }
-                }
-                _ => {}
-            }
-        }
-        let ClassMembers {
-            mut properties,
-            mut methods,
-            mut constructor_params,
-            constructor_wiring,
-        } = members;
-
-        // Class type parameters are declaration-local names: `Alpha<TItem>
-        // extends Base<TItem>` and `Beta<UItem> extends Base<UItem>` are the
-        // same contract, so every member annotation and heritage clause
-        // spells them positionally (`#0`, `#1`, …) — the substitution type
-        // mode applies to interfaces. Method-level parameters were already
-        // spelled `#m0`, `#m1`, … above, so they cannot collide.
-        //
-        // Substitution can undo what normalization sorted: `x: T | U` is
-        // `#0 | #1` in `Alpha<T, U>` but `#1 | #0` in `Beta<U, T>`, so a
-        // substituted annotation is normalized again on its final tokens.
-        // Heritage clauses take the same normalization as annotations, so
-        // their type arguments compare like member types.
-        let generics = type_parameter_names(class.type_parameters.as_deref());
-        let substitute = |text: &str| TypeExtractor::substitute_generic_tokens(text, &generics);
-        let positional = |text: &str| normalize_type_name(&substitute(text));
-        if !generics.is_empty() {
-            for property in &mut properties {
-                property.type_annotation = positional(&property.type_annotation);
-            }
-            for method in &mut methods {
-                method.parameters = method
-                    .parameters
-                    .iter()
-                    .map(|p| normalize_parameter_list(&substitute(p)))
-                    .collect();
-                method.return_type = positional(&method.return_type);
-            }
-            constructor_params = constructor_params
-                .iter()
-                .map(|p| normalize_parameter_list(&substitute(p)))
-                .collect();
-        }
-
-        ClassDefinition {
+        members.properties.push(self.property(
             name,
-            properties,
-            methods,
-            constructor_params,
-            constructor_wiring,
-            extends: extends.map(|text| positional(&text)),
-            implements: implements.into_iter().map(|text| positional(&text)).collect(),
-            start_line: self.line_of(class.span.start),
-            end_line: self.line_of(class.span.end),
-            file_path: self.file_path.to_string(),
-            // Decorators sit above the `class` keyword, so a directive
-            // above them is above the class.
-            has_ignore_directive: ignored
-                || self.directive_above(class.span.start)
-                || class
-                    .decorators
-                    .first()
-                    .is_some_and(|first| self.directive_above(first.span.start)),
-        }
+            field.type_annotation.as_deref(),
+            field.value.as_ref(),
+            field.r#static,
+            field.optional,
+        ));
     }
 
-    /// A method's return type as type mode renders it; `void` when the
-    /// method declares none.
-    fn render_return_type(&self, annotation: Option<&TSTypeAnnotation>) -> String {
-        annotation.map_or_else(|| "void".to_string(), |rt| self.render_type(&rt.type_annotation))
+    /// `accessor count = 0` (an auto-accessor) is a field behind a
+    /// generated getter/setter pair — a member like any other, which the
+    /// scan used to skip.
+    fn auto_accessor(&self, accessor: &AccessorProperty) -> ClassProperty {
+        self.property(
+            self.key(&accessor.key, accessor.computed),
+            accessor.type_annotation.as_deref(),
+            accessor.value.as_ref(),
+            accessor.r#static,
+            false,
+        )
+    }
+
+    /// The function type of a signature: the names of the parameters go,
+    /// what they say besides stays. An optional or defaulted parameter
+    /// admits `undefined`, and the rest parameter keeps its `...`: it used
+    /// to be dropped, so `log(...args: unknown[])` and `log()` had the same
+    /// signature. A method that declares no return type returns `void`.
+    fn function_type(&self, signature: &Signature) -> String {
+        let this = signature.this.iter().map(|this| {
+            format!("this: {}", self.types.annotation_text(this.type_annotation.as_deref()))
+        });
+        let items = signature.parameters.items.iter().map(|parameter| {
+            let optional = parameter.optional || parameter.initializer.is_some();
+            format!(
+                "_{}: {}",
+                if optional { "?" } else { "" },
+                self.types.annotation_text(parameter.type_annotation.as_deref())
+            )
+        });
+        let rest = signature.parameters.rest.iter().map(|rest| {
+            format!("..._: {}", self.types.annotation_text(rest.type_annotation.as_deref()))
+        });
+        self.spell(&format!(
+            "{}({}) => {}",
+            signature.generics.map_or("", |generics| self.types.text(generics.span)),
+            this.chain(items).chain(rest).collect::<Vec<_>>().join(", "),
+            signature
+                .return_type
+                .map_or("void", |returned| { self.types.text(returned.type_annotation.span()) }),
+        ))
     }
 
     /// A method, getter or setter.
-    fn extract_method(&self, name: String, method: &MethodDefinition) -> ClassMethod {
-        let generics = type_parameter_names(method.value.type_parameters.as_deref());
+    fn method(&self, method: &MethodDefinition) -> ClassMethod {
+        let signature = Signature::of_function(&method.value);
         ClassMethod {
-            name,
-            parameters: vec![scoped_parameters(
-                &self.extract_function_params(&method.value.params),
-                &generics,
-            )],
-            return_type: scoped_type(
-                &self.render_return_type(method.value.return_type.as_deref()),
-                &generics,
-            ),
+            name: self.key(&method.key, method.computed),
+            parameter_names: parameter_names(signature.parameters),
+            signature: self.function_type(&signature),
             is_static: method.r#static,
-            is_async: method.value.r#async,
-            is_generator: method.value.generator,
             is_optional: method.optional,
             kind: match method.kind {
                 MethodDefinitionKind::Get => MethodKind::Getter,
@@ -533,48 +352,37 @@ impl<'s> ClassExtractor<'s> {
                     MethodKind::Method
                 }
             },
-            body_fingerprint: self.method_body_fingerprint(&method.value),
+            body: self.method_body(&method.value),
         }
     }
 
-    /// What a constructor contributes: its signature and wiring, the fields
-    /// its parameter properties declare, and — when it does real work —
-    /// itself, as a member.
-    fn extract_constructor(&self, name: String, function: &Function, members: &mut ClassMembers) {
-        members.constructor_params = function
-            .params
-            .items
-            .iter()
-            .map(|param| {
-                format!(
-                    "{}: {}",
-                    parameter_name(param),
-                    self.render_annotation(param.type_annotation.as_deref())
-                )
-            })
-            .collect();
+    /// What a constructor contributes: its wiring, the fields its parameter
+    /// properties declare, and — when it does real work — itself, as a
+    /// member.
+    fn constructor(&self, method: &MethodDefinition, members: &mut ClassMembers) {
+        let function = &method.value;
         members.constructor_wiring = constructor_wiring(function);
 
         // Constructor parameter properties (`constructor(private readonly
         // repo: Repo)`) declare real fields; surface them so the shorthand
         // and the explicit field-plus-assignment spelling extract the same
         // shape.
-        for param in &function.params.items {
-            let (true, BindingPattern::BindingIdentifier(ident)) =
-                (is_parameter_property(param), &param.pattern)
+        for parameter in &function.params.items {
+            let (true, BindingPattern::BindingIdentifier(name)) =
+                (is_parameter_property(parameter), &parameter.pattern)
             else {
                 continue;
             };
-            members.properties.push(ClassProperty {
-                name: ident.name.as_str().to_string(),
+            members.properties.push(self.property(
+                name.name.to_string(),
+                parameter.type_annotation.as_deref(),
                 // An unannotated parameter property with a default
                 // (`private indent = "\t"`) is typed by its default,
                 // exactly like the field spelling.
-                type_annotation: self
-                    .member_type(param.type_annotation.as_deref(), param.initializer.as_deref()),
-                is_static: false,
-                is_optional: false,
-            });
+                parameter.initializer.as_deref(),
+                false,
+                parameter.optional,
+            ));
         }
 
         // A constructor that does real work is a member like any other:
@@ -588,27 +396,26 @@ impl<'s> ClassExtractor<'s> {
         // What they wire where is still compared, through
         // `constructor_wiring`.
         if !is_wiring_only_constructor(function) {
+            let signature = Signature::of_function(function);
             members.methods.push(ClassMethod {
-                name,
-                parameters: vec![self.extract_function_params(&function.params)],
-                return_type: "void".to_string(),
+                name: self.key(&method.key, method.computed),
+                parameter_names: parameter_names(signature.parameters),
+                signature: self.function_type(&signature),
                 is_static: false,
-                is_async: false,
-                is_generator: false,
                 is_optional: false,
                 kind: MethodKind::Constructor,
-                body_fingerprint: self.constructor_fingerprint(function),
+                body: self.constructor_body(function),
             });
         }
     }
 
-    /// Canonical structural hash of a method's params+body (the method
-    /// NAME is deliberately excluded so consistently-renamed methods with
-    /// equal bodies fingerprint identically).
-    fn method_body_fingerprint(&self, function: &Function) -> Option<u64> {
+    /// A method's params+body (the method NAME is deliberately excluded so
+    /// consistently-renamed methods with equal bodies fingerprint
+    /// identically).
+    fn method_body(&self, function: &Function) -> Option<MethodBody> {
         let body = function.body.as_ref()?;
-        let params_text = slice(self.source_text, function.params.span)?;
-        let body_text = slice(self.source_text, body.span)?;
+        let params_text = slice(self.types.source_text, function.params.span)?;
+        let body_text = slice(self.types.source_text, body.span)?;
         let mut prefix = String::new();
         if function.r#async {
             prefix.push_str("async ");
@@ -617,161 +424,88 @@ impl<'s> ClassExtractor<'s> {
         if function.generator {
             prefix.push('*');
         }
-        self.function_fingerprint(&prefix, params_text, body_text)
+        self.function_body(&prefix, params_text, body_text)
     }
 
-    /// Fingerprint of `<keyword> <name><params> <body>`, the standalone
+    /// The body of `<keyword> <name><params> <body>`, the standalone
     /// function a method's parameters and body make. The function is
     /// declared under a name its text does not spell, so no call in the body
     /// resolves to it: a member's key binds nothing inside the member.
-    fn function_fingerprint(
+    fn function_body(
         &self,
         keyword: &str,
         params_text: &str,
         body_text: &str,
-    ) -> Option<u64> {
+    ) -> Option<MethodBody> {
         let name =
             unused_synthetic_name(METHOD_FRAGMENT_NAME, &format!("{params_text} {body_text}"));
-        self.fingerprint_fragment(&format!("{keyword} {name}{params_text} {body_text}"))
+        self.fragment_body(&format!("{keyword} {name}{params_text} {body_text}"))
     }
 
-    /// Fingerprint for an arrow-function class field, shaped exactly like
-    /// [`Self::method_body_fingerprint`] so `handle = () => {…}` and
-    /// `handle() {…}` with equal bodies hash identically.
-    fn arrow_body_fingerprint(&self, arrow: &ArrowFunctionExpression) -> Option<u64> {
-        let params_text = slice(self.source_text, arrow.params.span)?;
+    /// The body of an arrow-function class field, shaped exactly like
+    /// [`Self::method_body`] so `handle = () => {…}` and `handle() {…}` with
+    /// equal bodies hash identically.
+    fn arrow_body(&self, arrow: &ArrowFunctionExpression) -> Option<MethodBody> {
+        let params_text = slice(self.types.source_text, arrow.params.span)?;
         let params_text = if params_text.starts_with('(') {
             params_text.to_string()
         } else {
             format!("({params_text})")
         };
-        let body_text = slice(self.source_text, arrow.body.span)?;
+        let body_text = slice(self.types.source_text, arrow.body.span)?;
         let body_text = if arrow.expression {
             format!("{{ return {body_text}; }}")
         } else {
             body_text.to_string()
         };
         let keyword = if arrow.r#async { "async function" } else { "function" };
-        self.function_fingerprint(keyword, &params_text, &body_text)
+        self.function_body(keyword, &params_text, &body_text)
     }
 
-    /// Fingerprint for a constructor. Parsed inside a class wrapper so the
+    /// The body of a constructor. Parsed inside a class wrapper so the
     /// canonicalizer's parameter-property desugaring applies:
     /// `constructor(private readonly repo: Repo) {}` and
     /// `constructor(repo: Repo) { this.repo = repo; }` hash identically.
-    fn constructor_fingerprint(&self, function: &Function) -> Option<u64> {
+    fn constructor_body(&self, function: &Function) -> Option<MethodBody> {
         let body = function.body.as_ref()?;
-        let params_text = slice(self.source_text, function.params.span)?;
-        let body_text = slice(self.source_text, body.span)?;
+        let params_text = slice(self.types.source_text, function.params.span)?;
+        let body_text = slice(self.types.source_text, body.span)?;
         let wrapper =
             unused_synthetic_name(CLASS_WRAPPER_NAME, &format!("{params_text} {body_text}"));
-        self.fingerprint_fragment(&format!(
-            "class {wrapper} {{ constructor{params_text} {body_text} }}"
-        ))
+        self.fragment_body(&format!("class {wrapper} {{ constructor{params_text} {body_text} }}"))
     }
 
     /// Parse a synthesized standalone function (or class-wrapped
-    /// constructor) and hash its canonical tree with `this.<field>` names
-    /// positionally normalized. `None` when the fragment does not parse.
+    /// constructor) and reduce its canonical tree. `None` when the fragment
+    /// does not parse.
     ///
     /// The fragment is parsed as the file is — a method of a `.tsx` file
     /// may hold JSX, which does not parse as plain TypeScript, and a body
     /// that does not parse has no fingerprint to compare.
-    fn fingerprint_fragment(&self, fragment: &str) -> Option<u64> {
-        let tree = parse_and_convert_to_tree_canonical(self.file_path, fragment).ok()?;
+    fn fragment_body(&self, fragment: &str) -> Option<MethodBody> {
+        let tree = parse_and_convert_to_tree_canonical(self.types.file_path, fragment).ok()?;
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        hash_method_tree(&tree, &mut hasher);
-        Some(hasher.finish())
-    }
-
-    /// A heritage clause as written, minus whitespace (`React.Component`,
-    /// `Base<string>`, `Mixin(Base)`). Compared only for equality, so a
-    /// stable spelling is all that matters.
-    fn heritage_text(&self, span: Span) -> String {
-        slice(self.source_text, span).map_or_else(
-            || "unknown".to_string(),
-            |text| text.chars().filter(|c| !c.is_whitespace()).collect(),
-        )
-    }
-
-    /// Member name for a class element key. Private names keep their `#`,
-    /// computed keys keep their bracketed source (`[Symbol.iterator]`) —
-    /// both used to be dropped, which left classes made of private fields
-    /// or well-known-symbol methods looking member-less.
-    fn member_key_name(&self, key: &PropertyKey, computed: bool) -> Option<String> {
-        Some(match key {
-            PropertyKey::StaticIdentifier(ident) => ident.name.as_str().to_string(),
-            PropertyKey::StringLiteral(str_lit) => str_lit.value.as_str().to_string(),
-            PropertyKey::PrivateIdentifier(ident) => format!("#{}", ident.name.as_str()),
-            other => {
-                let text = slice(self.source_text, other.span())?;
-                if computed {
-                    format!("[{text}]")
-                } else {
-                    text.to_string()
-                }
-            }
-        })
+        let mut this_members = Vec::new();
+        hash_method_tree(&tree, &mut this_members, &mut hasher);
+        Some(MethodBody { fingerprint: hasher.finish(), this_members })
     }
 }
 
-/// A parameter's name, or `param` for a destructuring pattern.
-fn parameter_name<'a>(param: &'a FormalParameter) -> &'a str {
-    match &param.pattern {
-        BindingPattern::BindingIdentifier(ident) => ident.name.as_str(),
-        _ => "param",
-    }
+/// The names of the parameters, in order: `param` for a destructuring
+/// pattern.
+fn parameter_names(parameters: &FormalParameters) -> Vec<String> {
+    let name = |pattern: &BindingPattern| match pattern {
+        BindingPattern::BindingIdentifier(name) => name.name.to_string(),
+        _ => "param".to_string(),
+    };
+    let items = parameters.items.iter().map(|parameter| name(&parameter.pattern));
+    items.chain(parameters.rest.iter().map(|rest| name(&rest.rest.argument))).collect()
 }
 
 /// Whether a constructor parameter declares a field (`private x`,
 /// `readonly x`, `override x`).
 fn is_parameter_property(param: &FormalParameter) -> bool {
     param.accessibility.is_some() || param.readonly || param.r#override
-}
-
-/// Type-parameter names of a declaration, in order.
-fn type_parameter_names(params: Option<&TSTypeParameterDeclaration>) -> Vec<String> {
-    params.map_or_else(Vec::new, |params| {
-        params.params.iter().map(|param| param.name.name.to_string()).collect()
-    })
-}
-
-/// Spell a method's own type parameters positionally (`#m0`, `#m1`, …):
-/// `map<U>(fn: (item: T) => U): U[]` and `map<R>(fn: (item: T) => R):
-/// R[]` are the same signature. The result is normalized again, as the
-/// class-level substitution is (see `ClassExtractor::extract_class`).
-fn scoped_type(text: &str, method_generics: &[String]) -> String {
-    if method_generics.is_empty() {
-        return text.to_string();
-    }
-    normalize_type_name(&TypeExtractor::substitute_generic_tokens_with(text, method_generics, "#m"))
-}
-
-/// [`scoped_type`] for a `name: type, …` parameter list.
-fn scoped_parameters(text: &str, method_generics: &[String]) -> String {
-    if method_generics.is_empty() {
-        return text.to_string();
-    }
-    normalize_parameter_list(&TypeExtractor::substitute_generic_tokens_with(
-        text,
-        method_generics,
-        "#m",
-    ))
-}
-
-/// Normalize the type of every `name: type` piece of a parameter list (see
-/// `ClassExtractor::extract_function_params`); the list as a whole is not
-/// a type.
-fn normalize_parameter_list(text: &str) -> String {
-    split_top_level(text, ',')
-        .iter()
-        .filter(|piece| !piece.is_empty())
-        .map(|piece| match piece.split_once(": ") {
-            Some((name, annotation)) => format!("{name}: {}", normalize_type_name(annotation)),
-            None => piece.clone(),
-        })
-        .collect::<Vec<_>>()
-        .join(", ")
 }
 
 /// Where a constructor stores its parameters — see
@@ -924,15 +658,10 @@ fn is_wiring_only_constructor(function: &Function) -> bool {
     })
 }
 
-/// Feed a method's canonical tree into `hasher`.
-///
-/// `this.<field>` / `this.#<field>` accesses hash the field position as a
-/// placeholder: renaming private storage fields is the class-level
-/// analogue of renaming locals, and two methods that differ only in field
-/// names must fingerprint identically. Field names still matter for the
-/// property-set comparison, so the signal isn't lost — it's just not
-/// double-counted against the method bodies.
-fn hash_method_tree(node: &TreeNode, hasher: &mut impl Hasher) {
+/// Feed a method's canonical tree into `hasher`, with the number of the
+/// member in place of its name in every `this.<member>` / `this.#<member>`
+/// (see [`MethodBody`]).
+fn hash_method_tree(node: &TreeNode, this_members: &mut Vec<String>, hasher: &mut impl Hasher) {
     node.label.hash(hasher);
     node.kind.hash(hasher);
     node.children.len().hash(hasher);
@@ -940,11 +669,20 @@ fn hash_method_tree(node: &TreeNode, hasher: &mut impl Hasher) {
         && node.children.first().is_some_and(|obj| obj.kind == "ThisExpression");
     for (index, child) in node.children.iter().enumerate() {
         if this_member && index == 1 && matches!(child.kind, "Identifier" | "PrivateIdentifier") {
-            "§field".hash(hasher);
+            // Named like the declarations of the class: `#count`.
+            let name = match child.kind {
+                "PrivateIdentifier" => format!("#{}", child.label.trim_start_matches('#')),
+                _ => child.label.clone(),
+            };
+            let number =
+                this_members.iter().position(|member| *member == name).unwrap_or_else(|| {
+                    this_members.push(name);
+                    this_members.len() - 1
+                });
+            number.hash(hasher);
             child.kind.hash(hasher);
-            0usize.hash(hasher);
         } else {
-            hash_method_tree(child, hasher);
+            hash_method_tree(child, this_members, hasher);
         }
     }
 }
@@ -960,15 +698,14 @@ pub fn extract_classes_from_code(
     code: &str,
     file_path: &str,
 ) -> Result<Vec<ClassDefinition>, String> {
-    let lines = LineIndex::new(code);
-    with_checked_program(file_path, code, |program| {
-        ClassExtractor::new(code, file_path, &lines).extract_classes(program)
-    })
+    let kinds = DeclarationKinds { classes: true, ..DeclarationKinds::default() };
+    extract_declarations(file_path, code, kinds).map(|declarations| declarations.classes)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::source::{with_checked_program, LineIndex};
 
     #[test]
     fn test_extract_classes_marks_similarity_ignore_directives() {
@@ -1009,12 +746,12 @@ class IgnoredService {
             class("Panel", "return <section className=\"card\">{this.props.title}</section>;");
         let list = class("List", "return <ul className=\"list\">{this.props.items}</ul>;");
         for method in card.methods.iter().chain(&list.methods) {
-            assert!(method.body_fingerprint.is_some(), "{}", method.name);
+            assert!(method.body.is_some(), "{}", method.name);
         }
-        assert_eq!(card.methods[0].body_fingerprint, panel.methods[0].body_fingerprint);
-        assert_ne!(card.methods[0].body_fingerprint, list.methods[0].body_fingerprint);
+        assert_eq!(card.methods[0].body, panel.methods[0].body);
+        assert_ne!(card.methods[0].body, list.methods[0].body);
         // The arrow field and the method with the same body agree.
-        assert_eq!(card.methods[0].body_fingerprint, card.methods[1].body_fingerprint);
+        assert_eq!(card.methods[0].body, card.methods[1].body);
     }
 
     #[test]
@@ -1022,21 +759,27 @@ class IgnoredService {
         // A method is fingerprinted as a standalone function. Declared
         // under a fixed name, a call to an outer function of that name
         // resolved to the function itself.
-        let source = "class A {}";
+        let source = "class A { down(n: number) { return __m__(n - 1); } }";
         let lines = LineIndex::new(source);
-        let extractor = ClassExtractor::new(source, "test.ts", &lines);
-        let calls_outer = extractor
-            .function_fingerprint("function", "(n: number)", "{ return __m__(n - 1); }")
-            .unwrap();
-        let recursive = extractor
-            .fingerprint_fragment("function __m__(n: number) { return __m__(n - 1); }")
-            .unwrap();
-        assert_ne!(calls_outer, recursive);
-        // The name the fragment is declared under takes no part.
-        let renamed = extractor
-            .fingerprint_fragment("function other(n: number) { return __m__(n - 1); }")
-            .unwrap();
-        assert_eq!(calls_outer, renamed);
+        with_checked_program("test.ts", source, |program| {
+            let Statement::ClassDeclaration(class) = &program.body[0] else {
+                panic!("a class");
+            };
+            let types = TypeExtractor::new(program, source, "test.ts", &lines);
+            let extractor = ClassExtractor::new(&types, class);
+            let calls_outer = extractor.define(class, "A".to_string(), false).methods.remove(0);
+            let calls_outer = calls_outer.body.unwrap();
+            let recursive = extractor
+                .fragment_body("function __m__(n: number) { return __m__(n - 1); }")
+                .unwrap();
+            assert_ne!(calls_outer, recursive);
+            // The name the fragment is declared under takes no part.
+            let renamed = extractor
+                .fragment_body("function other(n: number) { return __m__(n - 1); }")
+                .unwrap();
+            assert_eq!(calls_outer, renamed);
+        })
+        .unwrap();
     }
 
     #[test]
@@ -1061,18 +804,15 @@ class IgnoredService {
         };
         let (a, c) = (ctor(&shorthand[0]), ctor(&explicit[0]));
         assert_eq!(a.name, "constructor");
-        assert!(a.body_fingerprint.is_some());
-        assert_eq!(
-            a.body_fingerprint, c.body_fingerprint,
-            "shorthand and explicit wiring must fingerprint identically"
-        );
+        assert!(a.body.is_some());
+        assert_eq!(a.body, c.body, "shorthand and explicit wiring must fingerprint identically");
 
         let divergent = extract_classes_from_code(
             "export class D extends B { private readonly repo: Repo; constructor(repo: Repo) { super(); this.repo = repo; this.repo.warm(); this.repo.prime(); } }",
             "d.ts",
         )
         .unwrap();
-        assert_ne!(ctor(&divergent[0]).body_fingerprint, c.body_fingerprint);
+        assert_ne!(ctor(&divergent[0]).body, c.body);
     }
 
     #[test]
@@ -1208,7 +948,7 @@ export class Widget {
             ]
         );
         let load = &classes[0].methods[0];
-        assert_eq!(load.return_type, "Promise<User>");
+        assert_eq!(load.signature, "() => Promise<User>");
         let signed = extract_classes_from_code(
             "export class Cursor { offset = -1; step = +2; big = -1n; open = !0; kind = typeof window; }",
             "s.ts",
@@ -1229,7 +969,8 @@ export class Widget {
             .collect();
         assert_eq!(members, vec![("count", "number", false), ("label", "string", true)]);
         let log = &classes[0].methods[1];
-        assert_eq!(log.parameters, vec!["prefix?: string, ...args: unknown[]"]);
+        assert_eq!(log.signature, "(_: string | undefined, ..._: unknown[]) => void");
+        assert_eq!(log.parameter_names, ["prefix", "args"]);
     }
 
     #[test]
@@ -1264,18 +1005,18 @@ export class Walker<Node> extends ts.Visitor<Node> {
             "w.ts",
         )
         .unwrap();
-        assert_eq!(spelled[0].extends.as_deref(), Some("ts.Visitor<#0>"));
+        assert_eq!(spelled[0].extends.as_deref(), Some("ts.Visitor<$0>"));
         let annotations: Vec<&str> =
             spelled[0].properties.iter().map(|p| p.type_annotation.as_str()).collect();
-        assert_eq!(annotations, vec!["ts.Node", "\"Node\"", "`${#0}-walker`", "#0"]);
+        assert_eq!(annotations, vec!["ts.Node", "\"Node\"", "`${$0}-walker`", "$0"]);
         for class in &classes {
-            assert_eq!(class.extends.as_deref(), Some("Base<#0>"));
-            assert_eq!(class.implements, vec!["Store<#0>"]);
-            assert_eq!(class.properties[0].type_annotation, "#0[]");
-            // Function-type parameter names are local to the signature and
-            // drop out, as in type mode.
-            assert_eq!(class.methods[1].parameters, vec!["fn: (#0) => #m0"]);
-            assert_eq!(class.methods[1].return_type, "#m0[]");
+            assert_eq!(class.extends.as_deref(), Some("Base<$0>"));
+            assert_eq!(class.implements, vec!["Store<$0>"]);
+            assert_eq!(class.properties[0].type_annotation, "$0[]");
+            // The type parameters of a method are part of its signature, the
+            // names of its parameters are not.
+            assert_eq!(class.methods[1].signature, "<$f0>(_: (_: $0) => $f0) => $f0[]");
+            assert_eq!(class.methods[1].parameter_names, ["fn"]);
         }
     }
 
@@ -1338,7 +1079,7 @@ export namespace Legacy {
 }
 // similarity-ignore
 const Skipped = class { size = 0; };
-// Not a class the module declares: built where it is used.
+// Handed to a call, it goes by what the call is bound to.
 const made = make(class { size = 0; });
 export default (class { size = 0; });
 ";
@@ -1354,7 +1095,8 @@ export default (class { size = 0; });
                 ("Internal", 7, 9, false),
                 ("Legacy.Pager", 11, 11, false),
                 ("Skipped", 14, 14, true),
-                ("AnonymousClass", 17, 17, false),
+                ("made", 16, 16, false),
+                ("default", 17, 17, false),
             ]
         );
         let store = &classes[0];

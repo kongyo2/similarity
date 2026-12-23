@@ -113,7 +113,7 @@ fn test_find_similar_functions_in_file() {
         ";
 
     let mut options = TSEDOptions::default();
-    options.apted_options.rename_cost = 0.3; // Lower rename cost for better similarity detection
+    options.costs.rename_cost = 0.3; // Lower rename cost for better similarity detection
     options.size_penalty = false; // Disable for test with small functions
     options.min_lines = 1; // Allow small functions in test
 
@@ -174,7 +174,7 @@ fn test_find_similar_functions_across_files() {
     );
 
     let mut options = TSEDOptions::default();
-    options.apted_options.rename_cost = 0.3;
+    options.costs.rename_cost = 0.3;
     options.size_penalty = false; // Disable for test with small functions
     options.min_lines = 1; // Allow small functions in test
 
@@ -1410,8 +1410,9 @@ function factory() {
             "handlers.nested.flush",
             "default.transform",
             "factory",
+            "inner",
         ],
-        "objects bound to a name are scanned; a returned object stays part of its builder"
+        "a member is reported under what its object is bound to, or by its key alone"
     );
     assert_eq!(functions[0].function_type, FunctionType::Method);
     assert_eq!(functions[1].function_type, FunctionType::Arrow);

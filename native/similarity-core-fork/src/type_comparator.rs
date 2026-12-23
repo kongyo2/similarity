@@ -1,15 +1,16 @@
 //! Type comparison: property-by-property similarity of two type shapes,
 //! and the pairwise scan.
 
+use std::collections::HashMap;
+
+use oxc_allocator::Allocator;
+
 use crate::type_extractor::TypeDefinition;
-#[cfg(test)]
-use crate::type_normalizer::Computed;
 use crate::type_normalizer::{
-    calculate_property_similarity, edit_distance_length, find_property_matches_with,
-    is_discriminant_mismatch, is_nominal_atom, normalize_type, NormalizedType, PropertyMatch,
-    Remembered, Similarities,
+    calculate_property_similarity, find_property_matches, normalize_type, NormalizedType,
+    PropertyMatch, Similarities,
 };
-use std::collections::{HashMap, HashSet};
+use crate::type_syntax::{TypeTraits, UNRELATED};
 
 #[derive(Debug, Clone)]
 pub struct TypeComparisonResult {
@@ -52,28 +53,20 @@ pub fn compare_types(
     type2: &TypeDefinition,
     options: &TypeComparisonOptions,
 ) -> TypeComparisonResult {
-    compare_normalized_types(&normalize_type(type1), &normalize_type(type2), options)
+    let (normalized1, normalized2) = (normalize_type(type1), normalize_type(type2));
+    let arena = Allocator::default();
+    compare_normalized_types(&normalized1, &normalized2, options, &mut Similarities::new(&arena))
 }
 
 /// [`compare_types`] for types that are already normalized — a scan
-/// normalizes each type once, not once per pair it takes part in.
-#[cfg(test)]
-#[must_use]
-pub fn compare_normalized_types(
-    normalized1: &NormalizedType,
-    normalized2: &NormalizedType,
-    options: &TypeComparisonOptions,
-) -> TypeComparisonResult {
-    compare_normalized_types_with(normalized1, normalized2, options, &mut Computed)
-}
-
-/// [`compare_normalized_types`] with the similarities of annotations and
-/// property names taken from `similarities`.
-fn compare_normalized_types_with<'a>(
+/// normalizes each type once, not once per pair it takes part in — with
+/// the similarities of annotations and property names taken from
+/// `similarities`.
+fn compare_normalized_types<'a>(
     normalized1: &'a NormalizedType,
     normalized2: &'a NormalizedType,
     options: &TypeComparisonOptions,
-    similarities: &mut dyn Similarities<'a>,
+    similarities: &mut Similarities<'a>,
 ) -> TypeComparisonResult {
     if !options.allow_cross_kind_comparison && normalized1.kind != normalized2.kind {
         return TypeComparisonResult {
@@ -83,7 +76,7 @@ fn compare_normalized_types_with<'a>(
         };
     }
 
-    let property_matches = find_property_matches_with(normalized1, normalized2, similarities);
+    let property_matches = find_property_matches(normalized1, normalized2, similarities);
 
     // Calculate structural similarity. Heritage is part of the contract: an
     // interface that `extends` a base carries every member of that base, so
@@ -137,8 +130,7 @@ fn heritage_factor(normalized1: &NormalizedType, normalized2: &NormalizedType) -
 
 /// A type alias whose whole body is one nominal atom (see the call site).
 fn is_atomic_alias(normalized: &NormalizedType) -> bool {
-    normalized.properties.len() == 1
-        && normalized.properties.get("<type-body>").is_some_and(|body| is_nominal_atom(body))
+    normalized.members.get("<type-body>").is_some_and(|body| body.traits.is_atom)
 }
 
 /// Calculate structural similarity between two normalized types.
@@ -148,8 +140,7 @@ fn calculate_structural_similarity(
     type2: &NormalizedType,
     matches: &[PropertyMatch],
 ) -> f64 {
-    let total_props1 = type1.properties.len();
-    let total_props2 = type2.properties.len();
+    let (total_props1, total_props2) = (type1.members.len(), type2.members.len());
 
     if total_props1 == 0 && total_props2 == 0 {
         // Two property-less shapes carry no structural evidence at all —
@@ -168,31 +159,9 @@ fn calculate_structural_similarity(
         return 0.0; // One empty, one not
     }
 
-    // Use the best matches (avoid double counting)
-    let mut used_props1: HashSet<&str> = HashSet::new();
-    let mut used_props2: HashSet<&str> = HashSet::new();
-    let mut matched_count = 0;
-    let mut total_match_score = 0.0;
-
-    for property_match in matches {
-        if !used_props1.contains(property_match.prop1.as_str())
-            && !used_props2.contains(property_match.prop2.as_str())
-        {
-            used_props1.insert(&property_match.prop1);
-            used_props2.insert(&property_match.prop2);
-            matched_count += 1;
-            total_match_score += property_match.overall_similarity;
-        }
-    }
-
-    if matched_count == 0 {
-        return 0.0;
-    }
-
-    // Calculate similarity based on matched properties
-    let average_match_quality = total_match_score / matched_count as f64;
-    let coverage_ratio = (matched_count * 2) as f64 / (total_props1 + total_props2) as f64;
-    let mut structural = average_match_quality * coverage_ratio;
+    // The quality of the matches, over the members there are to match.
+    let matched: f64 = matches.iter().map(|pair| pair.overall_similarity).sum();
+    let mut structural = 2.0 * matched / (total_props1 + total_props2) as f64;
 
     // Discriminant mismatch: a same-named member typed with a literal (or
     // with members of the same enum) on both sides but with DIFFERENT
@@ -203,11 +172,11 @@ fn calculate_structural_similarity(
     // the structural evidence is halved rather than diluted one member's
     // worth.
     let discriminant_mismatch = matches.iter().any(|property_match| {
+        let member1 = &type1.members[&property_match.prop1];
+        let member2 = &type2.members[&property_match.prop2];
         property_match.prop1 == property_match.prop2
-            && is_discriminant_mismatch(
-                &type1.properties[&property_match.prop1],
-                &type2.properties[&property_match.prop2],
-            )
+            && member1.spelling != member2.spelling
+            && member1.traits.discriminates(&member2.traits)
     });
     if discriminant_mismatch {
         structural *= 0.5;
@@ -234,8 +203,23 @@ fn calculate_naming_similarity(
         return type_name_similarity;
     }
 
-    let average_naming_similarity =
-        matches.iter().map(|m| m.name_similarity).sum::<f64>() / matches.len() as f64;
+    // The names the extractor gives what has none — the body of an alias, a
+    // call or an index signature — are the same in every type that has one.
+    // They agree as far as what they stand for does.
+    let is_given = |name: &str| name.starts_with('<') || name.starts_with("[index: ");
+    let average_naming_similarity = matches
+        .iter()
+        .map(
+            |pair| {
+                if is_given(&pair.prop1) {
+                    pair.overall_similarity
+                } else {
+                    pair.name_similarity
+                }
+            },
+        )
+        .sum::<f64>()
+        / matches.len() as f64;
 
     // Weight property naming more heavily than type naming
     (average_naming_similarity * 0.8) + (type_name_similarity * 0.2)
@@ -281,8 +265,8 @@ impl Interner {
 struct MemberTable {
     names: Interner,
     annotations: Interner,
-    /// Per annotation, [`edit_distance_length`].
-    edit_distance_lengths: Vec<Option<usize>>,
+    /// Per annotation, [`TypeTraits::is_atom`].
+    atoms: Vec<bool>,
 }
 
 impl MemberTable {
@@ -293,12 +277,13 @@ impl MemberTable {
         normalized: NormalizedType,
     ) -> ScannedType<'a> {
         let mut members: Vec<(u32, u32)> = normalized
-            .properties
+            .members
             .iter()
-            .map(|(name, annotation)| {
-                let (annotation_number, is_new) = self.annotations.number(annotation);
+            .map(|(name, member)| {
+                let (annotation_number, is_new) = self.annotations.number(&member.spelling);
                 if is_new {
-                    self.edit_distance_lengths.push(edit_distance_length(annotation));
+                    let TypeTraits { is_atom, .. } = member.traits;
+                    self.atoms.push(is_atom);
                 }
                 (self.names.number(name).0, annotation_number)
             })
@@ -307,22 +292,16 @@ impl MemberTable {
         ScannedType { definition, normalized, members }
     }
 
-    /// An upper bound on the similarity of two annotations: one for equal
-    /// ones, and for two that are compared by edit distance, what their
-    /// lengths allow.
+    /// An upper bound on the similarity of two annotations: two different
+    /// atoms are unrelated.
     fn annotation_similarity_bound(&self, annotation1: u32, annotation2: u32) -> f64 {
-        if annotation1 == annotation2 {
-            return 1.0;
-        }
-        match (
-            self.edit_distance_lengths[annotation1 as usize],
-            self.edit_distance_lengths[annotation2 as usize],
-        ) {
-            #[allow(clippy::cast_precision_loss)]
-            (Some(length1), Some(length2)) if length1.max(length2) > 0 => {
-                length1.min(length2) as f64 / length1.max(length2) as f64
-            }
-            _ => 1.0,
+        if annotation1 != annotation2
+            && self.atoms[annotation1 as usize]
+            && self.atoms[annotation2 as usize]
+        {
+            UNRELATED
+        } else {
+            1.0
         }
     }
 }
@@ -343,8 +322,7 @@ const BOUND_SLACK: f64 = 1e-9;
 /// confidence`; the naming term is at most one. So two types that share
 /// few names and few annotations cannot be similar, whatever their
 /// annotations turn out to have in common — and finding that out is the
-/// expensive part: it normalizes, splits and measures strings for every
-/// pair of members.
+/// expensive part.
 fn similarity_upper_bound(
     type1: &ScannedType,
     type2: &ScannedType,
@@ -436,7 +414,8 @@ pub fn find_similar_types(
         .map(|definition| table.scanned(definition, normalize_type(definition)))
         .collect();
 
-    let mut similarities = Remembered::default();
+    let arena = Allocator::default();
+    let mut similarities = Similarities::new(&arena);
     let mut spare = (Vec::new(), Vec::new());
     let mut similar_pairs = Vec::new();
     for (i, type1) in candidates.iter().enumerate() {
@@ -451,7 +430,7 @@ pub fn find_similar_types(
             {
                 continue;
             }
-            let result = compare_normalized_types_with(
+            let result = compare_normalized_types(
                 &type1.normalized,
                 &type2.normalized,
                 options,
@@ -926,8 +905,7 @@ export interface Wider {
                 for type2 in &scanned {
                     let bound = similarity_upper_bound(type1, type2, &table, options, &mut spare);
                     let similarity =
-                        compare_normalized_types(&type1.normalized, &type2.normalized, options)
-                            .similarity;
+                        compare_types(type1.definition, type2.definition, options).similarity;
                     assert!(
                         bound >= similarity - 1e-12,
                         "{} vs {}: bound {bound} < similarity {similarity}",
