@@ -10,9 +10,9 @@ declaration, sets of names, the text of a type split at `|`. Where an
 established implementation of the same thing exists it takes over now —
 oxc's visitor, scopes and printer, the APTED edit script, the Hungarian
 method (see *Dependencies*) — and what those know that the hand-written
-code did not is what changes in the report. 45 new ground-truth pairs pin
-it (corpus now **468 pairs**); the v0.10.1 engine gets 33 of them wrong,
-this one classifies all 468 correctly.
+code did not is what changes in the report. 52 new ground-truth pairs pin
+it (corpus now **475 pairs**); the v0.10.1 engine gets 36 of them wrong,
+this one classifies all 475 correctly.
 
 No option, report field or symbol name changes. Scores do, and so does
 what is found: functions, types and classes that were never compared with
@@ -28,8 +28,11 @@ Scores are v0.10.1 → this version for the corpus pair named.
   When two functions do not declare the same locals, their trees are laid
   over each other with all locals alike, and each is matched with the one
   it shares the most places with (0.749 → 0.870, 0.590 → 0.840; XF-P91,
-  XF-P92). The same helper with its parameters the other way round is
-  still one (XF-P93).
+  XF-P92). What the callers know stays what it is: a parameter is the one
+  in the same place unless its name or its type says that the copy takes
+  them in another order, as a clamp does with its three numbers (0.894 →
+  0.977; XF-P93, XF-P99, XF-P100), and what is taken out of a parameter
+  goes by its key.
 - **Functions — one thing in the place of another** (precision): names
   were compared as sets, so a twin that calls `commit` where the other
   calls `begin`, passes two arguments the other way round, returns the
@@ -37,7 +40,12 @@ Scores are v0.10.1 → this version for the corpus pair named.
   the other multiplies was a duplicate as long as both functions used all
   of them somewhere (0.94–0.99 → 0.750; XF-N69 – XF-N72, XF-N77). The
   edit script says what stands in the place of what, and one such place
-  caps the score. So does `||` for `&&` next to conditions of both kinds
+  caps the score. Two things in each other's place are two: a backup and
+  the restore that does to either folder what the other does to the other
+  one (0.982 → 0.630; XF-N82). A statement or a property that has only
+  changed its place in a list is none, also when it was edited on the way:
+  the script keeps to the order of the nodes, so the members of a list are
+  laid over the ones they agree with most after it. So does `||` for `&&` next to conditions of both kinds
   (0.976 → 0.690; XF-N74), a condition turned around that is asked twice
   (0.992 → 0.750; XF-N75), and `queue.length > 1` for `queue.length > 0`,
   which is converted as `queue.length` (0.924 → 0.750; XF-N76). In a
@@ -45,7 +53,9 @@ Scores are v0.10.1 → this version for the corpus pair named.
   names and operators and 0.8 at a hundred, so the messages of two
   languages that differ in one variable stay together (0.821; XF-P98).
   Turning around a comparison or a subtraction of the same two operands
-  caps functions of any size, as before (XF-N79).
+  caps functions of any size, as before (XF-N79), and so does turning
+  around every one: the ascending and the descending order of the same
+  two items are not one function (0.956 → 0.570; XF-N80).
 - **Functions — which property is read** (precision): reading `owner`
   out of a record and reading `payer` were one thing when the function
   kept either in a constant (`const { owner: found } = await load(id)`),
@@ -82,13 +92,16 @@ Scores are v0.10.1 → this version for the corpus pair named.
   the rest is equal.
 - **Types — type parameters inside a type** (recall): those of a method,
   a mapped type or an `infer` go by position like those of the
-  declaration (0.127 → 0.977; XT-P35).
+  declaration (0.127 → 0.977; XT-P35), and their defaults count like their
+  constraints. The labels of a tuple are documentation, wherever the tuple
+  is (0.804 → 0.970; XT-P39).
 - **Types — the types of values** (precision and recall): `typeof
   schema` was one type in every file with a `schema`. It is the type of
   what the constant holds: `z.infer<typeof schema>` of two forms are two
   types, and of a copied schema one, whatever the copy is called (0.984 →
-  0.431, 0.505 → 0.990; XT-N38, XT-P37). Every `Symbol()` is its own
-  (XT-N39).
+  0.431, 0.505 → 0.990; XT-N38, XT-P37). What a constant is made of
+  counts: `z.object(fields)` is as many schemas as there are `fields`
+  (0.998 → 0.445; XT-N42). Every `Symbol()` is its own (XT-N39).
 - **Types and classes — wherever they are declared** (recall): in a
   function, in a callback, in `declare global`; class expressions handed
   to a call (none → 0.984, none → 0.918; XT-P36, XC-P22).
@@ -153,23 +166,25 @@ npm packages:
 | a method: another of the function | 1,072 | 95.7% → 0.7% |
 | a property: a new name | 1,484 | 52.7% → 0.3% |
 | a property: another of the function | 970 | 98.0% → 0.6% |
-| a variable: another of the function | 1,434 | 97.6% → 1.1% |
+| a variable: another of the function | 1,434 | 97.6% → 1.0% |
 | two arguments swapped | 1,324 | 93.8% → 0.5% |
+| two parameters swapped in the whole body | 775 | 99.2% → 0.0% |
 | an arithmetic operator | 288 | 69.4% → 1.0% |
 | a logical operator | 707 | 38.0% → 0.6% |
 | an equality | 789 | 52.5% → 0.6% |
 | a negation dropped | 448 | 80.8% → 0.4% |
 | the boundary of a comparison | 341 | 9.4% → 0.0% |
-| **all** | 10,643 | 68.0% → 0.6% |
+| **all** | 11,418 | 70.1% → 0.5% |
 
-| Copies: one thing more | Pairs | Reported |
+| Copies: one thing more, or in another order | Pairs | Reported |
 | --- | ---: | ---: |
 | a call first | 1,373 | 85.9% → 85.9% |
 | a constant first | 1,373 | 67.0% → 80.7% |
 | a constant in between | 1,373 | 86.2% → 87.3% |
-| a parameter first | 1,373 | 95.8% → 99.7% |
-| **all** | 5,492 | 83.7% → 88.4% |
-| from functions of 10 to 60 lines | 3,868 | 94.5% → 96.9% |
+| a parameter first | 1,373 | 95.7% → 99.7% |
+| the parameters in another order | 480 | 99.2% → 99.8% |
+| **all** | 5,972 | 84.9% → 89.3% |
+| from functions of 10 to 60 lines | 4,217 | 94.9% → 97.1% |
 
 The packages: @noble/curves 2.5.2, @tanstack/ai 1.15.0,
 @tanstack/form-core 1.33.6, @tanstack/react-query 5.108.9,
@@ -178,38 +193,43 @@ The packages: @noble/curves 2.5.2, @tanstack/ai 1.15.0,
 @uniswap/v3-sdk 3.31.12, @wagmi/core 3.6.10, cheerio 1.2.0, chevrotain
 13.6.0, css-select 7.0.0, domutils 4.1.2, entities 9.0.0, htmlparser2
 12.0.0, immer 11.2.26, ox 1.10.7, prosemirror-model 1.26.0,
-prosemirror-view 1.45.0, wagmi 3.7.12. The rules were tuned on others;
-only the order of constants was found wanting on these, and changing it
-moved each of the two sums by less than half a point.
+prosemirror-view 1.45.0, wagmi 3.7.12. The rules were tuned on others,
+but for two things that these showed: the order of constants, and what it
+is that two swapped parameters leave behind. That one was checked on ten
+more, whose functions had not been changed like this before (ai, ethers,
+mobx, msw, @tanstack/query-core, redux-toolkit, rxdb, rxjs, tiptap core
+and @trpc/server): 99.0% → 0.8% of 878 pairs, among 65.4% → 0.3% of
+12,842 twins and 87.8% → 91.4% of 5,800 copies.
 
 ### Real-world effect
 
 Default settings, pairs reported by v0.10.1 → this version and the time of
-a run (best of several, on a 4-core 2.8 GHz Xeon), over the sources these
-packages publish to npm:
+a run (the two in turn, on a shared 4-core 2.8 GHz Xeon), over the sources
+these packages publish to npm:
 
 | Target | functions | types | classes | overlap | time |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| ai 7.1.18 `src` (430 files) | 365 → 458 | 30 → 28 | 22 → 22 | 1,882 → 2,274 | 1.9 s → 2.4 s |
-| effect 4.2.1 `src` (904 files) | 3,865 → 5,124 | 1,238 → 601 | 28 → 32 | 10,356 → 19,338 | 42 s → 54 s |
-| ethers 6.18.0 `src.ts` (143 files) | 74 → 90 | 3 → 3 | 1 → 1 | 508 → 513 | 1.4 s → 1.3 s |
-| msw 2.15.0 `src` (158 files) | 11 → 27 | 5 → 4 | 0 → 54 | 106 → 125 | 0.33 s → 0.39 s |
-| redux-toolkit 2.16.0 `src` (107 files) | 17 → 18 | 32 → 14 | 1 → 0 | 194 → 210 | 0.82 s → 0.78 s |
-| rxdb 17.7.2 `src` (294 files) | 296 → 308 | 46 → 47 | 2 → 2 | 1,780 → 1,915 | 2.0 s → 2.2 s |
-| rxjs 7.8.2 `src` (251 files) | 21 → 30 | 9 → 7 | 0 → 0 | 90 → 104 | 0.37 s → 0.43 s |
-| tiptap core 3.35.3 `src` (330 files) | 44 → 209 | 10 → 9 | 1 → 1 | 737 → 935 | 0.56 s → 0.76 s |
-| viem 2.58.15 (1,520 files) | 2,671 → 2,699 | 21,814 → 21,685 | 496 → 496 | 6,647 → 6,775 | 12.6 s → 7.8 s |
-| zod 4.6.7 `src` (332 files) | 4,622 → 4,859 | 154 → 291 | 3 → 13 | 23,799 → 24,615 | 4.5 s → 25 s |
+| ai 7.1.18 `src` (430 files) | 365 → 458 | 30 → 28 | 22 → 22 | 1,882 → 2,274 | 1.8 s → 2.3 s |
+| effect 4.2.1 `src` (904 files) | 3,865 → 5,117 | 1,238 → 601 | 28 → 32 | 10,356 → 19,338 | 52 s → 65 s |
+| ethers 6.18.0 `src.ts` (143 files) | 74 → 90 | 3 → 3 | 1 → 1 | 508 → 513 | 1.4 s → 1.4 s |
+| msw 2.15.0 `src` (158 files) | 11 → 27 | 5 → 4 | 0 → 54 | 106 → 125 | 0.36 s → 0.48 s |
+| redux-toolkit 2.16.0 `src` (107 files) | 17 → 18 | 32 → 14 | 1 → 0 | 194 → 210 | 0.79 s → 0.79 s |
+| rxdb 17.7.2 `src` (294 files) | 296 → 308 | 46 → 47 | 2 → 2 | 1,780 → 1,915 | 2.0 s → 2.3 s |
+| rxjs 7.8.2 `src` (251 files) | 21 → 30 | 9 → 7 | 0 → 0 | 90 → 104 | 0.41 s → 0.44 s |
+| tiptap core 3.35.3 `src` (330 files) | 44 → 209 | 10 → 9 | 1 → 1 | 737 → 935 | 0.57 s → 0.76 s |
+| viem 2.58.15 (1,520 files) | 2,671 → 2,700 | 21,814 → 21,685 | 496 → 496 | 6,647 → 6,775 | 16 s → 9.7 s |
+| zod 4.6.7 `src` (332 files) | 4,622 → 4,858 | 154 → 279 | 3 → 13 | 23,799 → 24,615 | 5.1 s → 28 s |
 
 - **New function pairs** are functions that were not looked at: the
   `addAttributes` and `addOptions` of tiptap's extensions, the `onNone`
   and `onFailure` handlers of effect, the handlers and mocks inside the
   tests of msw and ai; and the locales of zod, whose constants stay in
   line now.
-- **Function pairs that left** (36) do different things: effect's
-  `withConsoleLog` and `withConsoleError` and its `encodeSchema` and
-  `encodeSchemaString`, zod's `_safeParse` and `_safeParseAsync`, viem's
-  `getCode` and `getTransactionCount`, msw's `announceConnection` and
+- **Function pairs that left** (39) do different things: effect's
+  `withConsoleLog` and `withConsoleError`, its `pick` and `omit` and its
+  `encodeSchema` and `encodeSchemaString`, zod's `_safeParse` and
+  `_safeParseAsync` and the `utf8ToBytes` and `bytesToUtf8` of its tests,
+  viem's `getBalance` and `hasRole`, msw's `announceConnection` and
   `failConnection`, rxdb's `patch` and `incrementalPatch`.
 - **Types that left** are aliases like `type Message = typeof
   Message.Type`, declared per module of effect over another `Message`,
@@ -245,7 +265,7 @@ nodes each are compared without a script.
 
 ### Weights
 
-- The operation weights (rename 0.3, delete 1.0, insert 1.0) keep 468/468
+- The operation weights (rename 0.3, delete 1.0, insert 1.0) keep 475/475
   under every setting in rename 0.2–0.4 × delete/insert 0.8–1.0. At
   rename 0.5 the one pair of v0.10.0 falls that did (XF-P84). The closest
   negative is XF-N36 at rename 0.2 (0.797 against the 0.8 threshold).
@@ -254,8 +274,8 @@ nodes each are compared without a script.
 
 | Engine | Corpus | Wrong labels | Error rate | Accuracy |
 | --- | --- | ---: | ---: | ---: |
-| v0.10.1 | 468 pairs | 33 / 468 | 7.05% | 92.95% |
-| this version | 468 pairs | 0 / 468 | 0.00% | 100.00% |
+| v0.10.1 | 475 pairs | 36 / 475 | 7.58% | 92.42% |
+| this version | 475 pairs | 0 / 475 | 0.00% | 100.00% |
 
 ## 0.10.1 — 2026-12-16
 

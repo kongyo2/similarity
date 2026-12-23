@@ -7,9 +7,11 @@
  * and the original is compared with the changed one at the CLI defaults:
  *
  *   - a *twin* has one name, operator, variable or pair of arguments that
- *     is another one. It does something else and should not be reported.
- *   - a *copy* has one statement or one parameter more. It is what the
- *     report is for and should be in it.
+ *     is another one, or does with two of its parameters what the original
+ *     does with the other of the two. It does something else and should not
+ *     be reported.
+ *   - a *copy* has one statement or one parameter more, or its parameters in
+ *     another order. It is what the report is for and should be in it.
  *
  * The labels follow from how the pairs are made, so a few are wrong: a
  * change can happen to change nothing. The idea of measuring a clone
@@ -195,6 +197,66 @@ function isRead(identifier: ts.Identifier): boolean {
   );
 }
 
+/** What the function is given: its parameters, and what it takes by a key. */
+function givenNames(node: ts.FunctionLikeDeclaration): string[] {
+  return node.parameters.flatMap(({ name }) => {
+    if (ts.isIdentifier(name)) {
+      return name.text === "this" ? [] : [name.text];
+    }
+    const elements = ts.isObjectBindingPattern(name) ? [...name.elements] : [];
+    return elements.flatMap((element) =>
+      ts.isIdentifier(element.name) && !element.dotDotDotToken ? [element.name.text] : [],
+    );
+  });
+}
+
+/** The body with two of the given names in each other's place throughout. */
+function withTwoSwapped(taken: TakenFunction): string | undefined {
+  const mentions = new Map<string, [node: ts.Node, text: (other: string) => string][]>();
+  const declared = new Set<string>();
+  const visit = (child: ts.Node): void => {
+    ts.forEachChild(child, visit);
+    if (!ts.isIdentifier(child)) {
+      return;
+    }
+    const { parent, text } = child;
+    const isKey =
+      (ts.isPropertyAccessExpression(parent) && parent.name === child) ||
+      (ts.isBindingElement(parent) && parent.propertyName === child) ||
+      ts.isTypeNode(parent) ||
+      ts.isTypeElement(parent) ||
+      ((ts.isObjectLiteralElement(parent) || ts.isClassElement(parent)) &&
+        parent.name === child &&
+        !ts.isShorthandPropertyAssignment(parent));
+    if (isKey) {
+      return;
+    }
+    const isDeclared =
+      (ts.isVariableDeclaration(parent) ||
+        ts.isParameter(parent) ||
+        ts.isBindingElement(parent) ||
+        ts.isFunctionLike(parent)) &&
+      parent.name === child;
+    if (isDeclared) {
+      declared.add(text);
+    }
+    const isShorthand = ts.isShorthandPropertyAssignment(parent);
+    const replaced = (other: string): string => (isShorthand ? `${text}: ${other}` : other);
+    mentions.set(text, [...(mentions.get(text) ?? []), [child, replaced]]);
+  };
+  ts.forEachChild(taken.body, visit);
+
+  const used = givenNames(taken.node).filter((name) => mentions.has(name) && !declared.has(name));
+  const [one, two] = used;
+  if (one === undefined || two === undefined) {
+    return undefined;
+  }
+  const edits = [[one, two] as const, [two, one] as const].flatMap(([name, other]) =>
+    (mentions.get(name) ?? []).map(([node, text]): [ts.Node, string] => [node, text(other)]),
+  );
+  return bodyWith(taken, edits);
+}
+
 /** One twin for each kind of change the function has a place for. */
 function twinsOf(taken: TakenFunction, random: Random): Change[] {
   const { body, node, sourceFile } = taken;
@@ -268,12 +330,19 @@ function twinsOf(taken: TakenFunction, random: Random): Change[] {
   };
   ts.forEachChild(body, visit);
 
-  return [...places].flatMap(([kind, candidates]) => {
-    const edits = pick(candidates, random);
-    return edits
-      ? [{ kind, label: "twin" as const, body: bodyWith(taken, edits), parameters: taken.parameters }]
-      : [];
+  const { parameters } = taken;
+  const twin = (kind: string, changed: string): Change => ({
+    kind,
+    label: "twin",
+    body: changed,
+    parameters,
   });
+  const twins = [...places].flatMap(([kind, candidates]) => {
+    const edits = pick(candidates, random);
+    return edits ? [twin(kind, bodyWith(taken, edits))] : [];
+  });
+  const swapped = withTwoSwapped(taken);
+  return swapped === undefined ? twins : [...twins, twin("two parameters swapped", swapped)];
 }
 
 /** Copies that do one thing more, of a function that does three. */
@@ -284,6 +353,10 @@ function copiesOf(taken: TakenFunction, random: Random): Change[] {
   if (!first || !middle || others.length < 2) {
     return [];
   }
+  // A name the function has not: a second `context` would be no copy of it.
+  const written = `${parameters.join(" ")} ${body.getText(sourceFile)}`;
+  const unused = (name: string): string =>
+    new RegExp(`\\b${name}\\b`).test(written) ? unused(`${name}2`) : name;
   const before = (statement: ts.Statement, added: string): string =>
     bodyWith(taken, [[statement, `${added}\n${statement.getText(sourceFile)}`]]);
   const copy = (kind: string, changed: string, taking = parameters): Change => ({
@@ -292,18 +365,31 @@ function copiesOf(taken: TakenFunction, random: Random): Change[] {
     body: changed,
     parameters: taking,
   });
-  // `this` stays first.
+  // `this` stays first, and a rest parameter last.
   const own = parameters.findIndex((parameter) => !/^this\s*:/.test(parameter));
   const at = own === -1 ? parameters.length : own;
+  const moved = parameters.slice(at).filter((parameter) => !parameter.startsWith("..."));
+  const inAnotherOrder = [
+    ...parameters.slice(0, at),
+    ...moved.slice(1),
+    ...moved.slice(0, 1),
+    ...parameters.slice(at + moved.length),
+  ];
   return [
     copy("a call first", before(first, 'console.log("enter");')),
-    copy("a constant first", before(first, "const startedAt = Date.now();")),
-    copy("a constant in between", before(middle, "const extra = compute();")),
+    copy("a constant first", before(first, `const ${unused("startedAt")} = Date.now();`)),
+    copy(
+      "a constant in between",
+      before(middle, `const ${unused("extra")} = ${unused("compute")}();`),
+    ),
     copy("a parameter first", body.getText(sourceFile), [
       ...parameters.slice(0, at),
-      "context: unknown",
+      `${unused("context")}: unknown`,
       ...parameters.slice(at),
     ]),
+    ...(moved.length > 1
+      ? [copy("the parameters in another order", body.getText(sourceFile), inAnotherOrder)]
+      : []),
   ];
 }
 
@@ -377,7 +463,7 @@ function toMarkdown(outcomes: Outcome[], version: string, listWrong: boolean): s
   ];
   const sections: [label: Label, title: string, wanted: string][] = [
     ["twin", "Twins: one thing is another", "none should be reported"],
-    ["copy", "Copies: one thing more", "all should be reported"],
+    ["copy", "Copies: one thing more, or in another order", "all should be reported"],
   ];
   for (const [label, title, wanted] of sections) {
     const labeled = outcomes.filter((outcome) => outcome.label === label);
@@ -413,12 +499,18 @@ if (positionals.length === 0 || !Number.isInteger(perFile) || perFile < 1) {
 }
 
 const { version } = createRequire(import.meta.url)("../package.json") as { version: string };
-const { files } = await collectTypeScriptFiles({
+const { files, warnings } = await collectTypeScriptFiles({
   cwd: process.cwd(),
   paths: positionals,
   extensions: ["ts"],
   exclude: ["*.d.ts", "*.test.ts", "*.spec.ts"],
 });
+if (warnings.length > 0) {
+  // A directory that is missing is no smaller sample: the numbers would be
+  // of something else than was asked for.
+  console.error(warnings.join("\n"));
+  process.exit(1);
+}
 const random = repeatableRandom();
 const outcomes: Outcome[] = [];
 for (const file of files) {

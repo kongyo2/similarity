@@ -118,6 +118,54 @@ export function delayFromHeader(value: string | undefined, nowMs: number): numbe
     },
     expectPairs: [["retryDelay", "delayFromHeader"]],
   },
+  {
+    id: "XF-P99",
+    mode: "functions",
+    category: "parameter-order",
+    description: "A clamp that takes its three numbers in another order: their names say which is which",
+    files: {
+      "a.ts": `
+export function clamp(value: number, low: number, high: number): number {
+  if (value < low) return report("low", low, value);
+  if (value > high) return report("high", high, value);
+  trace(value, low, high);
+  return value;
+}
+
+export function clampBetween(low: number, high: number, value: number): number {
+  if (value < low) return report("low", low, value);
+  if (value > high) return report("high", high, value);
+  trace(value, low, high);
+  return value;
+}
+`,
+    },
+    expectPairs: [["clamp", "clampBetween"]],
+  },
+  {
+    id: "XF-P100",
+    mode: "functions",
+    category: "parameter-order",
+    description: "The one parameter that is used, used once, is the second of the original and the first of the copy",
+    files: {
+      "a.ts": `
+export function layOutRow(_index: number, row: Row): string[] {
+  const cells = splitCells(row);
+  if (cells.length === 0) return [];
+  const widths = measure(cells);
+  return pad(cells, widths);
+}
+
+export function layOutLine(line: Row, _index: number): string[] {
+  const cells = splitCells(line);
+  if (cells.length === 0) return [];
+  const widths = measure(cells);
+  return pad(cells, widths);
+}
+`,
+    },
+    expectPairs: [["layOutRow", "layOutLine"]],
+  },
 
   // -------------------------------------------------------------------
   // functions — twins with something in the place of something else
@@ -381,6 +429,86 @@ export function coveringPath(rule: Path, paths: Path[], trace: Trace): Path | nu
 `,
     },
     forbidPairs: [["coveredPath", "coveringPath"]],
+  },
+  {
+    id: "XF-N80",
+    mode: "functions",
+    category: "operand-order",
+    description: "Ascending against descending order: each is the other with its two parameters swapped",
+    files: {
+      "a.ts": `
+export function byRank(a: Item, b: Item): number {
+  if (a.rank < b.rank) return -1;
+  if (a.rank > b.rank) return 1;
+  if (a.name < b.name) return -1;
+  if (a.name > b.name) return 1;
+  return 0;
+}
+
+export function byRankDescending(a: Item, b: Item): number {
+  if (b.rank < a.rank) return -1;
+  if (b.rank > a.rank) return 1;
+  if (b.name < a.name) return -1;
+  if (b.name > a.name) return 1;
+  return 0;
+}
+`,
+    },
+    forbidPairs: [["byRank", "byRankDescending"]],
+  },
+  {
+    id: "XF-N81",
+    mode: "functions",
+    category: "replaced-local",
+    description: "The two properties a function is given, each used as the other",
+    files: {
+      "a.ts": `
+export function progressText({ done, total }: Progress): string {
+  const share = Math.round((done / total) * 100);
+  if (done >= total) return "complete";
+  if (done === 0) return "not started";
+  return format(share, done, total);
+}
+
+export function backlogText({ done, total }: Progress): string {
+  const share = Math.round((total / done) * 100);
+  if (total >= done) return "complete";
+  if (total === 0) return "not started";
+  return format(share, total, done);
+}
+`,
+    },
+    forbidPairs: [["progressText", "backlogText"]],
+  },
+  {
+    id: "XF-N82",
+    mode: "functions",
+    category: "replaced-local",
+    description: "Backup and restore: the two folders in each other's place, one mention in each statement",
+    files: {
+      "a.ts": `
+export function backUp(folder: Folder, backup: Folder): number {
+  const files = folder.list();
+  backup.clear();
+  for (const file of files) {
+    backup.write(file.name, file.read());
+  }
+  audit.record("copied", files.length);
+  return files.length;
+}
+
+export function restore(folder: Folder, backup: Folder): number {
+  const files = backup.list();
+  folder.clear();
+  for (const file of files) {
+    folder.write(file.name, file.read());
+  }
+  audit.record("copied", files.length);
+  return files.length;
+}
+`,
+    },
+    forbidPairs: [["backUp", "restore"]],
   },
   {
     id: "XF-N78",
@@ -781,6 +909,28 @@ export interface Drawer {
     expectPairs: [["Panel", "Drawer"]],
   },
   {
+    id: "XT-P39",
+    mode: "types",
+    category: "type-spelling",
+    description: "The same ranges, their two ends labeled and not",
+    files: {
+      "a.ts": `
+export interface Axis {
+  title: string;
+  domain(): Promise<[min: number, max: number]>;
+  ticks: Map<string, [at: number, label: string]>;
+}
+
+export interface Scale {
+  title: string;
+  domain(): Promise<[number, number]>;
+  ticks: Map<string, [position: number, text: string]>;
+}
+`,
+    },
+    expectPairs: [["Axis", "Scale"]],
+  },
+  {
     id: "XT-N37",
     mode: "types",
     category: "type-spelling",
@@ -922,6 +1072,25 @@ export type CreateUserInput = z.infer<typeof userForm>;
 `,
     },
     expectPairs: [["CreateUserBody", "CreateUserInput"]],
+  },
+  {
+    id: "XT-N42",
+    mode: "types",
+    category: "typeof",
+    description: "Schemas of one spelling, made of constants of one name that hold something else",
+    files: {
+      "address.ts": `
+const fields = { street: z.string(), city: z.string(), zip: z.string() };
+const schema = z.object(fields).strict();
+export type AddressInput = z.infer<typeof schema>;
+`,
+      "card.ts": `
+const fields = { number: z.string(), expires: z.date() };
+const schema = z.object(fields).strict();
+export type AddressInputs = z.infer<typeof schema>;
+`,
+    },
+    forbidPairs: [["AddressInput", "AddressInputs"]],
   },
   {
     id: "XT-N39",

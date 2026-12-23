@@ -27,7 +27,7 @@ apart.
 - **Built for automation**: a JSON report, exit codes for CI, a library
   API, and a Claude Code skill that turns the report into a refactoring
   plan.
-- **Measured**: a labeled corpus of 468 pairs, duplicates and lookalikes,
+- **Measured**: a labeled corpus of 475 pairs, duplicates and lookalikes,
   gates every change to the engine.
 
 A TypeScript-only fork of [mizchi/similarity](https://github.com/mizchi/similarity).
@@ -167,7 +167,10 @@ functions, its own name) are replaced by their position, so a consistent
 rename changes nothing, however many identifiers it touches. When one of
 the two functions declares more than the other, its names are matched by
 what takes whose place: a `const` more at the top of a copy leaves every
-variable below it what it was. The names a function does not declare
+variable below it what it was. What its callers know is matched the way
+they know it: a parameter by its place, unless its name or its type says
+that the copy takes them in another order, and what is taken out of one
+(`({ from, to }) => …`) by its key. The names a function does not declare
 (imported helpers, globals, properties) are kept: which function is called
 is behavior. Then the spellings below are brought onto one shape.
 
@@ -210,7 +213,7 @@ like any other, so two components pair when their markup does.
 | --- | --- |
 | Declaration kind | an `interface` ⇔ a `type` alias with the same members (`--no-allow-cross-kind` turns this off) |
 | Members | the same members in any order; members under other names when their types line up |
-| Type spellings | `Array<T>` ⇔ `T[]`; `ReadonlyArray<T>` ⇔ `readonly T[]`; `x?: T` ⇔ `x: T \| undefined`; `run(x: T): R` ⇔ `run: (x: T) => R`; a union or an intersection in any order; `'a'` ⇔ `"a"` |
+| Type spellings | `Array<T>` ⇔ `T[]`; `ReadonlyArray<T>` ⇔ `readonly T[]`; `x?: T` ⇔ `x: T \| undefined`; `run(x: T): R` ⇔ `run: (x: T) => R`; a union or an intersection in any order; `[from: Date]` ⇔ `[Date]`; `'a'` ⇔ `"a"` |
 | Type parameters | under other names, also those of a method, a mapped type or an `infer` |
 | Types of values | `typeof userSchema` ⇔ `typeof accountSchema` when both constants hold the same value, as in the `z.infer<typeof …>` of a copied schema |
 | Aliases of a shape | `type F = (a: A) => R` ⇔ `interface F { (a: A): R }`; `Record<string, V>` ⇔ `{ [key: string]: V }`; `Base & { … }` ⇔ an interface that extends `Base` |
@@ -236,7 +239,7 @@ equal:
 | An operator | `*` and `/`, `&&` and `\|\|`, `<` and `<=`, `??` and `\|\|`, `&&=` and `\|\|=`, `== null` and `=== null` |
 | The order of operands | `a - b` and `b - a`, `n < limit` and `limit < n`, `move(from, to)` and `move(to, from)` |
 | A condition | `if (ready) { start(); }` and `if (!ready) { start(); }` |
-| A variable or a property | `return total` and `return fee`, `invoice.paid` and `invoice.due` |
+| A variable or a property | `return total` and `return fee`, `invoice.paid` and `invoice.due`; `open(from); close(to)` and `open(to); close(from)`; an ascending and a descending order |
 | A boundary | `.at(-1)` and `.at(0)`, `.slice(0, n)` and `.slice(n)`, `xs.length > 0` and `xs.length > 1`, `includes(x)` and `indexOf(x) > 0` |
 | Optionality | `a?.b` and `a.b`; `typeof x === "undefined"` and `x === undefined` for a global `x` |
 | The loop | `for…of` and `for…in`; `while` and `do…while`; an added `break`; a `return` in a `forEach` callback and a `return` in a loop; a loop that reads `xs[i]` and one that writes it |
@@ -265,8 +268,9 @@ default report, the first two whatever the size of the functions:
 - **One thing in the place of another caps it by its share.** Both
   functions may use both and still not do the same: one of three calls of
   `begin` is a call of `commit`, two arguments change places, `total` is
-  returned where `fee` was, a condition is turned around. That caps the
-  score at 0.75 too, until the function is so large that it is a detail:
+  returned where `fee` was, a condition is turned around. (A statement or
+  a property that is elsewhere in the same list has only moved.) That caps
+  the score at 0.75 too, until the function is so large that it is a detail:
   with more than 80 names and operators to one such place the cap rises,
   and at 100 it is 0.8.
 - **Dependent statements in another order cost 15%.**
@@ -275,8 +279,9 @@ Everything else is priced by the size of the difference. Something only
 one of the two functions has, such as an added call or an added `?.`, is
 not a substitution but a copy that grew (see below). Neither is another
 key by which a function takes its own parameter apart, `{ onOpen }` for
-`{ onClose }`: that is a name its callers chose. So 1.000 says the
-canonical trees are identical; a pair below it deserves a look at what
+`{ onClose }`: that is a name its callers chose (two keys that both
+functions have, each used as the other, are another matter). So 1.000 says
+the canonical trees are identical; a pair below it deserves a look at what
 differs before the two are merged.
 
 In type and class mode a difference is priced by the member it is in:
@@ -581,15 +586,15 @@ The options are those of the command line in camel case: `modes`,
 
 ## Accuracy
 
-The engine is held to a labeled corpus in [`bench/`](bench): 468 pairs of
+The engine is held to a labeled corpus in [`bench/`](bench): 475 pairs of
 declarations, each labeled as a duplicate that a refactoring plan must see
-(272) or as a lookalike it must not flag (196). At the default settings
+(275) or as a lookalike it must not flag (200). At the default settings
 every pair is classified correctly:
 
 | Mode | Labeled pairs | Classified correctly |
 | --- | ---: | ---: |
-| `functions` | 291 | 291 |
-| `types` | 128 | 128 |
+| `functions` | 296 | 296 |
+| `types` | 130 | 130 |
 | `classes` | 49 | 49 |
 
 `npm run bench:accuracy` prints the report that is kept in
@@ -607,16 +612,17 @@ For function mode there is a second measure, on code nobody wrote for it.
 `npm run bench:mutation -- <directories>` takes functions of 5 to 60 lines
 out of a codebase, changes one thing in each, and compares the original
 with the changed one. A *twin* has another name, operator, variable or
-order of arguments in one place: it does something else and should not be
-reported. A *copy* has a statement or a parameter more: it is what the
-report is for. On the sources of 21 npm packages that the rules were not
-tuned on (the changelog lists them):
+order of arguments in one place, or does with either of two parameters
+what the original does with the other: it does something else and should
+not be reported. A *copy* has a statement or a parameter more, or its
+parameters in another order: it is what the report is for. On the sources
+of 21 npm packages (the changelog lists them, and what they had a say in):
 
 | Made from real functions | Pairs | Reported |
 | --- | ---: | ---: |
-| Twins: one thing is another | 10,643 | 0.6% |
-| Copies: one thing more, from functions of 10 to 60 lines | 3,868 | 96.9% |
-| Copies: one thing more, from functions of 5 to 9 lines | 1,624 | 68.2% |
+| Twins | 11,418 | 0.5% |
+| Copies of functions of 10 to 60 lines | 4,217 | 97.1% |
+| Copies of functions of 5 to 9 lines | 1,755 | 70.5% |
 
 In a function of three statements one more is a quarter of it, which is
 where the copies that are not reported come from.
@@ -633,11 +639,11 @@ publish to npm:
 | --- | ---: | ---: |
 | `rxjs@7.8.2`, `src` | 251 | 0.4 s |
 | `@reduxjs/toolkit@2.16.0`, `src` | 107 | 0.8 s |
-| `zod@4.6.7`, `src` | 332 | 25 s |
-| `effect@4.2.1`, `src` | 904 | 54 s |
+| `zod@4.6.7`, `src` | 332 | 28 s |
+| `effect@4.2.1`, `src` | 904 | 65 s |
 
-Measured on a 4-core 2.8 GHz Xeon with Node.js 22, best of several runs,
-without the start of the Node.js process. The time follows the number and
+Measured on a shared 4-core 2.8 GHz Xeon with Node.js 22, without the
+start of the Node.js process. The time follows the number and
 the size of the declarations rather than the number of files: every mode
 compares candidates pairwise, after bounds and indexes have ruled out
 most of them. What is left in function mode, the pairs that are about to
@@ -669,9 +675,12 @@ generated code.
    what. When two functions do not declare the same locals, their trees are
    laid over each other with all locals alike, along the cheapest edit
    script between them ([APTED](https://crates.io/crates/apted)), and each
-   local is matched with the one it shares the most places with. The
-   script between the trees in the same names then says what stands in the
-   place of what.
+   local is matched with the one it shares the most places with, as long as
+   that leaves their callers the parameters and keys they know. The trees
+   in the same names, laid over each other again, then say what stands in
+   the place of what. A script keeps to the order of the nodes; statements,
+   properties and operands that have changed places are laid over
+   themselves.
 5. **Score.** The similarity is TSED: `max(1 − δ / MaxNodes(G1, G2), 0)`.
    It is lowered for short functions, capped for substituted atoms,
    replaced names and different contracts, and discounted for dependent
@@ -746,14 +755,16 @@ node at its own depth (with the one exception for statements inside an
 `if` or a `try`), and adds the canonical form, the caps and the size
 adjustment described above. APTED takes part in another place: the edit
 script it gives next to the distance tells which local of one function is
-which of the other, and what is replaced by what. That copies are the same
-up to a systematic substitution of names goes back to Baker's `dup`.
+which of the other, and what is replaced by what. What has moved is looked
+for the way GumTree does, by what two nodes have in common. That copies
+are the same up to a systematic substitution of names goes back to Baker's
+`dup`.
 
 Song et al. find that the weights of the three edit operations influence
 the metric and note that the best setting may differ between languages.
 The weights used here (rename 0.3, delete 1.0, insert 1.0) are calibrated
 on the labeled corpus: every setting in rename 0.2–0.4 × delete and insert
-0.8–1.0 classifies all 468 pairs correctly.
+0.8–1.0 classifies all 475 pairs correctly.
 
 Which rewrites keep behavior, and which lookalikes do not, follows the
 catalogues of the work on the robustness of clone and plagiarism detectors
@@ -782,6 +793,11 @@ decision logic.
   the Tree Edit Distance.* ACM Transactions on Database Systems 40(1), and
   2016. *Tree edit distance: Robust and memory-efficient.* Information
   Systems 56. The APTED algorithms.
+- Jean-Rémy Falleri, Floréal Morandat, Xavier Blanc, Matias Martinez, and
+  Martin Monperrus. 2014. *Fine-grained and Accurate Source Code
+  Differencing.* In ASE '14. GumTree: edit scripts for syntax trees in
+  which nodes move.
+  [doi:10.1145/2642937.2642982](https://doi.org/10.1145/2642937.2642982)
 - Brenda S. Baker. 1995. *On Finding Duplication and Near-Duplication in
   Large Software Systems.* In Proceedings of the 2nd Working Conference on
   Reverse Engineering. Code that is the same except for a systematic
