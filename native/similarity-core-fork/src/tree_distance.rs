@@ -1,10 +1,9 @@
 use crate::tree::TreeNode;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
+use std::ops::Range;
 use std::rc::Rc;
 
-/// What one edit costs. A rename is scaled by what it renames (see
-/// [`SymbolTable::rename_cost`]).
 /// What one edit costs. A rename is scaled by what it renames (see
 /// [`SymbolTable::rename_cost`]).
 #[derive(Debug, Clone)]
@@ -155,6 +154,36 @@ pub struct SymbolTable {
     identifier_like_kinds: Vec<bool>,
 }
 
+/// A symbol with what the rename cost reads of it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Symbol {
+    number: u32,
+    traits: SymbolTraits,
+}
+
+impl Symbol {
+    /// See [`SymbolTable::rename_cost`].
+    pub(crate) fn rename_cost(self, other: Self, options: &EditCosts) -> f64 {
+        if self.number == other.number {
+            return 0.0;
+        }
+        let (traits1, traits2) = (self.traits, other.traits);
+        if traits1.kind == traits2.kind {
+            if traits1.identifier_like {
+                if traits1.semantic_builtin && traits2.semantic_builtin {
+                    rename_cap(options)
+                } else {
+                    options.rename_cost
+                }
+            } else {
+                (options.rename_cost * 2.0).min(rename_cap(options))
+            }
+        } else {
+            (options.rename_cost * 3.0).min(rename_cap(options))
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct SymbolTraits {
     /// The kind, numbered.
@@ -192,6 +221,12 @@ impl SymbolTable {
         symbol
     }
 
+    /// The number of `(label, kind)`, for what is compared with the nodes of
+    /// trees by number.
+    pub(crate) fn symbol(&mut self, label: &str, kind: &'static str) -> u32 {
+        self.intern(label, kind)
+    }
+
     /// Prepare `root` for comparison with the other trees prepared by this
     /// table.
     pub fn prepare(&mut self, root: &TreeNode) -> PreparedTree {
@@ -205,7 +240,15 @@ impl SymbolTable {
             sizes.push(node.subtree_size() as u32);
             stack.extend(node.children.iter().rev().map(Rc::as_ref));
         }
+        PreparedTree { histogram: self.histogram(&symbols), symbols, sizes }
+    }
 
+    /// `tree` with other symbols on its nodes.
+    pub(crate) fn with_symbols(&self, tree: &PreparedTree, symbols: Vec<u32>) -> PreparedTree {
+        PreparedTree { histogram: self.histogram(&symbols), symbols, sizes: tree.sizes.clone() }
+    }
+
+    fn histogram(&self, symbols: &[u32]) -> Vec<SymbolCount> {
         let mut sorted: Vec<(u32, u32)> =
             symbols.iter().map(|&symbol| (self.traits[symbol as usize].kind, symbol)).collect();
         sorted.sort_unstable();
@@ -216,7 +259,7 @@ impl SymbolTable {
                 _ => histogram.push(SymbolCount { kind, symbol, count: 1 }),
             }
         }
-        PreparedTree { symbols, sizes, histogram }
+        histogram
     }
 
     /// A lower bound on the edit distance between two prepared trees, from
@@ -342,24 +385,11 @@ impl SymbolTable {
     ///     alignment still prefers a rename over delete+insert when the
     ///     rename would otherwise be cheaper than delete + insert.
     fn rename_cost(&self, symbol1: u32, symbol2: u32, options: &EditCosts) -> f64 {
-        if symbol1 == symbol2 {
-            return 0.0;
-        }
+        self.described(symbol1).rename_cost(self.described(symbol2), options)
+    }
 
-        let (traits1, traits2) = (self.traits[symbol1 as usize], self.traits[symbol2 as usize]);
-        if traits1.kind == traits2.kind {
-            if traits1.identifier_like {
-                if traits1.semantic_builtin && traits2.semantic_builtin {
-                    rename_cap(options)
-                } else {
-                    options.rename_cost
-                }
-            } else {
-                (options.rename_cost * 2.0).min(rename_cap(options))
-            }
-        } else {
-            (options.rename_cost * 3.0).min(rename_cap(options))
-        }
+    pub(crate) fn described(&self, symbol: u32) -> Symbol {
+        Symbol { number: symbol, traits: self.traits[symbol as usize] }
     }
 }
 
@@ -383,7 +413,7 @@ fn rename_cap(options: &EditCosts) -> f64 {
 /// and the sibling after a node `c` is `c + size(c)`. No child lists are
 /// stored at all. A function is prepared once, however many functions it
 /// is compared with.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreparedTree {
     /// The symbol of each node.
     symbols: Vec<u32>,
@@ -394,7 +424,7 @@ pub struct PreparedTree {
 }
 
 /// How often one symbol occurs in a tree.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SymbolCount {
     /// The kind of the symbol, numbered.
     kind: u32,
@@ -407,6 +437,42 @@ impl PreparedTree {
     #[must_use]
     pub fn len(&self) -> usize {
         self.symbols.len()
+    }
+
+    /// The symbol of each node, in pre-order.
+    pub(crate) fn symbols(&self) -> &[u32] {
+        &self.symbols
+    }
+
+    /// The indices of `index`'s children, in order.
+    pub(crate) fn children(&self, index: usize) -> impl Iterator<Item = usize> + '_ {
+        let end = index + self.sizes[index] as usize;
+        let first = Some(index + 1).filter(|&first| first < end);
+        std::iter::successors(first, move |&child| {
+            Some(child + self.sizes[child] as usize).filter(|&next| next < end)
+        })
+    }
+
+    /// What holds each node: `None` for the root.
+    pub(crate) fn parents(&self) -> Vec<Option<usize>> {
+        let mut parents = vec![None; self.len()];
+        for index in 0..self.len() {
+            for child in self.children(index) {
+                parents[child] = Some(index);
+            }
+        }
+        parents
+    }
+
+    /// The nodes of the subtree at `index`.
+    pub(crate) fn nodes_of(&self, index: usize) -> Range<usize> {
+        index..index + self.sizes[index] as usize
+    }
+
+    /// The nodes in `range`, one or several whole subtrees: two runs are the
+    /// same trees when both of their lists are equal.
+    pub(crate) fn run(&self, range: Range<usize>) -> (&[u32], &[u32]) {
+        (&self.symbols[range.clone()], &self.sizes[range])
     }
 
     fn size(&self, index: usize) -> f64 {
