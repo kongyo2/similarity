@@ -93,7 +93,8 @@ impl TreeNode {
     pub fn hash_structure(&self, hasher: &mut impl Hasher) {
         self.label.hash(hasher);
         self.kind.hash(hasher);
-        self.children.len().hash(hasher);
+        // As wide on every platform, unlike the length.
+        (self.children.len() as u64).hash(hasher);
         for child in &self.children {
             child.hash_structure(hasher);
         }

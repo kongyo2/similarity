@@ -1045,54 +1045,65 @@ pub(crate) fn is_reorderable_declaration(node: &TreeNode) -> bool {
     node.label == "ConstDeclaration" && node_is_reorderable_init(node)
 }
 
+/// What orders a declaration among independent ones: its initializer, by
+/// what a copy is least likely to change first. Two near-identical runs are
+/// in near-identical order then: a constant that holds another number in the
+/// copy, or reads another property, stays where it was, or close.
+#[derive(Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+struct InitializerOrder {
+    /// The kind of every node, and how many children it has.
+    shape: Vec<(&'static str, usize)>,
+    /// Names, operators and the like.
+    names: Vec<String>,
+    /// The data.
+    literals: Vec<String>,
+    /// The ordinals of the locals it reads, which only tell `types[i]` from
+    /// `values[i]`. A copy that declares one local more before them has all
+    /// of them one higher, in the same order.
+    locals: Vec<u32>,
+}
+
+impl InitializerOrder {
+    fn of(initializer: &TreeNode) -> Self {
+        let mut order = Self::default();
+        order.read(initializer);
+        order
+    }
+
+    fn read(&mut self, node: &TreeNode) {
+        self.shape.push((node.kind, node.children.len()));
+        match node.local() {
+            Some((prefix, ordinal)) => {
+                self.names.push(prefix.to_string());
+                self.locals.push(ordinal);
+            }
+            None if node.kind.ends_with("Literal") => self.literals.push(node.label.clone()),
+            None => self.names.push(node.label.clone()),
+        }
+        for child in &node.children {
+            self.read(child);
+        }
+    }
+}
+
 /// Order-canonicalize runs of consecutive, mutually independent, pure
 /// `const` declarations by the structure of their initializers.
 /// `const a = o.x; const b = o.y;` and `const b = o.y; const a = o.x;`
 /// are the same code — sorting removes the incidental order (which the
 /// destructuring lowering and hand-written spellings frequently disagree
-/// on) so it stops costing tree distance. Binding names are excluded
-/// from the sort key: they carry pre-relabel ordinals that differ by
-/// construction.
-///
-/// The ordinals of the locals an initializer reads only decide between two
-/// of one structure (`types[i]` and `values[i]`). A copy that declares one
-/// local more before them has all of them one higher: hashed with the rest,
-/// that put the same declarations in any other order.
+/// on) so it stops costing tree distance. Binding names take no part: they
+/// carry pre-relabel ordinals that differ by construction.
 pub(super) fn sort_reorderable_declarations(nodes: &mut [Rc<TreeNode>]) {
-    type SortKey = (u64, Vec<u32>);
-    fn init_sort_key(node: &TreeNode) -> Option<SortKey> {
-        use std::hash::{Hash, Hasher};
-        let (_, Some(init)) = single_declarator(node)? else {
-            return None;
-        };
-        if !is_reorderable_declaration(node) {
-            return None;
-        }
-        fn walk(node: &TreeNode, hasher: &mut impl Hasher, locals: &mut Vec<u32>) {
-            match node.local() {
-                Some((prefix, ordinal)) => {
-                    prefix.hash(hasher);
-                    locals.push(ordinal);
-                }
-                None => node.label.hash(hasher),
-            }
-            node.kind.hash(hasher);
-            node.children.len().hash(hasher);
-            for child in &node.children {
-                walk(child, hasher, locals);
-            }
-        }
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        let mut locals = Vec::new();
-        walk(init, &mut hasher, &mut locals);
-        Some((hasher.finish(), locals))
+    fn initializer(node: &TreeNode) -> Option<&TreeNode> {
+        let (_, init) = single_declarator(node)?;
+        init.filter(|_| is_reorderable_declaration(node)).map(Rc::as_ref)
     }
 
     let mut index = 0;
     while index < nodes.len() {
         // Grow a run of sortable const declarations.
         let mut end = index;
-        while end < nodes.len() && init_sort_key(&nodes[end]).is_some() {
+        while end < nodes.len() && initializer(&nodes[end]).is_some() {
             end += 1;
         }
         if end - index >= 2 {
@@ -1108,7 +1119,8 @@ pub(super) fn sort_reorderable_declarations(nodes: &mut [Rc<TreeNode>]) {
                 })
             });
             if independent {
-                nodes[index..end].sort_by_cached_key(|node| init_sort_key(node));
+                nodes[index..end]
+                    .sort_by_cached_key(|node| initializer(node).map(InitializerOrder::of));
             }
         }
         index = end.max(index + 1);

@@ -480,11 +480,25 @@ fn is_symmetric(call: &TreeNode) -> bool {
     }
 }
 
-/// The costs of the distance, for the algorithm.
-struct Costs<'t>(&'t EditCosts);
+/// The costs of the distance, for the algorithm: in thousandths, which are
+/// whole numbers. It finds its way back through sums of costs by comparing
+/// them for equality, and 0.3 is none an `f32` can hold; the sums of whole
+/// ones are exact for any two trees that fit into [`MEMORY_LIMIT`].
+struct Costs(EditCosts);
+
+impl Costs {
+    fn of(costs: &EditCosts) -> Self {
+        let thousandths = |cost: f64| (cost * 1000.0).round();
+        Self(EditCosts {
+            rename_cost: thousandths(costs.rename_cost),
+            delete_cost: thousandths(costs.delete_cost),
+            insert_cost: thousandths(costs.insert_cost),
+        })
+    }
+}
 
 #[allow(clippy::cast_possible_truncation)]
-impl CostModel<Symbol> for Costs<'_> {
+impl CostModel<Symbol> for Costs {
     fn del(&self, _: &Node<Symbol>) -> f32 {
         self.0.delete_cost as f32
     }
@@ -494,7 +508,7 @@ impl CostModel<Symbol> for Costs<'_> {
     }
 
     fn ren(&self, left: &Node<Symbol>, right: &Node<Symbol>) -> f32 {
-        left.node_data().rename_cost(*right.node_data(), self.0) as f32
+        left.node_data().rename_cost(*right.node_data(), &self.0) as f32
     }
 }
 
@@ -580,7 +594,7 @@ fn script_between(
     let (mut left_order, mut right_order) = (Vec::new(), Vec::new());
     let left = build(left, a, &mut of_a.iter().copied(), table, &mut left_order);
     let right = build(right, b, &mut of_b.iter().copied(), table, &mut right_order);
-    let mut apted = APTED::new(Costs(costs)).with_memory_limit(MEMORY_LIMIT);
+    let mut apted = APTED::new(Costs::of(costs)).with_memory_limit(MEMORY_LIMIT);
     apted.try_compute_edit_distance(&left, &right).ok()?;
     // Numbered from one; zero is no node.
     let index = |number: i32, order: &[usize]| {

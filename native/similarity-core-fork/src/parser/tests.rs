@@ -2166,3 +2166,37 @@ fn the_base_of_a_class_is_part_of_the_code() {
         "const Stamped = (Parent) => class extends Parent { at = clock.now(); };",
     );
 }
+
+#[test]
+fn a_constant_that_changes_keeps_its_place_among_the_others() {
+    let function = |constants: [&str; 4]| {
+        format!(
+            "function f(o: Options) {{ {} open(name, size, ends, edge); close(name, size, ends, edge); }}",
+            constants.join(" ")
+        )
+    };
+    let [name, size, ends, edge] = [
+        "const name = o.name;",
+        "const size = o.width - o.left;",
+        "const ends = [1, 2];",
+        "const edge = { top: 1 };",
+    ];
+    let original = function([name, size, ends, edge]);
+    for order in [[edge, ends, size, name], [size, name, edge, ends]] {
+        assert_canonically_equal(&original, &function(order));
+    }
+    // In a copy that holds other data or reads another property, the change
+    // is all there is: nothing else is in another place.
+    for (constants, cost) in [
+        ([name, size, "const ends = [9, 2];", edge], 0.6),
+        (["const name = o.title;", size, ends, edge], 0.3),
+        ([edge, ends, "const size = o.height - o.left;", name], 0.3),
+    ] {
+        let distance = compute_edit_distance(
+            &canonical_tree(&original),
+            &canonical_tree(&function(constants)),
+            &structural_options(),
+        );
+        assert!((distance - cost).abs() < 1e-9, "{constants:?}: {distance}");
+    }
+}
