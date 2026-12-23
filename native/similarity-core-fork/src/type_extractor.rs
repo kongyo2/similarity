@@ -183,6 +183,7 @@ impl<'s> TypeExtractor<'s> {
             declared: &scope.generics,
             shadowed: Some(&self.shadowed),
             values: Some(&scope.values),
+            ..Names::default()
         };
         spell(text, names)
     }

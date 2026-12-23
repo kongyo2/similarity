@@ -223,14 +223,21 @@ pub(crate) fn find_property_matches<'a>(
     matches
 }
 
+/// Whether the extractor named the member, for lack of a name of its own:
+/// the body of an alias, a call or an index signature.
+pub(crate) fn is_given_name(name: &str) -> bool {
+    name.starts_with('<') || name.starts_with("[index: ")
+}
+
 /// The members of `of` that a member of `other` may be a renamed form of:
 /// those whose name `other` does not have.
 ///
 /// Index signatures are not renameable properties: `[index: string]:
 /// boolean` admits every string key while `enabled: boolean` admits exactly
 /// one, and `[index: number]` is a different key domain than `[index:
-/// string]` even when the value types agree. Two index signatures with the
-/// same key type share their extractor-assigned name and are matched by it.
+/// string]` even when the value types agree. Neither is a call signature:
+/// `{ (): void }` is called, `{ run: () => void }` is not. Two of the same
+/// kind share their extractor-assigned name and are matched by it.
 ///
 /// Properties annotated `any`/`unknown`/`never` carry no skeleton at all
 /// (the `_fooBrand: any` marker idiom) and never pair by rename.
@@ -243,6 +250,7 @@ fn renameable_members<'t>(
         .filter(|(name, member)| {
             !other.members.contains_key(*name)
                 && !name.starts_with('[')
+                && !is_given_name(name)
                 && !matches!(member.spelling.as_str(), "any" | "unknown" | "never")
         })
         .collect()

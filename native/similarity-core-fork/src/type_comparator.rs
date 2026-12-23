@@ -7,8 +7,8 @@ use oxc_allocator::Allocator;
 
 use crate::type_extractor::TypeDefinition;
 use crate::type_normalizer::{
-    calculate_property_similarity, find_property_matches, normalize_type, NormalizedType,
-    PropertyMatch, Similarities,
+    calculate_property_similarity, find_property_matches, is_given_name, normalize_type,
+    NormalizedType, PropertyMatch, Similarities,
 };
 use crate::type_syntax::{TypeTraits, UNRELATED};
 
@@ -206,18 +206,15 @@ fn calculate_naming_similarity(
     // The names the extractor gives what has none — the body of an alias, a
     // call or an index signature — are the same in every type that has one.
     // They agree as far as what they stand for does.
-    let is_given = |name: &str| name.starts_with('<') || name.starts_with("[index: ");
     let average_naming_similarity = matches
         .iter()
-        .map(
-            |pair| {
-                if is_given(&pair.prop1) {
-                    pair.overall_similarity
-                } else {
-                    pair.name_similarity
-                }
-            },
-        )
+        .map(|pair| {
+            if is_given_name(&pair.prop1) {
+                pair.overall_similarity
+            } else {
+                pair.name_similarity
+            }
+        })
         .sum::<f64>()
         / matches.len() as f64;
 
@@ -736,6 +733,18 @@ export type UserID = "user";
         let types = extracted(code);
         assert_eq!(types.len(), 2, "{types:?}");
         compare_types(&types[0], &types[1], &TypeComparisonOptions::default()).similarity
+    }
+
+    #[test]
+    fn being_called_is_no_property_under_another_name() {
+        let callable = "interface A { (): void; f: () => void; x?: number }";
+        let plain = "interface B { invoke: () => void; f: () => void; x: number }";
+        let (forward, backward) = (
+            similarity_of(&format!("{callable} {plain}")),
+            similarity_of(&format!("{plain} {callable}")),
+        );
+        assert!((forward - backward).abs() < 1e-9, "{forward} one way, {backward} the other");
+        assert!(forward < 0.7, "got {forward}");
     }
 
     #[test]

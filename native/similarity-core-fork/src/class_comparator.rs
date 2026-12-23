@@ -170,41 +170,57 @@ fn calculate_name_similarity(name1: &str, name2: &str) -> f64 {
     levenshtein_similarity(name1, name2)
 }
 
-/// Which member of one class is which of the other, by name.
+/// A member as `this.<name>` finds it: on the class itself in a static
+/// method (`true`), on the instance in any other.
+type Member<'a> = (bool, &'a str);
+
+impl ClassProperty {
+    fn member(&self) -> Member<'_> {
+        (self.is_static, &self.name)
+    }
+}
+
+impl ClassMethod {
+    fn member(&self) -> Member<'_> {
+        (self.is_static, &self.name)
+    }
+}
+
+/// Which member of one class is which of the other.
 #[derive(Default)]
 struct MemberPairing<'a> {
     /// The members each class declares itself.
-    own1: HashSet<&'a str>,
-    own2: HashSet<&'a str>,
-    pairs: HashSet<(&'a str, &'a str)>,
-    paired1: HashSet<&'a str>,
-    paired2: HashSet<&'a str>,
+    own1: HashSet<Member<'a>>,
+    own2: HashSet<Member<'a>>,
+    pairs: HashSet<(Member<'a>, Member<'a>)>,
+    paired1: HashSet<Member<'a>>,
+    paired2: HashSet<Member<'a>>,
 }
 
 impl<'a> MemberPairing<'a> {
     fn between(class1: &'a NormalizedClass, class2: &'a NormalizedClass) -> Self {
         let own = |class: &'a NormalizedClass| {
-            let fields = class.properties.values().map(|field| field.property.name.as_str());
-            let methods = class.methods.values().map(|method| method.method.name.as_str());
+            let fields = class.properties.values().map(|field| field.property.member());
+            let methods = class.methods.values().map(|method| method.method.member());
             fields.chain(methods).collect()
         };
         Self { own1: own(class1), own2: own(class2), ..Self::default() }
     }
 
-    fn pair(&mut self, member1: &'a str, member2: &'a str) {
+    fn pair(&mut self, member1: Member<'a>, member2: Member<'a>) {
         self.pairs.insert((member1, member2));
         self.paired1.insert(member1);
         self.paired2.insert(member2);
     }
 
-    /// Whether `this.<member1>` of the first class may be `this.<member2>`
-    /// of the second. What a class does not declare it inherits, and that
-    /// is known by its name.
-    fn allows(&self, member1: &str, member2: &str) -> bool {
-        match (self.own1.contains(member1), self.own2.contains(member2)) {
+    /// Whether `member1` of the first class may be `member2` of the second.
+    /// What a class does not declare it inherits, and that is known by its
+    /// name.
+    fn allows(&self, member1: Member, member2: Member) -> bool {
+        match (self.own1.contains(&member1), self.own2.contains(&member2)) {
             (true, true) => {
                 self.pairs.contains(&(member1, member2))
-                    || !(self.paired1.contains(member1) || self.paired2.contains(member2))
+                    || !(self.paired1.contains(&member1) || self.paired2.contains(&member2))
             }
             (false, false) => member1 == member2,
             _ => false,
@@ -223,7 +239,9 @@ fn is_same_body(method1: &ClassMethod, method2: &ClassMethod, pairing: &MemberPa
                     .this_members
                     .iter()
                     .zip(&body2.this_members)
-                    .all(|(member1, member2)| pairing.allows(member1, member2))
+                    .all(|(member1, member2)| {
+                        pairing.allows((method1.is_static, member1), (method2.is_static, member2))
+                    })
     )
 }
 
@@ -382,12 +400,15 @@ struct SharedUses {
 
 impl SharedUses {
     fn of(
-        (field1, field2): (&str, &str),
+        (field1, field2): (&ClassProperty, &ClassProperty),
         (class1, class2): (&NormalizedClass, &NormalizedClass),
         methods: &[(&NormalizedMethod, &NormalizedMethod)],
     ) -> Self {
-        let filled_from = |class: &NormalizedClass, field: &str| -> HashSet<String> {
-            let wiring = class.constructor_wiring.iter().filter(|(_, target)| target == field);
+        let filled_from = |class: &NormalizedClass, field: &ClassProperty| -> HashSet<String> {
+            let wiring = class
+                .constructor_wiring
+                .iter()
+                .filter(|(_, target)| !field.is_static && *target == field.name);
             wiring.map(|(parameter, _)| parameter.clone()).collect()
         };
         let wired = filled_from(class1, field1).intersection(&filled_from(class2, field2)).count();
@@ -396,7 +417,10 @@ impl SharedUses {
             .filter(|(method1, method2)| match (&method1.method.body, &method2.method.body) {
                 (Some(body1), Some(body2)) if body1.fingerprint == body2.fingerprint => {
                     let mut members = body1.this_members.iter().zip(&body2.this_members);
-                    members.any(|(member1, member2)| member1 == field1 && member2 == field2)
+                    members.any(|(member1, member2)| {
+                        (method1.method.is_static, member1.as_str()) == field1.member()
+                            && (method2.method.is_static, member2.as_str()) == field2.member()
+                    })
                 }
                 _ => false,
             })
@@ -491,14 +515,14 @@ fn calculate_structural_similarity<'a>(
         let types_agree = normalized1.rename_tolerant_type == normalized2.rename_tolerant_type;
         let credit = if types_agree { 2.0 } else { 1.4 };
         property_score += credit * property_modifier_factor(prop1, prop2);
-        pairing.pair(&prop1.name, &prop2.name);
+        pairing.pair(prop1.member(), prop2.member());
         if !prop1.is_static && !prop2.is_static {
             field_pairing.insert(&prop1.name, &prop2.name);
         }
     }
     let methods = KeyedMembers::of(&class1.methods, &class2.methods);
     for (normalized1, normalized2) in &methods.pairs {
-        pairing.pair(&normalized1.method.name, &normalized2.method.name);
+        pairing.pair(normalized1.method.member(), normalized2.method.member());
     }
 
     // Phase 2 — by type for the leftovers. A common refactor pattern is
@@ -520,8 +544,8 @@ fn calculate_structural_similarity<'a>(
             let fields2 = properties.leftovers2.iter();
             fields2
                 .map(|field2| {
-                    let names = (field1.property.name.as_str(), field2.property.name.as_str());
-                    SharedUses::of(names, (class1, class2), &methods.pairs)
+                    let fields = (&field1.property, &field2.property);
+                    SharedUses::of(fields, (class1, class2), &methods.pairs)
                 })
                 .collect()
         })
@@ -542,7 +566,7 @@ fn calculate_structural_similarity<'a>(
         let similarity = renamed_field_similarity(prop1, prop2).unwrap_or_default();
         let shown = if uses[left][right].used > 0 { 0.95 } else { 0.0 };
         property_score += 2.0 * similarity.max(shown);
-        pairing.pair(&prop1.name, &prop2.name);
+        pairing.pair(prop1.member(), prop2.member());
         if !prop1.is_static && !prop2.is_static {
             field_pairing.insert(&prop1.name, &prop2.name);
         }
@@ -571,7 +595,7 @@ fn calculate_structural_similarity<'a>(
     for &(left, right) in &renamed {
         let (method1, method2) =
             (&methods.leftovers1[left].method, &methods.leftovers2[right].method);
-        pairing.pair(&method1.name, &method2.name);
+        pairing.pair(method1.member(), method2.member());
     }
 
     let mut method_score = 0.0;
@@ -691,6 +715,29 @@ mod tests {
         let classes1 = extract_classes_from_code(source1, "a.ts").unwrap();
         let classes2 = extract_classes_from_code(source2, "b.ts").unwrap();
         compare_classes(&classes1[0], &classes2[0])
+    }
+
+    #[test]
+    fn a_static_member_is_not_what_an_instance_inherits() {
+        // `this.foo` is the field of `Base` in both.
+        let store = |own: &str| {
+            format!(
+                "class Store extends Base {{
+                   private static {own} = 0;
+                   read(): number {{ return this.foo; }}
+                 }}"
+            )
+        };
+        let same = compare_sources(&store("bar"), &store("bar"));
+        let renamed = compare_sources(&store("foo"), &store("bar"));
+        assert!((same.similarity - 1.0).abs() < 1e-9, "got {}", same.similarity);
+        assert!(renamed.similarity > 0.9, "got {}", renamed.similarity);
+        // A static method that reads the static field does something else.
+        let count = |read: &str| {
+            format!("class Count {{ static a = 0; a = 0; b = 0; {read}(): number {{ return this.a; }} }}")
+        };
+        let surfaces = compare_sources(&count("get"), &count("static get"));
+        assert!(surfaces.similarity < 0.85, "got {}", surfaces.similarity);
     }
 
     #[test]

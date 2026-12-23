@@ -15,7 +15,7 @@
 //! that may return nothing (`() => User | null`), and a method that returns
 //! `User | undefined` an optional method that returns a `User`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use oxc_allocator::{Allocator, TakeIn, Vec as ArenaVec};
 use oxc_ast::ast::{
@@ -28,13 +28,17 @@ use oxc_ast::ast::{
     TSTypeParameterInstantiation, TSTypePredicate, TSTypePredicateName, TSTypeQuery,
     TSTypeReference,
 };
-use oxc_ast::AstBuilder;
+use oxc_ast::{AstBuilder, AstKind};
 use oxc_ast_visit::{walk, walk_mut, Visit, VisitMut};
 use oxc_codegen::{Codegen, CodegenOptions, CommentOptions, Context, Gen};
 use oxc_parser::Parser;
-use oxc_semantic::{ScopeId, SemanticBuilder, SymbolFlags, SymbolId};
+use oxc_semantic::{ScopeId, Semantic, SemanticBuilder, SymbolFlags, SymbolId};
 use oxc_span::{ContentEq, GetSpan, SourceType, SPAN};
 use oxc_syntax::identifier::is_identifier_name;
+
+use crate::assignment::best_assignment;
+use crate::source::slice;
+use crate::typeof_values::value_of_type;
 
 /// The builtin types with a second spelling. A file that declares or
 /// imports one of these names means something else by it (see
@@ -54,6 +58,10 @@ pub(crate) struct Names<'s> {
     /// How the values that `typeof` asks about are spelled (see
     /// [`crate::typeof_values`]); others keep their name.
     pub(crate) values: Option<&'s HashMap<String, String>>,
+    /// Whether this is the type of a parameter that `typeof` asks about.
+    /// What is asked about in there keeps its name: spelling that as well
+    /// takes twice as long with every signature inside another.
+    pub(crate) is_asked_about: bool,
 }
 
 impl Names<'_> {
@@ -283,14 +291,41 @@ fn type_parameters(names: &[String]) -> String {
     }
 }
 
+/// The spelling of every parameter that `typeof` asks about inside the type
+/// that takes it, wherever it is mentioned: by the type it is declared with.
+fn spellings_of_parameters(
+    program: &Program,
+    semantic: &Semantic,
+    names: Names,
+) -> HashMap<u32, String> {
+    let scoping = semantic.scoping();
+    let mut spellings = HashMap::new();
+    for symbol in scoping.symbol_ids() {
+        let declaration = semantic.nodes().get_node(scoping.symbol_declaration(symbol)).kind();
+        let AstKind::FormalParameter(parameter) = declaration else {
+            continue;
+        };
+        for reference in scoping.get_resolved_references(symbol) {
+            let annotation = parameter.type_annotation.as_ref();
+            let text = annotation
+                .and_then(|annotation| {
+                    slice(program.source_text, annotation.type_annotation.span())
+                })
+                .unwrap_or("any");
+            let mention = semantic.nodes().get_node(reference.node_id()).kind().span();
+            spellings.insert(mention.start, value_of_type(&spell(text, names)));
+        }
+    }
+    spellings
+}
+
 /// The spelling of every type parameter of `program`, where it is declared
 /// and wherever it is mentioned.
 ///
 /// Those of a scope inside the type are counted on from the scopes around
 /// it, not from whatever comes first in the text: `{ a<T>(x: T): T; b<U>(x:
 /// U): U }` spells its two parameters alike, in either order of the members.
-fn spellings_of_type_parameters(program: &Program, names: Names) -> HashMap<u32, String> {
-    let semantic = SemanticBuilder::new().build(program).semantic;
+fn spellings_of_type_parameters(semantic: &Semantic, names: Names) -> HashMap<u32, String> {
     let scoping = semantic.scoping();
     let mut parameters: Vec<_> = scoping
         .symbol_ids()
@@ -388,13 +423,19 @@ fn drop_undefined_arm(ts_type: &mut TSType) -> bool {
 struct Canonicalizer<'a, 's> {
     ast: AstBuilder<'a>,
     names: Names<'s>,
-    /// Where a type parameter is declared or mentioned → how it is spelled.
+    /// Where a parameter, of the type or of a function in it, is declared or
+    /// mentioned → how it is spelled.
     spellings: HashMap<u32, String>,
 }
 
 impl<'a, 's> Canonicalizer<'a, 's> {
     fn new(arena: &'a Allocator, program: &Program, names: Names<'s>) -> Self {
-        let spellings = spellings_of_type_parameters(program, names);
+        let semantic = SemanticBuilder::new().build(program).semantic;
+        let mut spellings = spellings_of_type_parameters(&semantic, names);
+        if !names.is_asked_about {
+            let names = Names { is_asked_about: true, ..names };
+            spellings.extend(spellings_of_parameters(program, &semantic, names));
+        }
         Self { ast: AstBuilder::new(arena), names, spellings }
     }
 
@@ -560,11 +601,30 @@ impl<'a> VisitMut<'a> for Canonicalizer<'a, '_> {
                 }
             }
             TSType::TSTypeLiteral(literal) => self.dictionary(&mut literal.members),
+            // The rest of a tuple may have a label like any element.
+            TSType::TSNamedTupleMember(member) => {
+                Some(member.element_type.take_in(self.ast.allocator).into_ts_type())
+            }
             _ => None,
         };
         if let Some(replacement) = replacement {
             *ts_type = replacement;
         }
+    }
+
+    /// `[from: Date, to?: Date]` is `[Date, Date?]`: a label is
+    /// documentation.
+    fn visit_ts_tuple_element(&mut self, element: &mut TSTupleElement<'a>) {
+        if let TSTupleElement::TSNamedTupleMember(member) = element {
+            let is_optional = member.optional;
+            let labeled = member.element_type.take_in(self.ast.allocator);
+            *element = if is_optional {
+                self.ast.ts_tuple_element_optional_type(SPAN, labeled.into_ts_type())
+            } else {
+                labeled
+            };
+        }
+        walk_mut::walk_ts_tuple_element(self, element);
     }
 
     fn visit_ts_type_query(&mut self, query: &mut TSTypeQuery<'a>) {
@@ -888,11 +948,15 @@ impl<'t, 'a> Signature<'t, 'a> {
         )
     }
 
-    /// The constraints of the type parameters: they say what may be passed
-    /// as much as the parameters do.
-    fn constraints(&self) -> Vec<Option<&'t TSType<'a>>> {
+    /// The constraint and the default of each type parameter: they say what
+    /// may be passed, and what is meant when nothing is, as much as the
+    /// parameters do.
+    fn bounds(&self) -> Vec<Option<&'t TSType<'a>>> {
         let parameters: &[TSTypeParameter] = self.generics.map_or(&[], |generics| &generics.params);
-        parameters.iter().map(|parameter| parameter.constraint.as_ref()).collect()
+        let bounds = parameters
+            .iter()
+            .flat_map(|parameter| [parameter.constraint.as_ref(), parameter.default.as_ref()]);
+        bounds.collect()
     }
 }
 
@@ -906,15 +970,14 @@ fn signature_similarity(left: &Signature, right: &Signature) -> f64 {
             .into_iter()
             .zip(right.passed())
             .map(|(left, right)| annotation_similarity(left, right));
-        // A type parameter without a constraint on either side says
-        // nothing about what may be passed.
-        let constraints =
-            left.constraints().into_iter().zip(right.constraints()).filter_map(|pair| match pair {
-                (None, None) => None,
-                (Some(left), Some(right)) => Some(similarity(left, right)),
-                _ => Some(UNRELATED),
-            });
-        let all: Vec<f64> = types.chain(constraints).collect();
+        // A type parameter without a bound on either side says nothing
+        // about what may be passed.
+        let bounds = left.bounds().into_iter().zip(right.bounds()).filter_map(|pair| match pair {
+            (None, None) => None,
+            (Some(left), Some(right)) => Some(similarity(left, right)),
+            _ => Some(UNRELATED),
+        });
+        let all: Vec<f64> = types.chain(bounds).collect();
         if all.is_empty() {
             1.0
         } else {
@@ -973,10 +1036,6 @@ fn tuple_element_similarity(left: &TSTupleElement, right: &TSTupleElement) -> f6
         (E::TSOptionalType(a), E::TSOptionalType(b)) => {
             similarity(&a.type_annotation, &b.type_annotation)
         }
-        // The label of an element is documentation.
-        (E::TSNamedTupleMember(a), E::TSNamedTupleMember(b)) if a.optional == b.optional => {
-            tuple_element_similarity(&a.element_type, &b.element_type)
-        }
         _ => match (left.as_ts_type(), right.as_ts_type()) {
             (Some(left), Some(right)) => similarity(left, right),
             _ => UNRELATED,
@@ -985,32 +1044,38 @@ fn tuple_element_similarity(left: &TSTupleElement, right: &TSTupleElement) -> f6
 }
 
 /// Two object types, member by member: properties of one name by their
-/// types, anything else by being the same.
+/// types, anything else by being the same. Overloads are several members of
+/// one name, and each is matched with one.
 fn members_similarity(left: &[TSSignature], right: &[TSSignature]) -> f64 {
-    let matched: f64 = left
-        .iter()
-        .map(|member| match member {
-            TSSignature::TSPropertySignature(property) => right
-                .iter()
-                .find_map(|other| match other {
-                    TSSignature::TSPropertySignature(other)
-                        if property.key.content_eq(&other.key) =>
-                    {
-                        let types = annotation_similarity(
-                            property.type_annotation.as_deref(),
-                            other.type_annotation.as_deref(),
-                        );
-                        Some(if property.optional == other.optional { types } else { types * 0.5 })
-                    }
-                    _ => None,
-                })
-                .unwrap_or(0.0),
-            _ if right.iter().any(|other| member.content_eq(other)) => 1.0,
-            _ => 0.0,
-        })
-        .sum();
-    // Overloads of one name may all find the same counterpart.
-    (2.0 * matched / (left.len() + right.len()).max(1) as f64).min(1.0)
+    let alike = |left: &TSSignature, right: &TSSignature| match (left, right) {
+        (TSSignature::TSPropertySignature(a), TSSignature::TSPropertySignature(b)) => {
+            let types =
+                annotation_similarity(a.type_annotation.as_deref(), b.type_annotation.as_deref());
+            if a.optional == b.optional {
+                types
+            } else {
+                types * 0.5
+            }
+        }
+        _ => 1.0,
+    };
+    let mut named: BTreeMap<(bool, String), [Vec<&TSSignature>; 2]> = BTreeMap::new();
+    for (side, members) in [left, right].into_iter().enumerate() {
+        for member in members {
+            let name = match member {
+                TSSignature::TSPropertySignature(property) => {
+                    (property.computed, print(&property.key))
+                }
+                other => (false, print(other)),
+            };
+            named.entry(name).or_default()[side].push(member);
+        }
+    }
+    let matched = named.values().map(|[left, right]| -> f64 {
+        let pairs = best_assignment(left.len(), right.len(), |a, b| alike(left[a], right[b]));
+        pairs.into_iter().map(|(a, b)| alike(left[a], right[b])).sum()
+    });
+    2.0 * matched.sum::<f64>() / (left.len() + right.len()).max(1) as f64
 }
 
 /// A conditional type is what its branches give, under its condition:
@@ -1183,6 +1248,10 @@ mod tests {
         assert_eq!(spelled("PhoneNumber"), "PhoneNumber");
         // At any depth, also where the text used to be compared as it was.
         assert_same("[Array<A>, B | C]", "[A[], C | B]");
+        // The label of an element is documentation.
+        assert_same("Promise<[x: number, y: A]>", "Promise<[number, second: A]>");
+        assert_same("[x: number, y?: A, ...rest: B[]]", "[number, A?, ...B[]]");
+        assert_ne!(spelled("[x: number, y?: A]"), spelled("[x: number, y: A]"));
         assert_same("T extends A | B ? X : Y", "T extends B | A ? X : Y");
         assert_same("() => User | null", "() => null | User");
         assert_same("| 'a'\n  | 'b'", "'a' | 'b'");
@@ -1203,6 +1272,11 @@ mod tests {
         assert_same("(done: (error: Error) => void) => void", "(cb: (e: Error) => void) => void");
         assert_same("(value: unknown) => value is User", "(input: unknown) => input is User");
         assert_same("(a) => void", "(a: any) => void");
+        // `typeof` a parameter is the type it has, whatever it is called.
+        assert_same("(value: number) => typeof value", "(size: number) => typeof size");
+        assert_same("(a: A, b: A) => [typeof a, typeof b]", "(x: A, y: A) => [typeof y, typeof x]");
+        assert_apart("(value: number) => typeof value", "(size: number) => typeof value");
+        assert_apart("(value: number) => typeof value", "(value: Date) => typeof value");
         // One list of strings is not any number of strings.
         assert_apart("(...parts: string[]) => string", "(parts: string[]) => string");
         assert_ne!(spelled("(level?: Level) => void"), spelled("(level: Level) => void"));
@@ -1374,6 +1448,16 @@ mod tests {
         about("[A, B]", "[A, B, C]", 0.3);
         about("{ id: string; user: ShopUser }", "{ id: string; user: ShopOrder }", 0.6);
         about("{ id: string }", "{ id?: string }", 0.5);
+        about("{ [id]: string }", "{ id: string }", 0.0);
+        // Overloads share a name, and none takes the place of another.
+        about("{ f(x: A): B; f(x: C): B }", "{ f(x: A): B; g(x: C): B }", 0.5);
+        about("{ f(x: A): B; g(x: C): B }", "{ f(x: A): B; f(x: C): B }", 0.5);
+        about("{ f(x: A): B; f(x: C): D }", "{ f(x: C): D; f(x: A): B }", 1.0);
+        about("{ f(x: A): B; f(x: C): D }", "{ f(x: A): B }", 2.0 / 3.0);
+        about("{ f(x: A): B }", "{ f(x: A): B; f(x: C): D }", 2.0 / 3.0);
+        // What a type parameter is when nothing is passed for it.
+        about("<T = string>() => T", "<U = number>() => U", 0.72);
+        about("<T = string>() => T", "<U>() => U", 0.72);
         about("keyof ShopUser", "keyof ShopOrder", 0.2);
         about("ShopUser['id']", "ShopOrder['id']", 0.2);
         about("ShopUser['id']", "ShopUser['name']", 0.0);

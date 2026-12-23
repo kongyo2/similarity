@@ -347,24 +347,27 @@ impl Walk<'_> {
         computed: bool,
         site: DeclarationSite,
     ) {
-        self.signature_literals(
-            &path,
-            function.type_parameters.as_deref(),
-            &function.params,
-            function.return_type.as_deref(),
-            TypeLiteralContext::FunctionReturn,
-        );
-        // Abstract methods and overload signatures have no body — nothing to
-        // compare.
-        let Some(callable) = Callable::of_function(function) else {
-            return;
-        };
-        // The key's source text keeps string, number and computed keys
-        // spelled exactly during comparison, and private `#name` methods
-        // apart from each other.
-        let display_name =
-            member_key_text(key, computed, self.source_text).unwrap_or_else(|| path.clone());
-        self.record(&DeclarationSite { name: path, display_name, ..site }, &callable);
+        let ignored = self.directives.above(site.reported.start);
+        self.ignoring(ignored, |this| {
+            this.signature_literals(
+                &path,
+                function.type_parameters.as_deref(),
+                &function.params,
+                function.return_type.as_deref(),
+                TypeLiteralContext::FunctionReturn,
+            );
+            // Abstract methods and overload signatures have no body —
+            // nothing to compare.
+            let Some(callable) = Callable::of_function(function) else {
+                return;
+            };
+            // The key's source text keeps string, number and computed keys
+            // spelled exactly during comparison, and private `#name` methods
+            // apart from each other.
+            let display_name =
+                member_key_text(key, computed, this.source_text).unwrap_or_else(|| path.clone());
+            this.record(&DeclarationSite { name: path, display_name, ..site }, &callable);
+        });
     }
 
     /// A class reported as `path`, or one nobody named: the class itself,
@@ -932,6 +935,27 @@ export class Path {
             .map(|c| c.name.as_str())
             .collect();
         assert_eq!(kept, ["A"]);
+    }
+
+    #[test]
+    fn an_ignored_function_has_no_signature_to_compare() {
+        let kept = |source: &str| -> Vec<String> {
+            let literals = declared(source).type_literals.into_iter();
+            literals.filter(|found| !found.has_ignore_directive).map(|found| found.name).collect()
+        };
+        let take = "(from: { id: string }): { ok: boolean }";
+        for source in [
+            format!("class A {{\n // similarity-ignore\n take{take} {{ return x; }} }}"),
+            format!("abstract class A {{\n // similarity-ignore\n abstract take{take}; }}"),
+            format!("class A {{\n // similarity-ignore\n take = {take} => x; }}"),
+            format!("const a = {{\n // similarity-ignore\n take{take} {{ return x; }} }};"),
+            format!("const a = {{\n // similarity-ignore\n take: {take} => x }};"),
+            format!("// similarity-ignore\n function take{take} {{ return x; }}"),
+            format!("// similarity-ignore\n export const take = {take} => x;"),
+        ] {
+            assert!(kept(&source).is_empty(), "{source}: {:?}", kept(&source));
+            assert_eq!(kept(&source.replace("similarity-ignore", "")).len(), 2, "{source}");
+        }
     }
 
     #[test]

@@ -7,6 +7,7 @@
 //! by its name only when the file does not say what that is — for an
 //! import.
 
+use std::cell::{Cell, RefCell};
 use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -36,6 +37,8 @@ struct Query {
     /// Where the query names the value.
     offset: u32,
     name: String,
+    /// Where the value is declared.
+    declared: u32,
     /// The value, spelled as an identifier: equal for equal values.
     value: String,
 }
@@ -66,39 +69,101 @@ impl TypeofValues {
         queries.mentions.clear();
         queries.visit_program(program);
 
-        let file = File { semantic: &semantic, source_text, file_path };
-        let mut values: HashMap<SymbolId, Option<String>> = HashMap::new();
+        let file = File::new(&semantic, source_text, file_path);
         let queries = queries
             .mentions
             .into_iter()
             .filter_map(|(span, name, reference)| {
                 let symbol = semantic.scoping().get_reference(reference?).symbol_id()?;
-                let value = values.entry(symbol).or_insert_with(|| file.value_of(symbol));
-                Some(Query { offset: span.start, name, value: value.clone()? })
+                let declared = semantic.scoping().symbol_span(symbol).start;
+                Some(Query { offset: span.start, name, declared, value: file.value_of(symbol)? })
             })
             .collect();
         Self { queries }
     }
 
-    /// The values asked about inside `span`, by name.
+    /// The values asked about inside `span`, by name: those from around it.
+    /// A parameter of a signature may have the name of one of them, and is
+    /// known where the signature is spelled (see [`crate::type_syntax`]).
     pub(crate) fn within(&self, span: Span) -> HashMap<String, String> {
+        let is_within = |offset: u32| (span.start..span.end).contains(&offset);
         self.queries
             .iter()
-            .filter(|query| (span.start..span.end).contains(&query.offset))
+            .filter(|query| is_within(query.offset) && !is_within(query.declared))
             .map(|query| (query.name.clone(), query.value.clone()))
             .collect()
     }
 }
 
+/// How `typeof` a value is spelled that is declared with the type spelled
+/// `spelling`.
+pub(crate) fn value_of_type(spelling: &str) -> String {
+    spelled(("type", spelling))
+}
+
+/// How many constants a value may be made of one through the other. Past
+/// that they go by their names: a generated file has any number of them.
+const DEEPEST_VALUE: usize = 100;
+
 struct File<'s, 'a> {
     semantic: &'s Semantic<'a>,
     source_text: &'s str,
     file_path: &'s str,
+    /// Every mention of something the file declares, in order.
+    mentions: Vec<Mention>,
+    /// What was asked before.
+    values: RefCell<HashMap<SymbolId, Option<String>>>,
+    /// How many constants made of each other are being looked into.
+    depth: Cell<usize>,
 }
 
-impl File<'_, '_> {
+struct Mention {
+    span: Span,
+    symbol: SymbolId,
+    /// `{ tag }`: a property and what it holds in one.
+    is_shorthand: bool,
+}
+
+impl<'s, 'a> File<'s, 'a> {
+    fn new(semantic: &'s Semantic<'a>, source_text: &'s str, file_path: &'s str) -> Self {
+        let (scoping, nodes) = (semantic.scoping(), semantic.nodes());
+        let mut mentions: Vec<Mention> = scoping
+            .symbol_ids()
+            .flat_map(|symbol| {
+                scoping.get_resolved_references(symbol).map(move |reference| {
+                    let node = reference.node_id();
+                    let is_shorthand = matches!(
+                        nodes.parent_kind(node),
+                        AstKind::ObjectProperty(property) if property.shorthand
+                    );
+                    Mention { span: nodes.get_node(node).kind().span(), symbol, is_shorthand }
+                })
+            })
+            .collect();
+        mentions.sort_by_key(|mention| mention.span.start);
+        let (values, depth) = (RefCell::default(), Cell::default());
+        Self { semantic, source_text, file_path, mentions, values, depth }
+    }
+
     /// What the file says `symbol` is; `None` when it does not.
     fn value_of(&self, symbol: SymbolId) -> Option<String> {
+        if let Some(known) = self.values.borrow().get(&symbol) {
+            return known.clone();
+        }
+        let depth = self.depth.get();
+        if depth == DEEPEST_VALUE {
+            return None;
+        }
+        // What is made of itself goes by its name in there.
+        self.values.borrow_mut().insert(symbol, None);
+        self.depth.set(depth + 1);
+        let value = self.described(symbol);
+        self.depth.set(depth);
+        self.values.borrow_mut().insert(symbol, value.clone());
+        value
+    }
+
+    fn described(&self, symbol: SymbolId) -> Option<String> {
         let scoping = self.semantic.scoping();
         let declaration = scoping.symbol_declaration(symbol);
         match self.semantic.nodes().get_node(declaration).kind() {
@@ -138,20 +203,68 @@ impl File<'_, '_> {
     /// A value declared with its type: that is what `typeof` gives.
     fn annotated(&self, annotation: &TSTypeAnnotation) -> String {
         let text = slice(self.source_text, annotation.type_annotation.span()).unwrap_or_default();
-        spelled(("type", crate::type_syntax::spell(text, crate::type_syntax::Names::default())))
+        value_of_type(&crate::type_syntax::spell(text, crate::type_syntax::Names::default()))
     }
 
     /// A value as it is computed: what the expression at `span` is as code,
     /// whatever its variables are called.
     fn computed(&self, span: Span, picked: &str) -> String {
-        let text = slice(self.source_text, span).unwrap_or_default();
-        let name = unused_synthetic_name(METHOD_FRAGMENT_NAME, text);
+        let text = self.code(span);
+        let name = unused_synthetic_name(METHOD_FRAGMENT_NAME, &text);
         let fragment = format!("function {name}() {{ return ({text}\n); }}");
         match parse_and_convert_to_tree_canonical(self.file_path, &fragment) {
             Ok(tree) => spelled(("value", picked, tree.structural_hash())),
             // No expression: the members of an enum.
             Err(_) => spelled(("text", picked, text.split_whitespace().collect::<Vec<_>>())),
         }
+    }
+
+    /// The code at `span`, with the constants it takes from elsewhere in the
+    /// file spelled by what they are: `z.object(fields)` is as many schemas
+    /// as there are `fields`.
+    fn code(&self, span: Span) -> String {
+        let text = |start, end| slice(self.source_text, Span::new(start, end)).unwrap_or_default();
+        let mut code = String::new();
+        let mut written = span.start;
+        let first = self.mentions.partition_point(|mention| mention.span.start < span.start);
+        let mentions = self.mentions[first..].iter();
+        for mention in mentions.take_while(|mention| mention.span.end <= span.end) {
+            let Some(value) = self.constant_outside(mention.symbol, span) else {
+                continue;
+            };
+            code.push_str(text(written, mention.span.start));
+            if mention.is_shorthand {
+                code.push_str(text(mention.span.start, mention.span.end));
+                code.push_str(": ");
+            }
+            code.push_str(&value);
+            written = mention.span.end;
+        }
+        code.push_str(text(written, span.end));
+        code
+    }
+
+    /// What `symbol` is when it is a constant declared outside of `span`. A
+    /// function or a class goes by its name: what it is called for is in
+    /// there.
+    fn constant_outside(&self, symbol: SymbolId, span: Span) -> Option<String> {
+        let scoping = self.semantic.scoping();
+        let declaration = scoping.symbol_declaration(symbol);
+        let is_constant = match self.semantic.nodes().get_node(declaration).kind() {
+            AstKind::VariableDeclarator(declarator) => match &declarator.init {
+                Some(value) => !matches!(
+                    value.get_inner_expression(),
+                    Expression::ArrowFunctionExpression(_)
+                        | Expression::FunctionExpression(_)
+                        | Expression::ClassExpression(_)
+                ),
+                None => declarator.type_annotation.is_some(),
+            },
+            AstKind::TSEnumDeclaration(_) => true,
+            _ => false,
+        };
+        let is_outside = !span.contains_inclusive(scoping.symbol_span(symbol));
+        (is_outside && is_constant).then(|| self.value_of(symbol))?
     }
 
     /// A value that is only there while a function runs — a parameter, a
@@ -251,6 +364,66 @@ mod tests {
             // The same file twice is the same type twice.
             assert!(is_same(left, left), "{left}");
         }
+    }
+
+    #[test]
+    fn a_value_is_made_of_the_constants_it_takes() {
+        let file = |declared: &str, made: &str| {
+            format!("{declared} {made} type A = z.infer<typeof schema>;")
+        };
+        for made in [
+            "const schema = { tag } as const;",
+            "const schema = z.object({ kind: z.literal(tag) });",
+            "const base = z.object({ tag }); const schema = base.extend({ id: z.string() });",
+        ] {
+            let of = |value: &str| file(&format!("const tag = {value};"), made);
+            assert!(!is_same(&of("'user'"), &of("'order'")), "{made}");
+            assert!(is_same(&of("'user'"), &of("'user'")), "{made}");
+        }
+        let of = |members: &str| {
+            file(&format!("enum Kind {{ {members} }}"), "const schema = z.nativeEnum(Kind);")
+        };
+        assert!(!is_same(&of("User, Order"), &of("Low, High")));
+        assert!(is_same(&of("User, Order"), &of("User, Order")));
+        // Whatever the constants are called.
+        assert!(is_same(
+            &file("const fields = { id: z.string() };", "const schema = z.object(fields);"),
+            &file("const shape = { id: z.string() };", "const schema = z.object(shape);"),
+        ));
+        // A key is no mention, and what a function does is its own affair.
+        assert!(!is_same(
+            &file("const tag = 1;", "const schema = { tag };"),
+            &file("const tag = 1;", "const schema = { label: tag };"),
+        ));
+        assert!(is_same(
+            &file("const id = () => z.string();", "const schema = z.object({ id: id() });"),
+            &file("const id = () => z.string().min(1);", "const schema = z.object({ id: id() });"),
+        ));
+        // Any number of constants, one made of the other.
+        let chain = |first: &str| {
+            let links: Vec<String> =
+                (1..20_000).map(|at| format!("const c{at} = f(c{});", at - 1)).collect();
+            file(&format!("const c0 = {first}; {}", links.join(" ")), "const schema = f(c19999);")
+        };
+        assert!(is_same(&chain("1"), &chain("1")));
+        // Constants that are made of each other.
+        let cyclic = "const node = { get next() { return schema; } };";
+        let made = "const schema = { get last() { return node; } };";
+        assert!(is_same(&file(cyclic, made), &file(cyclic, made)));
+    }
+
+    #[test]
+    fn a_parameter_is_not_the_constant_of_its_name() {
+        let members = |parameter: &str, returned: &str| {
+            let code = format!(
+                "const value = 'outer';
+                 interface Contract {{ field: typeof value; take({parameter}: number): typeof {returned} }}"
+            );
+            let contract = extract_types_from_code(&code, "test.ts").unwrap().remove(0);
+            contract.properties.into_iter().map(|p| p.type_annotation).collect::<Vec<_>>()
+        };
+        assert_eq!(members("value", "value"), members("size", "size"));
+        assert_ne!(members("value", "value"), members("size", "value"));
     }
 
     #[test]
