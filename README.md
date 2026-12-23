@@ -215,7 +215,7 @@ like any other, so two components pair when their markup does.
 | Members | the same members in any order; members under other names when their types line up |
 | Type spellings | `Array<T>` ⇔ `T[]`; `ReadonlyArray<T>` ⇔ `readonly T[]`; `x?: T` ⇔ `x: T \| undefined`; `run(x: T): R` ⇔ `run: (x: T) => R`; a union or an intersection in any order; `[from: Date]` ⇔ `[Date]`; `'a'` ⇔ `"a"` |
 | Type parameters | under other names, also those of a method, a mapped type or an `infer` |
-| Types of values | `typeof userSchema` ⇔ `typeof accountSchema` when both constants hold the same value, as in the `z.infer<typeof …>` of a copied schema |
+| Types of values | `typeof userSchema` ⇔ `typeof accountSchema` when both constants hold the same value, written with the same types, as in the `z.infer<typeof …>` of a copied schema |
 | Aliases of a shape | `type F = (a: A) => R` ⇔ `interface F { (a: A): R }`; `Record<string, V>` ⇔ `{ [key: string]: V }`; `Base & { … }` ⇔ an interface that extends `Base` |
 
 ### Classes

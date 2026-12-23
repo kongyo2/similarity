@@ -9,21 +9,25 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::hash_map::DefaultHasher;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
 use oxc_ast::ast::{
-    BindingPattern, Expression, Program, TSType, TSTypeAnnotation, TSTypeOperatorOperator,
-    TSTypeQuery,
+    ArrowFunctionExpression, BindingIdentifier, BindingPattern, Class, Expression, FormalParameter,
+    Function, IdentifierName, IdentifierReference, PrivateIdentifier, Program, PropertyDefinition,
+    TSNonNullExpression, TSSatisfiesExpression, TSType, TSTypeAnnotation, TSTypeAssertion,
+    TSTypeOperatorOperator, TSTypeParameterDeclaration, TSTypeQuery, VariableDeclarator,
 };
 use oxc_ast::AstKind;
 use oxc_ast_visit::{walk, Visit};
-use oxc_semantic::{Scoping, Semantic, SemanticBuilder, SymbolId};
+use oxc_semantic::{ScopeFlags, Semantic, SemanticBuilder, SymbolId};
 use oxc_span::{GetSpan, Span};
 
+use crate::function_extractor::member_name;
 use crate::function_fragment::{unused_synthetic_name, METHOD_FRAGMENT_NAME};
 use crate::parser::parse_and_convert_to_tree_canonical;
 use crate::source::slice;
+use crate::type_syntax::{spell, Names};
 
 /// The `typeof` queries of one source file that ask about a value the file
 /// declares.
@@ -69,7 +73,8 @@ impl TypeofValues {
         queries.mentions.clear();
         queries.visit_program(program);
 
-        let file = File::new(&semantic, source_text, file_path);
+        let asked = queries.mentions.iter().map(|(span, ..)| span.start).collect();
+        let file = File::new(&semantic, source_text, file_path, &asked);
         let queries = queries
             .mentions
             .into_iter()
@@ -122,10 +127,18 @@ struct Mention {
     symbol: SymbolId,
     /// `{ tag }`: a property and what it holds in one.
     is_shorthand: bool,
+    /// `typeof tag`, in a type.
+    is_query: bool,
 }
 
 impl<'s, 'a> File<'s, 'a> {
-    fn new(semantic: &'s Semantic<'a>, source_text: &'s str, file_path: &'s str) -> Self {
+    /// `asked` is where the `typeof` queries of the file name a value.
+    fn new(
+        semantic: &'s Semantic<'a>,
+        source_text: &'s str,
+        file_path: &'s str,
+        asked: &HashSet<u32>,
+    ) -> Self {
         let (scoping, nodes) = (semantic.scoping(), semantic.nodes());
         let mut mentions: Vec<Mention> = scoping
             .symbol_ids()
@@ -136,7 +149,8 @@ impl<'s, 'a> File<'s, 'a> {
                         nodes.parent_kind(node),
                         AstKind::ObjectProperty(property) if property.shorthand
                     );
-                    Mention { span: nodes.get_node(node).kind().span(), symbol, is_shorthand }
+                    let span = nodes.get_node(node).kind().span();
+                    Mention { span, symbol, is_shorthand, is_query: asked.contains(&span.start) }
                 })
             })
             .collect();
@@ -164,72 +178,153 @@ impl<'s, 'a> File<'s, 'a> {
     }
 
     fn described(&self, symbol: SymbolId) -> Option<String> {
-        let scoping = self.semantic.scoping();
-        let declaration = scoping.symbol_declaration(symbol);
-        match self.semantic.nodes().get_node(declaration).kind() {
-            AstKind::VariableDeclarator(declarator) => {
-                let is_whole = matches!(declarator.id, BindingPattern::BindingIdentifier(_));
-                match (&declarator.type_annotation, &declarator.init) {
-                    // No symbol is another one, however they are declared.
-                    (Some(annotation), _) if is_unique_symbol(&annotation.type_annotation) => None,
-                    (None, Some(value)) if creates_symbol(value) => None,
-                    (Some(annotation), _) if is_whole => Some(self.annotated(annotation)),
-                    // A value picked out of another one: `const { schema } =
-                    // create()`.
-                    (_, Some(value)) => {
-                        let picked = if is_whole { "" } else { scoping.symbol_name(symbol) };
-                        Some(self.computed(value.span(), picked))
-                    }
-                    _ => self.local(scoping, symbol),
+        let (scoping, nodes) = (self.semantic.scoping(), self.semantic.nodes());
+        // One declaration, but for overloads, an enum in parts, and a class
+        // or a function with an interface or a namespace of its name.
+        let once = (scoping.symbol_span(symbol), scoping.symbol_declaration(symbol));
+        let again = scoping.symbol_redeclarations(symbol);
+        let declarations: Vec<(Span, AstKind)> = again
+            .iter()
+            .map(|declared| (declared.span, declared.declaration))
+            .chain(again.is_empty().then_some(once))
+            .map(|(name, node)| (name, nodes.get_node(node).kind()))
+            .collect();
+        let has_instances =
+            declarations.iter().any(|(_, declared)| matches!(declared, AstKind::Class(_)));
+        let mut parts: Vec<String> = Vec::new();
+        for (name, declared) in declarations {
+            let part = match declared {
+                AstKind::VariableDeclarator(declarator) => {
+                    self.variable(symbol, name, declarator)?
                 }
-            }
-            AstKind::Function(function) => Some(self.computed(function.span, "")),
-            AstKind::Class(class) => Some(self.computed(class.span, "")),
-            AstKind::TSEnumDeclaration(declaration) => {
-                Some(self.computed(declaration.body.span, "enum"))
-            }
-            AstKind::FormalParameter(parameter) => {
-                match (&parameter.type_annotation, &parameter.pattern) {
-                    (Some(annotation), BindingPattern::BindingIdentifier(_)) => {
-                        Some(self.annotated(annotation))
-                    }
-                    _ => self.local(scoping, symbol),
+                AstKind::FormalParameter(parameter) => self.parameter(symbol, name, parameter)?,
+                AstKind::Function(function) => self.function(function),
+                AstKind::Class(class) => {
+                    let types = self.types_in(class.span, |types| types.visit_class(class));
+                    self.computed(class.span, "", &types)
                 }
-            }
-            _ => self.local(scoping, symbol),
+                AstKind::TSEnumDeclaration(declaration) => {
+                    self.computed(declaration.body.span, "enum", &[])
+                }
+                AstKind::TSInterfaceDeclaration(interface) if has_instances => {
+                    let body = interface.body.span;
+                    value_of_type(&spell(&self.code(body, body), Names::default()))
+                }
+                AstKind::TSModuleDeclaration(module) if !parts.is_empty() => {
+                    let code = self.code(module.span, module.span);
+                    spelled(("text", code.split_whitespace().collect::<Vec<_>>()))
+                }
+                // A type of the same name is no part of the value.
+                _ => continue,
+            };
+            parts.push(part);
+        }
+        match parts.as_slice() {
+            [] => self.local(symbol),
+            [value] => Some(value.clone()),
+            _ => Some(spelled(parts)),
         }
     }
 
-    /// A value declared with its type: that is what `typeof` gives.
-    fn annotated(&self, annotation: &TSTypeAnnotation) -> String {
-        let text = slice(self.source_text, annotation.type_annotation.span()).unwrap_or_default();
-        value_of_type(&crate::type_syntax::spell(text, crate::type_syntax::Names::default()))
+    /// A variable, called `name` where `declarator` declares it. It may be
+    /// picked out of the value that is there: `const { schema } = create()`.
+    fn variable(
+        &self,
+        symbol: SymbolId,
+        name: Span,
+        declarator: &VariableDeclarator,
+    ) -> Option<String> {
+        let picked = path_to(name, &declarator.id, self.source_text)?;
+        match (&declarator.type_annotation, &declarator.init) {
+            // No symbol is another one, however they are declared.
+            (Some(annotation), _) if is_unique_symbol(&annotation.type_annotation) => None,
+            (None, Some(value)) if creates_symbol(value) => None,
+            (Some(annotation), _) => Some(self.annotated(annotation, false, &picked)),
+            (None, Some(value)) => {
+                let types = self.types_in(value.span(), |types| types.visit_expression(value));
+                Some(self.computed(value.span(), &picked, &types))
+            }
+            (None, None) => self.local(symbol),
+        }
+    }
+
+    fn parameter(
+        &self,
+        symbol: SymbolId,
+        name: Span,
+        parameter: &FormalParameter,
+    ) -> Option<String> {
+        let Some(annotation) = &parameter.type_annotation else {
+            return self.local(symbol);
+        };
+        let picked = path_to(name, &parameter.pattern, self.source_text)?;
+        Some(self.annotated(annotation, parameter.optional, &picked))
+    }
+
+    fn function(&self, function: &Function) -> String {
+        let types = self.types_in(function.span, |types| {
+            types.visit_function(function, ScopeFlags::Function);
+        });
+        match function.body {
+            Some(_) => self.computed(function.span, "", &types),
+            // An overload, or one that is only declared.
+            None => spelled(("signature", types)),
+        }
+    }
+
+    /// A value declared with its type: that is what `typeof` gives, or what
+    /// is `picked` from it.
+    fn annotated(&self, annotation: &TSTypeAnnotation, is_optional: bool, picked: &str) -> String {
+        let span = annotation.type_annotation.span();
+        let text = self.code(span, span);
+        let spelling = if is_optional {
+            spell(&format!("({text}) | undefined"), Names::default())
+        } else {
+            spell(&text, Names::default())
+        };
+        if picked.is_empty() {
+            value_of_type(&spelling)
+        } else {
+            spelled(("picked", picked, spelling))
+        }
+    }
+
+    /// The types written in what `visit` visits, which is at `value`.
+    fn types_in(&self, value: Span, visit: impl FnOnce(&mut WrittenTypes)) -> Vec<WrittenType> {
+        let (generics, found) = (Vec::new(), Vec::new());
+        let mut types = WrittenTypes { file: self, value, generics, names: 0, found };
+        visit(&mut types);
+        types.found
     }
 
     /// A value as it is computed: what the expression at `span` is as code,
-    /// whatever its variables are called.
-    fn computed(&self, span: Span, picked: &str) -> String {
-        let text = self.code(span);
+    /// whatever its variables are called, and the types it is written with.
+    fn computed(&self, span: Span, picked: &str, types: &[WrittenType]) -> String {
+        let text = self.code(span, span);
         let name = unused_synthetic_name(METHOD_FRAGMENT_NAME, &text);
         let fragment = format!("function {name}() {{ return ({text}\n); }}");
         match parse_and_convert_to_tree_canonical(self.file_path, &fragment) {
-            Ok(tree) => spelled(("value", picked, tree.structural_hash())),
+            Ok(tree) => spelled(("value", picked, tree.structural_hash(), types)),
             // No expression: the members of an enum.
             Err(_) => spelled(("text", picked, text.split_whitespace().collect::<Vec<_>>())),
         }
     }
 
-    /// The code at `span`, with the constants it takes from elsewhere in the
-    /// file spelled by what they are: `z.object(fields)` is as many schemas
-    /// as there are `fields`.
-    fn code(&self, span: Span) -> String {
+    /// The code at `span` in the value at `around`, with the constants that
+    /// takes from elsewhere in the file spelled by what they are, and what
+    /// it asks about with `typeof`: `z.object(fields)` is as many schemas as
+    /// there are `fields`.
+    fn code(&self, span: Span, around: Span) -> String {
         let text = |start, end| slice(self.source_text, Span::new(start, end)).unwrap_or_default();
         let mut code = String::new();
         let mut written = span.start;
         let first = self.mentions.partition_point(|mention| mention.span.start < span.start);
         let mentions = self.mentions[first..].iter();
         for mention in mentions.take_while(|mention| mention.span.end <= span.end) {
-            let Some(value) = self.constant_outside(mention.symbol, span) else {
+            let declared = self.semantic.scoping().symbol_span(mention.symbol);
+            let is_outside = !around.contains_inclusive(declared);
+            let is_spelled = is_outside && (mention.is_query || self.is_constant(mention.symbol));
+            let Some(value) = is_spelled.then(|| self.value_of(mention.symbol)).flatten() else {
                 continue;
             };
             code.push_str(text(written, mention.span.start));
@@ -244,13 +339,11 @@ impl<'s, 'a> File<'s, 'a> {
         code
     }
 
-    /// What `symbol` is when it is a constant declared outside of `span`. A
-    /// function or a class goes by its name: what it is called for is in
-    /// there.
-    fn constant_outside(&self, symbol: SymbolId, span: Span) -> Option<String> {
-        let scoping = self.semantic.scoping();
-        let declaration = scoping.symbol_declaration(symbol);
-        let is_constant = match self.semantic.nodes().get_node(declaration).kind() {
+    /// Whether `symbol` is a constant. A function or a class goes by its name
+    /// where it is used: what it is called for is in there.
+    fn is_constant(&self, symbol: SymbolId) -> bool {
+        let declaration = self.semantic.scoping().symbol_declaration(symbol);
+        match self.semantic.nodes().get_node(declaration).kind() {
             AstKind::VariableDeclarator(declarator) => match &declarator.init {
                 Some(value) => !matches!(
                     value.get_inner_expression(),
@@ -262,19 +355,220 @@ impl<'s, 'a> File<'s, 'a> {
             },
             AstKind::TSEnumDeclaration(_) => true,
             _ => false,
-        };
-        let is_outside = !span.contains_inclusive(scoping.symbol_span(symbol));
-        (is_outside && is_constant).then(|| self.value_of(symbol))?
+        }
     }
 
-    /// A value that is only there while a function runs — a parameter, a
-    /// loop variable — and that nothing describes is like no other one.
+    /// A value that nothing describes. One that is only there while a
+    /// function runs — a parameter, a loop variable — is like no other one.
     /// What is declared for the whole file keeps its name.
-    fn local(&self, scoping: &Scoping, symbol: SymbolId) -> Option<String> {
+    fn local(&self, symbol: SymbolId) -> Option<String> {
+        let scoping = self.semantic.scoping();
         let is_local = scoping
             .scope_ancestors(scoping.symbol_scope_id(symbol))
             .any(|scope| scoping.scope_flags(scope).is_function());
         is_local.then(|| spelled(("local", self.file_path, scoping.symbol_span(symbol).start)))
+    }
+}
+
+/// A type in a value: how many names are written before it, what it is said
+/// of there, and its spelling.
+type WrittenType = (usize, &'static str, String);
+
+/// Collects the types a value is written with. Its code says nothing of
+/// them, and `typeof` asks for little else: `createContext<User>(null)`,
+/// `load() as Config`.
+struct WrittenTypes<'f, 's, 'a> {
+    file: &'f File<'s, 'a>,
+    /// Where the value is.
+    value: Span,
+    /// The type parameters around, which the value declares itself.
+    generics: Vec<String>,
+    /// How many names there have been.
+    names: usize,
+    found: Vec<WrittenType>,
+}
+
+impl WrittenTypes<'_, '_, '_> {
+    fn add(&mut self, said_of: &'static str, span: Span) {
+        let text = self.file.code(span, self.value);
+        let names = Names { declared: &self.generics, ..Names::default() };
+        self.found.push((self.names, said_of, spell(&text, names)));
+    }
+
+    /// Something that a type says without being written as one.
+    fn mark(&mut self, mark: &'static str) {
+        self.found.push((self.names, mark, String::new()));
+    }
+
+    /// The type parameters that `inside` declares end with it.
+    fn scoped(&mut self, inside: impl FnOnce(&mut Self)) {
+        let around = self.generics.clone();
+        inside(self);
+        self.generics = around;
+    }
+}
+
+impl<'a> Visit<'a> for WrittenTypes<'_, '_, '_> {
+    fn visit_ts_type(&mut self, ts_type: &TSType<'a>) {
+        self.add("", ts_type.span());
+    }
+
+    fn visit_identifier_name(&mut self, _: &IdentifierName<'a>) {
+        self.names += 1;
+    }
+
+    fn visit_identifier_reference(&mut self, _: &IdentifierReference<'a>) {
+        self.names += 1;
+    }
+
+    fn visit_binding_identifier(&mut self, _: &BindingIdentifier<'a>) {
+        self.names += 1;
+    }
+
+    fn visit_private_identifier(&mut self, _: &PrivateIdentifier<'a>) {
+        self.names += 1;
+    }
+
+    // What a function or a class is called is no part of what it is.
+    fn visit_function(&mut self, function: &Function<'a>, _: ScopeFlags) {
+        self.scoped(|types| {
+            if let Some(generics) = &function.type_parameters {
+                types.visit_ts_type_parameter_declaration(generics);
+            }
+            if let Some(this) = &function.this_param {
+                types.visit_ts_this_parameter(this);
+            }
+            types.visit_formal_parameters(&function.params);
+            if let Some(returned) = &function.return_type {
+                types.add("returned", returned.type_annotation.span());
+            }
+            if let Some(body) = &function.body {
+                types.visit_function_body(body);
+            }
+        });
+    }
+
+    fn visit_arrow_function_expression(&mut self, arrow: &ArrowFunctionExpression<'a>) {
+        self.scoped(|types| {
+            if let Some(generics) = &arrow.type_parameters {
+                types.visit_ts_type_parameter_declaration(generics);
+            }
+            types.visit_formal_parameters(&arrow.params);
+            if let Some(returned) = &arrow.return_type {
+                types.add("returned", returned.type_annotation.span());
+            }
+            types.visit_function_body(&arrow.body);
+        });
+    }
+
+    // (What a class implements is checked, and changes nothing.)
+    fn visit_class(&mut self, class: &Class<'a>) {
+        self.scoped(|types| {
+            if let Some(generics) = &class.type_parameters {
+                types.visit_ts_type_parameter_declaration(generics);
+            }
+            if let Some(base) = &class.super_class {
+                types.visit_expression(base);
+            }
+            if let Some(arguments) = &class.super_type_arguments {
+                types.visit_ts_type_parameter_instantiation(arguments);
+            }
+            types.visit_class_body(&class.body);
+        });
+    }
+
+    fn visit_ts_type_parameter_declaration(&mut self, declared: &TSTypeParameterDeclaration<'a>) {
+        for generic in &declared.params {
+            let name = generic.name.to_string();
+            // Around another one of its name it cannot be meant any more.
+            let hidden = self.generics.iter().position(|around| *around == name);
+            if let Some(hidden) = hidden {
+                self.generics[hidden] = format!("_{hidden}");
+            }
+            self.generics.push(name);
+        }
+        for generic in &declared.params {
+            self.mark("generic");
+            if let Some(constraint) = &generic.constraint {
+                self.add("extended", constraint.span());
+            }
+            if let Some(default) = &generic.default {
+                self.add("default", default.span());
+            }
+        }
+    }
+
+    fn visit_formal_parameter(&mut self, parameter: &FormalParameter<'a>) {
+        if parameter.optional {
+            self.mark("optional");
+        }
+        walk::walk_formal_parameter(self, parameter);
+    }
+
+    fn visit_property_definition(&mut self, property: &PropertyDefinition<'a>) {
+        if property.optional {
+            self.mark("optional");
+        }
+        if property.readonly {
+            self.mark("readonly");
+        }
+        walk::walk_property_definition(self, property);
+    }
+
+    fn visit_ts_non_null_expression(&mut self, value: &TSNonNullExpression<'a>) {
+        walk::walk_ts_non_null_expression(self, value);
+        self.mark("non-null");
+    }
+
+    // `<Config>load()` is `load() as Config`.
+    fn visit_ts_type_assertion(&mut self, value: &TSTypeAssertion<'a>) {
+        self.visit_expression(&value.expression);
+        self.visit_ts_type(&value.type_annotation);
+    }
+
+    // It is checked, and stays what it is.
+    fn visit_ts_satisfies_expression(&mut self, value: &TSSatisfiesExpression<'a>) {
+        self.visit_expression(&value.expression);
+    }
+}
+
+/// The keys that lead to the name at `name` in a pattern: `.schema`, `[0]`.
+fn path_to(name: Span, pattern: &BindingPattern, source_text: &str) -> Option<String> {
+    let through = |step: String, inner: &BindingPattern| {
+        path_to(name, inner, source_text).map(|path| step + &path)
+    };
+    match pattern {
+        BindingPattern::BindingIdentifier(identifier) => {
+            (identifier.span == name).then(String::new)
+        }
+        BindingPattern::AssignmentPattern(with_default) => {
+            path_to(name, &with_default.left, source_text)
+        }
+        BindingPattern::ObjectPattern(object) => {
+            let keys: Vec<String> = object
+                .properties
+                .iter()
+                .map(|property| member_name(&property.key, property.computed, source_text))
+                .collect();
+            let mut properties = object.properties.iter().zip(&keys);
+            properties
+                .find_map(|(property, key)| through(format!(".{key}"), &property.value))
+                .or_else(|| {
+                    // The rest is what no key takes.
+                    let mut taken = keys.clone();
+                    taken.sort_unstable();
+                    through(format!("...{taken:?}"), &object.rest.as_ref()?.argument)
+                })
+        }
+        BindingPattern::ArrayPattern(array) => {
+            let mut elements = array.elements.iter().enumerate();
+            elements
+                .find_map(|(position, element)| through(format!("[{position}]"), element.as_ref()?))
+                .or_else(|| {
+                    let taken = array.elements.len();
+                    through(format!("[{taken}...]"), &array.rest.as_ref()?.argument)
+                })
+        }
     }
 }
 
@@ -410,6 +704,176 @@ mod tests {
         let cyclic = "const node = { get next() { return schema; } };";
         let made = "const schema = { get last() { return node; } };";
         assert!(is_same(&file(cyclic, made), &file(cyclic, made)));
+    }
+
+    #[test]
+    fn the_types_a_value_is_written_with_are_part_of_it() {
+        // Two files, each with a value under a name of its own.
+        let are_same = |left: &str, right: &str| {
+            let file = |name: &str, declared: &str| {
+                format!("{} type A = Of<typeof {name}>;", declared.replace("VALUE", name))
+            };
+            is_same(&file("one", left), &file("two", right))
+        };
+        for (left, right) in [
+            ("const VALUE = (x: number) => x;", "const VALUE = (x: string) => x;"),
+            ("const VALUE = (x: A, y) => [x, y];", "const VALUE = (x, y: A) => [x, y];"),
+            ("const VALUE = (x: A) => go(x);", "const VALUE = (x): A => go(x);"),
+            ("const VALUE = (x?: A) => go(x);", "const VALUE = (x: A) => go(x);"),
+            ("function VALUE(): A { return go(); }", "function VALUE(): B { return go(); }"),
+            (
+                "const VALUE = () => { const x: A = go(); return x; };",
+                "const VALUE = () => { const x: B = go(); return x; };",
+            ),
+            ("const VALUE = createContext<A>(null);", "const VALUE = createContext<B>(null);"),
+            ("const VALUE = new Map<string, A>();", "const VALUE = new Map<string, B>();"),
+            ("const VALUE = go<A>`select`;", "const VALUE = go<B>`select`;"),
+            ("const VALUE = go() as A;", "const VALUE = go() as B;"),
+            ("const VALUE = { kind: 1 } as const;", "const VALUE = { kind: 1 };"),
+            ("const VALUE = go()!;", "const VALUE = go();"),
+            ("class VALUE { items: A[] = []; }", "class VALUE { items: B[] = []; }"),
+            ("class VALUE { readonly item = 1; }", "class VALUE { item = 1; }"),
+            ("class VALUE extends Base<A> {}", "class VALUE extends Base<B> {}"),
+            ("const VALUE = <T extends A>(x: T) => x;", "const VALUE = <T extends B>(x: T) => x;"),
+            ("const VALUE = <T>(x: T) => x;", "const VALUE = <T, U>(x: T) => x;"),
+            ("const VALUE = <T>(x: T) => x;", "const VALUE = (x: T) => x;"),
+        ] {
+            assert!(!are_same(left, right), "{left} / {right}");
+            assert!(are_same(left, left), "{left}");
+        }
+        for (left, right) in [
+            // One spelling for one type, and one form for one function.
+            (
+                "const VALUE = <T>(x: T): Array<T> => [x];",
+                "const VALUE = function <U>(y: U): U[] { return [y]; };",
+            ),
+            ("const VALUE = go() as A | B;", "const VALUE = <B | A>go();"),
+            (
+                "const VALUE = new Map<string, [from: A, to: A]>();",
+                "const VALUE = new Map<string, [A, A]>();",
+            ),
+            // Each `T` is that of its function.
+            (
+                "const VALUE = { a: <T>(x: T) => x, b: <T>(y: T) => y };",
+                "const VALUE = { a: <T>(x: T) => x, b: <U>(y: U) => y };",
+            ),
+            (
+                "const VALUE = <T>(x: T) => <T>(y: T) => y;",
+                "const VALUE = <T>(x: T) => <U>(y: U) => y;",
+            ),
+            // These are checked, and change nothing.
+            ("const VALUE = { kind: 1 } satisfies A;", "const VALUE = { kind: 1 };"),
+            ("class VALUE implements A { x = 1; }", "class VALUE { x = 1; }"),
+        ] {
+            assert!(are_same(left, right), "{left} / {right}");
+        }
+    }
+
+    #[test]
+    fn a_picked_value_is_known_by_the_keys_that_lead_to_it() {
+        let are_same = |left: &str, right: &str| {
+            let file = |pattern: &str, name: &str| {
+                format!("const {pattern} = go(); type A = typeof {name};")
+            };
+            is_same(&file(left, "one"), &file(right, "two"))
+        };
+        for (left, right) in [
+            ("{ input: one }", "{ input: two }"),
+            ("{ input: one }", "{ 'input': two = 1 }"),
+            ("{ at: [, one] }", "{ at: [first, two] }"),
+            ("{ id, at, ...one }", "{ at, id, ...two }"),
+            ("[first, ...one]", "[, ...two]"),
+        ] {
+            assert!(are_same(left, right), "{left} / {right}");
+        }
+        for (left, right) in [
+            ("{ input: one }", "{ output: two }"),
+            ("{ input: one }", "{ at: { input: two } }"),
+            ("{ input: one }", "{ [input]: two }"),
+            ("[one]", "[, two]"),
+            ("[one]", "[...two]"),
+            ("{ id, ...one }", "{ at, ...two }"),
+            ("{ input: one }", "two"),
+            ("{ input: one }: A", "{ input: two }: B"),
+            ("{ input: one }: A", "two: A"),
+        ] {
+            assert!(!are_same(left, right), "{left} / {right}");
+        }
+        assert!(are_same("{ input: one }: A", "{ input: two }: A"));
+    }
+
+    #[test]
+    fn a_value_is_all_that_is_declared_under_its_name() {
+        let are_same = |left: &str, right: &str| {
+            let file = |code: &str| format!("{code} type A = Of<typeof made>;");
+            is_same(&file(left), &file(right))
+        };
+        for (left, right) in [
+            // Overloads, an enum in parts, and what else instances have.
+            (
+                "function made(x: A): B; function made(x: C): D; function made(x: any) {}",
+                "function made(x: A): B; function made(x: C): E; function made(x: any) {}",
+            ),
+            ("enum made { A } enum made { B = 1 }", "enum made { A } enum made { C = 1 }"),
+            (
+                "class made { x = 1 } interface made { y: A }",
+                "class made { x = 1 } interface made { y: B }",
+            ),
+            (
+                "function made() {} namespace made { export const x = 1; }",
+                "function made() {} namespace made { export const y = 1; }",
+            ),
+            // The constants its types ask about.
+            (
+                "const first = { a: 1 }; const made = createContext<typeof first | null>(null);",
+                "const first = { b: 1 }; const made = createContext<typeof first | null>(null);",
+            ),
+            (
+                "const first = { a: 1 }; const made: Box<typeof first> = go();",
+                "const first = { b: 1 }; const made: Box<typeof first> = go();",
+            ),
+        ] {
+            assert!(!are_same(left, right), "{left} / {right}");
+            assert!(are_same(left, left), "{left}");
+        }
+        for (left, right) in [
+            (
+                "const first = { a: 1 }; const made = createContext<typeof first | null>(null);",
+                "const other = { a: 1 }; const made = createContext<typeof other | null>(null);",
+            ),
+            // The type of the same name is another thing.
+            ("const made = go(); type made = A;", "const made = go(); type made = B;"),
+            ("const made = go(); interface made { a: A }", "const made = go();"),
+        ] {
+            assert!(are_same(left, right), "{left} / {right}");
+        }
+    }
+
+    #[test]
+    fn a_parameter_is_what_it_is_declared_as() {
+        let are_same = |left: (&str, &str), right: (&str, &str)| {
+            let file = |(list, name): (&str, &str)| {
+                format!("function f({list}) {{ type A = Of<typeof {name}>; }}")
+            };
+            is_same(&file(left), &file(right))
+        };
+        for (left, right) in [
+            (("x: A", "x"), ("y: A", "y")),
+            (("x?: A", "x"), ("y: undefined | A", "y")),
+            (("{ size }: Options", "size"), ("{ size: rows }: Options", "rows")),
+        ] {
+            assert!(are_same(left, right), "{left:?} / {right:?}");
+        }
+        for (left, right) in [
+            (("x: A", "x"), ("x: B", "x")),
+            (("x?: A", "x"), ("x: A", "x")),
+            (("{ size }: Options", "size"), ("{ size }: Settings", "size")),
+            (("{ size }: Options", "size"), ("{ rows: size }: Options", "size")),
+            // Nothing says what these are.
+            (("x", "x"), ("a, x", "x")),
+        ] {
+            assert!(!are_same(left, right), "{left:?} / {right:?}");
+        }
     }
 
     #[test]

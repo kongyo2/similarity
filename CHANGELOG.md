@@ -101,7 +101,10 @@ Scores are v0.10.1 → this version for the corpus pair named.
   types, and of a copied schema one, whatever the copy is called (0.984 →
   0.431, 0.505 → 0.990; XT-N38, XT-P37). What a constant is made of
   counts: `z.object(fields)` is as many schemas as there are `fields`
-  (0.998 → 0.445; XT-N42). Every `Symbol()` is its own (XT-N39).
+  (0.998 → 0.445; XT-N42). So do the types it is written with, which make
+  two of `createContext<User>(null)` and `createContext<Order>(null)`, and
+  the key it is picked by from another value. Every `Symbol()` is its own
+  (XT-N39).
 - **Types and classes — wherever they are declared** (recall): in a
   function, in a callback, in `declare global`; class expressions handed
   to a call (none → 0.984, none → 0.918; XT-P36, XC-P22).
@@ -218,7 +221,7 @@ these packages publish to npm:
 | rxjs 7.8.2 `src` (251 files) | 21 → 30 | 9 → 7 | 0 → 0 | 90 → 104 | 0.41 s → 0.44 s |
 | tiptap core 3.35.3 `src` (330 files) | 44 → 209 | 10 → 9 | 1 → 1 | 737 → 935 | 0.57 s → 0.76 s |
 | viem 2.58.15 (1,520 files) | 2,671 → 2,700 | 21,814 → 21,685 | 496 → 496 | 6,647 → 6,775 | 16 s → 9.7 s |
-| zod 4.6.7 `src` (332 files) | 4,622 → 4,858 | 154 → 279 | 3 → 13 | 23,799 → 24,615 | 5.1 s → 28 s |
+| zod 4.6.7 `src` (332 files) | 4,622 → 4,858 | 154 → 230 | 3 → 13 | 23,799 → 24,615 | 5.1 s → 28 s |
 
 - **New function pairs** are functions that were not looked at: the
   `addAttributes` and `addOptions` of tiptap's extensions, the `onNone`
