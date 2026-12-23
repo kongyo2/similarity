@@ -7,7 +7,7 @@ use oxc_ast::ast::{
     AccessorProperty, ArrowFunctionExpression, AssignmentOperator, AssignmentTarget,
     BindingPattern, Class, ClassElement, Expression, FormalParameter, FormalParameters, Function,
     MethodDefinition, MethodDefinitionKind, PropertyDefinition, PropertyKey, Statement,
-    TSThisParameter, TSTypeAnnotation, TSTypeParameterDeclaration, UnaryOperator,
+    TSTypeAnnotation, UnaryOperator,
 };
 use oxc_span::{GetSpan, Span};
 use std::hash::{Hash, Hasher};
@@ -17,6 +17,7 @@ use crate::declarations::{extract_declarations, DeclarationKinds};
 use crate::function_extractor::member_name;
 use crate::function_fragment::{unused_synthetic_name, CLASS_WRAPPER_NAME, METHOD_FRAGMENT_NAME};
 use crate::parser::parse_and_convert_to_tree_canonical;
+use crate::signature::Signature;
 use crate::source::slice;
 use crate::tree::TreeNode;
 use crate::type_extractor::{Scope, TypeExtractor};
@@ -99,34 +100,6 @@ struct ClassMembers {
     properties: Vec<ClassProperty>,
     methods: Vec<ClassMethod>,
     constructor_wiring: Vec<(String, String)>,
-}
-
-/// The parts of a signature, whether of a `function` or of an arrow.
-struct Signature<'t, 'a> {
-    generics: Option<&'t TSTypeParameterDeclaration<'a>>,
-    this: Option<&'t TSThisParameter<'a>>,
-    parameters: &'t FormalParameters<'a>,
-    return_type: Option<&'t TSTypeAnnotation<'a>>,
-}
-
-impl<'t, 'a> Signature<'t, 'a> {
-    fn of_function(function: &'t Function<'a>) -> Self {
-        Self {
-            generics: function.type_parameters.as_deref(),
-            this: function.this_param.as_deref(),
-            parameters: &function.params,
-            return_type: function.return_type.as_deref(),
-        }
-    }
-
-    fn of_arrow(arrow: &'t ArrowFunctionExpression<'a>) -> Self {
-        Self {
-            generics: arrow.type_parameters.as_deref(),
-            this: None,
-            parameters: &arrow.params,
-            return_type: arrow.return_type.as_deref(),
-        }
-    }
 }
 
 /// Reads one class of a source file.
@@ -306,34 +279,10 @@ impl<'e, 's> ClassExtractor<'e, 's> {
         )
     }
 
-    /// The function type of a signature: the names of the parameters go,
-    /// what they say besides stays. An optional or defaulted parameter
-    /// admits `undefined`, and the rest parameter keeps its `...`: it used
-    /// to be dropped, so `log(...args: unknown[])` and `log()` had the same
-    /// signature. A method that declares no return type returns `void`.
+    /// The function type of a signature. A method that declares no return
+    /// type returns `void`.
     fn function_type(&self, signature: &Signature) -> String {
-        let this = signature.this.iter().map(|this| {
-            format!("this: {}", self.types.annotation_text(this.type_annotation.as_deref()))
-        });
-        let items = signature.parameters.items.iter().map(|parameter| {
-            let optional = parameter.optional || parameter.initializer.is_some();
-            format!(
-                "_{}: {}",
-                if optional { "?" } else { "" },
-                self.types.annotation_text(parameter.type_annotation.as_deref())
-            )
-        });
-        let rest = signature.parameters.rest.iter().map(|rest| {
-            format!("..._: {}", self.types.annotation_text(rest.type_annotation.as_deref()))
-        });
-        self.spell(&format!(
-            "{}({}) => {}",
-            signature.generics.map_or("", |generics| self.types.text(generics.span)),
-            this.chain(items).chain(rest).collect::<Vec<_>>().join(", "),
-            signature
-                .return_type
-                .map_or("void", |returned| { self.types.text(returned.type_annotation.span()) }),
-        ))
+        self.spell(&signature.function_type("void", |span| self.types.text(span).to_string()))
     }
 
     /// A method, getter or setter.
@@ -727,6 +676,36 @@ class IgnoredService {
 
         let ignored = classes.iter().find(|class| class.name == "IgnoredService").unwrap();
         assert!(ignored.has_ignore_directive);
+    }
+
+    #[test]
+    fn a_signature_does_not_depend_on_what_the_parameters_are_called() {
+        let signature = |member: &str| {
+            let class = format!("const x = 1; class A {{ field: typeof x; {member} }}");
+            let class = extract_classes_from_code(&class, "test.ts").unwrap().remove(0);
+            class.methods.into_iter().next().expect("a method").signature
+        };
+        for (left, right) in [
+            ("echo(x: A): typeof x { return x; }", "echo(y: A): typeof y { return y; }"),
+            ("is(x: A): x is B { return go(x); }", "is(y: A): y is B { return go(y); }"),
+            ("is(x: A): asserts x is B {}", "is(y: A): asserts y is B {}"),
+            ("pair(x: A, y: typeof x): void {}", "pair(a: A, b: typeof a): void {}"),
+            ("all(...xs: A[]): typeof xs { go(); }", "all(...ys: A[]): typeof ys { go(); }"),
+            ("pick({ a = 1 }: O): typeof a { go(); }", "pick({ a: x }: O): typeof x { go(); }"),
+            ("echo = (x: A): typeof x => x;", "echo(y: A): typeof y { return y; }"),
+            ("add(x: A, y = 1): void {}", "add(a: A, b?): void {}"),
+        ] {
+            assert_eq!(signature(left), signature(right), "{left} / {right}");
+        }
+        for (left, right) in [
+            ("pair(x: A, y: B): typeof x {}", "pair(x: A, y: B): typeof y {}"),
+            ("is(x: A, y: A): x is B {}", "is(x: A, y: A): y is B {}"),
+            ("pick({ a }: O): typeof a {}", "pick({ b }: O): typeof b {}"),
+            // The constant, not a parameter.
+            ("echo(x: A): typeof x {}", "echo(y: A): typeof x {}"),
+        ] {
+            assert_ne!(signature(left), signature(right), "{left} / {right}");
+        }
     }
 
     #[test]

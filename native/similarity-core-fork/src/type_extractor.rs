@@ -675,7 +675,7 @@ export interface Channel {
         let annotation = |name: &str| {
             channel.properties.iter().find(|p| p.name == name).unwrap().type_annotation.clone()
         };
-        assert_eq!(annotation("guard"), "(_: unknown) => _ is string");
+        assert_eq!(annotation("guard"), "(_: unknown) => _0 is string");
         assert_eq!(annotation("source"), "typeof stringSource");
         assert_eq!(annotation("mapped"), "{ [$f0 in keyof Options]? : Options[$f0] }");
         assert_eq!(annotation("conditional"), "T extends string ? \"text\" : \"other\"");

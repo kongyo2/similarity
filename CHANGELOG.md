@@ -105,6 +105,10 @@ Scores are v0.10.1 → this version for the corpus pair named.
   two of `createContext<User>(null)` and `createContext<Order>(null)`, and
   the key it is picked by from another value. Every `Symbol()` is its own
   (XT-N39).
+- **Types and classes — what a signature says of its parameters**
+  (precision and recall): `typeof` a parameter and a predicate like `value
+  is User` are about the parameter in that place, or a part of it, and not
+  about its name.
 - **Types and classes — wherever they are declared** (recall): in a
   function, in a callback, in `declare global`; class expressions handed
   to a call (none → 0.984, none → 0.918; XT-P36, XC-P22).

@@ -19,8 +19,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use oxc_allocator::{Allocator, TakeIn, Vec as ArenaVec};
 use oxc_ast::ast::{
-    BindingIdentifier, FormalParameters, IdentifierReference, NumericLiteral, Program, PropertyKey,
-    Statement, StringLiteral, TSCallSignatureDeclaration, TSConditionalType,
+    BindingIdentifier, BindingPattern, FormalParameters, IdentifierReference, NumericLiteral,
+    Program, PropertyKey, Statement, StringLiteral, TSCallSignatureDeclaration, TSConditionalType,
     TSConstructSignatureDeclaration, TSImportType, TSIndexSignatureName, TSInferType, TSLiteral,
     TSMappedType, TSMethodSignature, TSMethodSignatureKind, TSPropertySignature, TSSignature,
     TSTemplateLiteralType, TSThisParameter, TSTupleElement, TSType, TSTypeAnnotation, TSTypeName,
@@ -33,12 +33,12 @@ use oxc_ast_visit::{walk, walk_mut, Visit, VisitMut};
 use oxc_codegen::{Codegen, CodegenOptions, CommentOptions, Context, Gen};
 use oxc_parser::Parser;
 use oxc_semantic::{ScopeId, Semantic, SemanticBuilder, SymbolFlags, SymbolId};
-use oxc_span::{ContentEq, GetSpan, SourceType, SPAN};
-use oxc_syntax::identifier::is_identifier_name;
+use oxc_span::{ContentEq, GetSpan, SourceType, Span, SPAN};
+use oxc_syntax::identifier::{is_identifier_name, is_identifier_part};
 
 use crate::assignment::best_assignment;
 use crate::source::slice;
-use crate::typeof_values::value_of_type;
+use crate::typeof_values::{path_to, value_of_type};
 
 /// The builtin types with a second spelling. A file that declares or
 /// imports one of these names means something else by it (see
@@ -292,28 +292,59 @@ fn type_parameters(names: &[String]) -> String {
 }
 
 /// The spelling of every parameter that `typeof` asks about inside the type
-/// that takes it, wherever it is mentioned: by the type it is declared with.
+/// that takes it, wherever it is mentioned: by the type it is declared with,
+/// and the keys that lead to it there. `generics` is how the type parameters
+/// in that type are spelled.
 fn spellings_of_parameters(
     program: &Program,
     semantic: &Semantic,
     names: Names,
+    generics: &HashMap<u32, String>,
 ) -> HashMap<u32, String> {
+    let source_text = program.source_text;
+    // A type as it is written, but for its type parameters.
+    let text_of = |span: Span| {
+        let text = slice(source_text, span).unwrap_or_default();
+        let mut respelled = String::new();
+        let mut rest = 0;
+        for (offset, _) in text.char_indices() {
+            let written =
+                u32::try_from(offset).ok().and_then(|at| generics.get(&(span.start + at)));
+            if let Some(spelling) = written {
+                let length = text[offset..].find(|c| !is_identifier_part(c));
+                respelled.push_str(&text[rest..offset]);
+                respelled.push_str(spelling);
+                rest = length.map_or(text.len(), |length| offset + length);
+            }
+        }
+        respelled + &text[rest..]
+    };
     let scoping = semantic.scoping();
     let mut spellings = HashMap::new();
     for symbol in scoping.symbol_ids() {
         let declaration = semantic.nodes().get_node(scoping.symbol_declaration(symbol)).kind();
-        let AstKind::FormalParameter(parameter) = declaration else {
-            continue;
+        let (pattern, annotation, is_optional) = match declaration {
+            AstKind::FormalParameter(parameter) => {
+                (&parameter.pattern, &parameter.type_annotation, parameter.optional)
+            }
+            AstKind::FormalParameterRest(rest) => {
+                (&rest.rest.argument, &rest.type_annotation, false)
+            }
+            _ => continue,
         };
-        for reference in scoping.get_resolved_references(symbol) {
-            let annotation = parameter.type_annotation.as_ref();
-            let text = annotation
-                .and_then(|annotation| {
-                    slice(program.source_text, annotation.type_annotation.span())
-                })
-                .unwrap_or("any");
+        let mut references = scoping.get_resolved_references(symbol).peekable();
+        if references.peek().is_none() {
+            continue;
+        }
+        let text = annotation
+            .as_ref()
+            .map_or("any".to_string(), |written| text_of(written.type_annotation.span()));
+        let text = if is_optional { format!("({text}) | undefined") } else { text };
+        let picked = path_to(scoping.symbol_span(symbol), pattern, source_text);
+        let spelling = value_of_type(&spell(&text, names), &picked.unwrap_or_default());
+        for reference in references {
             let mention = semantic.nodes().get_node(reference.node_id()).kind().span();
-            spellings.insert(mention.start, value_of_type(&spell(text, names)));
+            spellings.insert(mention.start, spelling.clone());
         }
     }
     spellings
@@ -426,6 +457,9 @@ struct Canonicalizer<'a, 's> {
     /// Where a parameter, of the type or of a function in it, is declared or
     /// mentioned → how it is spelled.
     spellings: HashMap<u32, String>,
+    /// What the signature whose parameters were visited last calls them, by
+    /// position: its return type is next.
+    parameters: Vec<String>,
 }
 
 impl<'a, 's> Canonicalizer<'a, 's> {
@@ -434,9 +468,10 @@ impl<'a, 's> Canonicalizer<'a, 's> {
         let mut spellings = spellings_of_type_parameters(&semantic, names);
         if !names.is_asked_about {
             let names = Names { is_asked_about: true, ..names };
-            spellings.extend(spellings_of_parameters(program, &semantic, names));
+            let parameters = spellings_of_parameters(program, &semantic, names, &spellings);
+            spellings.extend(parameters);
         }
-        Self { ast: AstBuilder::new(arena), names, spellings }
+        Self { ast: AstBuilder::new(arena), names, spellings, parameters: Vec::new() }
     }
 
     /// The arms of a union or an intersection: those of a nested one among
@@ -736,14 +771,25 @@ impl<'a> VisitMut<'a> for Canonicalizer<'a, '_> {
     }
 
     fn visit_ts_type_predicate(&mut self, predicate: &mut TSTypePredicate<'a>) {
-        walk_mut::walk_ts_type_predicate(self, predicate);
         if let TSTypePredicateName::Identifier(name) = &mut predicate.parameter_name {
-            name.name = self.ast.ident("_");
+            // Which parameter it is of matters, not what that is called. (In
+            // a type that is spelled already it has its number.)
+            let mut parameters = self.parameters.iter();
+            if let Some(position) = parameters.position(|parameter| parameter == name.name.as_str())
+            {
+                name.name = self.ast.ident(&format!("_{position}"));
+            }
         }
+        walk_mut::walk_ts_type_predicate(self, predicate);
     }
 
     fn visit_formal_parameters(&mut self, parameters: &mut FormalParameters<'a>) {
         walk_mut::walk_formal_parameters(self, parameters);
+        let names = parameters.items.iter().map(|parameter| match &parameter.pattern {
+            BindingPattern::BindingIdentifier(name) => name.name.to_string(),
+            _ => String::new(),
+        });
+        self.parameters = names.collect();
         for parameter in &mut parameters.items {
             parameter.pattern = self.ast.binding_pattern_binding_identifier(SPAN, "_");
             let annotation = parameter.type_annotation.get_or_insert_with(|| {
@@ -834,7 +880,10 @@ fn similarity(left: &TSType, right: &TSType) -> f64 {
             a.type_arguments.as_deref(),
             b.type_arguments.as_deref(),
         ),
-        (T::TSTypePredicate(a), T::TSTypePredicate(b)) => {
+        // Another parameter, or `asserts` on one side: another claim.
+        (T::TSTypePredicate(a), T::TSTypePredicate(b))
+            if a.asserts == b.asserts && a.parameter_name.content_eq(&b.parameter_name) =>
+        {
             annotation_similarity(a.type_annotation.as_deref(), b.type_annotation.as_deref())
         }
         (T::TSTupleType(a), T::TSTupleType(b)) => {
@@ -1276,6 +1325,33 @@ mod tests {
         assert_same("(value: number) => typeof value", "(size: number) => typeof size");
         assert_same("(a: A, b: A) => [typeof a, typeof b]", "(x: A, y: A) => [typeof y, typeof x]");
         assert_apart("(value: number) => typeof value", "(size: number) => typeof value");
+        assert_same("(...all: A[]) => typeof all", "(...rest: A[]) => typeof rest");
+        assert_same("(x?: A) => typeof x", "(y: A | undefined) => typeof y");
+        assert_same("<T>(x: T[]) => typeof x", "<U>(y: U[]) => typeof y");
+        // … and of a part of one, that part.
+        let sized = "{ size: number; at: Date }";
+        assert_same(
+            &format!("({{ size }}: {sized}) => typeof size"),
+            &format!("({{ size: rows }}: {sized}) => typeof rows"),
+        );
+        assert_apart(
+            &format!("({{ size }}: {sized}) => typeof size"),
+            &format!("({{ at }}: {sized}) => typeof at"),
+        );
+        assert_apart(
+            &format!("({{ size }}: {sized}) => typeof size"),
+            &format!("(all: {sized}) => typeof all"),
+        );
+        // A predicate is of a parameter, whatever that is called.
+        assert_same("(x: A, y: A) => x is B", "(one: A, two: A) => one is B");
+        assert_same("(x: A) => (y: A) => y is B", "(y: A) => (x: A) => x is B");
+        assert_apart("(x: A, y: A) => x is B", "(x: A, y: A) => y is B");
+        assert_apart("(x: A) => asserts x is B", "(x: A) => x is B");
+        assert_apart("(x: A) => asserts x is B", "(x: A) => asserts x");
+        // What is spelled is spelled like that again.
+        for text in ["(x: A, y: A) => y is B", "(x: A) => typeof x", "<T>(x: T) => T | null"] {
+            assert_eq!(spelled(&spelled(text)), spelled(text));
+        }
         assert_apart("(value: number) => typeof value", "(value: Date) => typeof value");
         // One list of strings is not any number of strings.
         assert_apart("(...parts: string[]) => string", "(parts: string[]) => string");

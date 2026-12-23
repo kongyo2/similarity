@@ -13,8 +13,8 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
 use oxc_ast::ast::{
-    ArrowFunctionExpression, BindingIdentifier, BindingPattern, Class, Expression, FormalParameter,
-    Function, IdentifierName, IdentifierReference, PrivateIdentifier, Program, PropertyDefinition,
+    ArrowFunctionExpression, BindingIdentifier, BindingPattern, Class, Expression, Function,
+    IdentifierName, IdentifierReference, PrivateIdentifier, Program, PropertyDefinition,
     TSNonNullExpression, TSSatisfiesExpression, TSType, TSTypeAnnotation, TSTypeAssertion,
     TSTypeOperatorOperator, TSTypeParameterDeclaration, TSTypeQuery, VariableDeclarator,
 };
@@ -26,6 +26,7 @@ use oxc_span::{GetSpan, Span};
 use crate::function_extractor::member_name;
 use crate::function_fragment::{unused_synthetic_name, METHOD_FRAGMENT_NAME};
 use crate::parser::parse_and_convert_to_tree_canonical;
+use crate::signature::Signature;
 use crate::source::slice;
 use crate::type_syntax::{spell, Names};
 
@@ -101,9 +102,13 @@ impl TypeofValues {
 }
 
 /// How `typeof` a value is spelled that is declared with the type spelled
-/// `spelling`.
-pub(crate) fn value_of_type(spelling: &str) -> String {
-    spelled(("type", spelling))
+/// `spelling`, or that is `picked` from such a value (see [`path_to`]).
+pub(crate) fn value_of_type(spelling: &str, picked: &str) -> String {
+    if picked.is_empty() {
+        spelled(("type", spelling))
+    } else {
+        spelled(("picked", picked, spelling))
+    }
 }
 
 /// How many constants a value may be made of one through the other. Past
@@ -197,7 +202,15 @@ impl<'s, 'a> File<'s, 'a> {
                 AstKind::VariableDeclarator(declarator) => {
                     self.variable(symbol, name, declarator)?
                 }
-                AstKind::FormalParameter(parameter) => self.parameter(symbol, name, parameter)?,
+                AstKind::FormalParameter(parameter) => {
+                    let annotation = parameter.type_annotation.as_deref();
+                    let is_optional = parameter.optional;
+                    self.parameter(symbol, name, &parameter.pattern, annotation, is_optional)?
+                }
+                AstKind::FormalParameterRest(rest) => {
+                    let annotation = rest.type_annotation.as_deref();
+                    self.parameter(symbol, name, &rest.rest.argument, annotation, false)?
+                }
                 AstKind::Function(function) => self.function(function),
                 AstKind::Class(class) => {
                     let types = self.types_in(class.span, |types| types.visit_class(class));
@@ -208,7 +221,7 @@ impl<'s, 'a> File<'s, 'a> {
                 }
                 AstKind::TSInterfaceDeclaration(interface) if has_instances => {
                     let body = interface.body.span;
-                    value_of_type(&spell(&self.code(body, body), Names::default()))
+                    value_of_type(&spell(&self.code(body, body), Names::default()), "")
                 }
                 AstKind::TSModuleDeclaration(module) if !parts.is_empty() => {
                     let code = self.code(module.span, module.span);
@@ -248,28 +261,33 @@ impl<'s, 'a> File<'s, 'a> {
         }
     }
 
+    /// A parameter, called `name` in `pattern`.
     fn parameter(
         &self,
         symbol: SymbolId,
         name: Span,
-        parameter: &FormalParameter,
+        pattern: &BindingPattern,
+        annotation: Option<&TSTypeAnnotation>,
+        is_optional: bool,
     ) -> Option<String> {
-        let Some(annotation) = &parameter.type_annotation else {
+        let Some(annotation) = annotation else {
             return self.local(symbol);
         };
-        let picked = path_to(name, &parameter.pattern, self.source_text)?;
-        Some(self.annotated(annotation, parameter.optional, &picked))
+        let picked = path_to(name, pattern, self.source_text)?;
+        Some(self.annotated(annotation, is_optional, &picked))
     }
 
     fn function(&self, function: &Function) -> String {
+        if function.body.is_none() {
+            // An overload, or one that is only declared.
+            let text = |span| self.code(span, function.span);
+            let signature = Signature::of_function(function).function_type("_", text);
+            return value_of_type(&spell(&signature, Names::default()), "");
+        }
         let types = self.types_in(function.span, |types| {
             types.visit_function(function, ScopeFlags::Function);
         });
-        match function.body {
-            Some(_) => self.computed(function.span, "", &types),
-            // An overload, or one that is only declared.
-            None => spelled(("signature", types)),
-        }
+        self.computed(function.span, "", &types)
     }
 
     /// A value declared with its type: that is what `typeof` gives, or what
@@ -282,11 +300,7 @@ impl<'s, 'a> File<'s, 'a> {
         } else {
             spell(&text, Names::default())
         };
-        if picked.is_empty() {
-            value_of_type(&spelling)
-        } else {
-            spelled(("picked", picked, spelling))
-        }
+        value_of_type(&spelling, picked)
     }
 
     /// The types written in what `visit` visits, which is at `value`.
@@ -389,15 +403,47 @@ struct WrittenTypes<'f, 's, 'a> {
 }
 
 impl WrittenTypes<'_, '_, '_> {
-    fn add(&mut self, said_of: &'static str, span: Span) {
-        let text = self.file.code(span, self.value);
+    fn add(&mut self, said_of: &'static str, text: &str) {
         let names = Names { declared: &self.generics, ..Names::default() };
-        self.found.push((self.names, said_of, spell(&text, names)));
+        self.found.push((self.names, said_of, spell(text, names)));
     }
 
     /// Something that a type says without being written as one.
     fn mark(&mut self, mark: &'static str) {
         self.found.push((self.names, mark, String::new()));
+    }
+
+    /// The names of `declared` stand for its type parameters from here on.
+    fn declare(&mut self, declared: &TSTypeParameterDeclaration) {
+        for generic in &declared.params {
+            let name = generic.name.to_string();
+            // Around another one of its name it cannot be meant any more.
+            let hidden = self.generics.iter().position(|around| *around == name);
+            if let Some(hidden) = hidden {
+                self.generics[hidden] = format!("_{hidden}");
+            }
+            self.generics.push(name);
+        }
+    }
+
+    /// A signature is one type, that of the function.
+    fn visit_signature(&mut self, signature: &Signature) {
+        if signature.is_typed() {
+            let text = signature.function_type("_", |span| self.file.code(span, self.value));
+            self.add("signature", &text);
+        }
+        if let Some(generics) = signature.generics {
+            self.declare(generics);
+        }
+        for parameter in &signature.parameters.items {
+            self.visit_binding_pattern(&parameter.pattern);
+            if let Some(default) = &parameter.initializer {
+                self.visit_expression(default);
+            }
+        }
+        if let Some(rest) = &signature.parameters.rest {
+            self.visit_binding_pattern(&rest.rest.argument);
+        }
     }
 
     /// The type parameters that `inside` declares end with it.
@@ -410,7 +456,7 @@ impl WrittenTypes<'_, '_, '_> {
 
 impl<'a> Visit<'a> for WrittenTypes<'_, '_, '_> {
     fn visit_ts_type(&mut self, ts_type: &TSType<'a>) {
-        self.add("", ts_type.span());
+        self.add("", &self.file.code(ts_type.span(), self.value));
     }
 
     fn visit_identifier_name(&mut self, _: &IdentifierName<'a>) {
@@ -432,16 +478,7 @@ impl<'a> Visit<'a> for WrittenTypes<'_, '_, '_> {
     // What a function or a class is called is no part of what it is.
     fn visit_function(&mut self, function: &Function<'a>, _: ScopeFlags) {
         self.scoped(|types| {
-            if let Some(generics) = &function.type_parameters {
-                types.visit_ts_type_parameter_declaration(generics);
-            }
-            if let Some(this) = &function.this_param {
-                types.visit_ts_this_parameter(this);
-            }
-            types.visit_formal_parameters(&function.params);
-            if let Some(returned) = &function.return_type {
-                types.add("returned", returned.type_annotation.span());
-            }
+            types.visit_signature(&Signature::of_function(function));
             if let Some(body) = &function.body {
                 types.visit_function_body(body);
             }
@@ -450,13 +487,7 @@ impl<'a> Visit<'a> for WrittenTypes<'_, '_, '_> {
 
     fn visit_arrow_function_expression(&mut self, arrow: &ArrowFunctionExpression<'a>) {
         self.scoped(|types| {
-            if let Some(generics) = &arrow.type_parameters {
-                types.visit_ts_type_parameter_declaration(generics);
-            }
-            types.visit_formal_parameters(&arrow.params);
-            if let Some(returned) = &arrow.return_type {
-                types.add("returned", returned.type_annotation.span());
-            }
+            types.visit_signature(&Signature::of_arrow(arrow));
             types.visit_function_body(&arrow.body);
         });
     }
@@ -478,31 +509,16 @@ impl<'a> Visit<'a> for WrittenTypes<'_, '_, '_> {
     }
 
     fn visit_ts_type_parameter_declaration(&mut self, declared: &TSTypeParameterDeclaration<'a>) {
-        for generic in &declared.params {
-            let name = generic.name.to_string();
-            // Around another one of its name it cannot be meant any more.
-            let hidden = self.generics.iter().position(|around| *around == name);
-            if let Some(hidden) = hidden {
-                self.generics[hidden] = format!("_{hidden}");
-            }
-            self.generics.push(name);
-        }
+        self.declare(declared);
         for generic in &declared.params {
             self.mark("generic");
-            if let Some(constraint) = &generic.constraint {
-                self.add("extended", constraint.span());
-            }
-            if let Some(default) = &generic.default {
-                self.add("default", default.span());
+            let bounds = [("extended", &generic.constraint), ("default", &generic.default)];
+            for (said_of, bound) in bounds {
+                if let Some(bound) = bound {
+                    self.add(said_of, &self.file.code(bound.span(), self.value));
+                }
             }
         }
-    }
-
-    fn visit_formal_parameter(&mut self, parameter: &FormalParameter<'a>) {
-        if parameter.optional {
-            self.mark("optional");
-        }
-        walk::walk_formal_parameter(self, parameter);
     }
 
     fn visit_property_definition(&mut self, property: &PropertyDefinition<'a>) {
@@ -533,7 +549,7 @@ impl<'a> Visit<'a> for WrittenTypes<'_, '_, '_> {
 }
 
 /// The keys that lead to the name at `name` in a pattern: `.schema`, `[0]`.
-fn path_to(name: Span, pattern: &BindingPattern, source_text: &str) -> Option<String> {
+pub(crate) fn path_to(name: Span, pattern: &BindingPattern, source_text: &str) -> Option<String> {
     let through = |step: String, inner: &BindingPattern| {
         path_to(name, inner, source_text).map(|path| step + &path)
     };
@@ -737,6 +753,12 @@ mod tests {
             ("const VALUE = <T extends A>(x: T) => x;", "const VALUE = <T extends B>(x: T) => x;"),
             ("const VALUE = <T>(x: T) => x;", "const VALUE = <T, U>(x: T) => x;"),
             ("const VALUE = <T>(x: T) => x;", "const VALUE = (x: T) => x;"),
+            (
+                "const VALUE = (x: A, y: A): x is B => go(x, y);",
+                "const VALUE = (x: A, y: A): y is B => go(x, y);",
+            ),
+            ("declare function VALUE(a, b): A;", "declare function VALUE(a): A;"),
+            ("declare function VALUE(a: A);", "declare function VALUE(a: B);"),
         ] {
             assert!(!are_same(left, right), "{left} / {right}");
             assert!(are_same(left, left), "{left}");
@@ -752,6 +774,12 @@ mod tests {
                 "const VALUE = new Map<string, [from: A, to: A]>();",
                 "const VALUE = new Map<string, [A, A]>();",
             ),
+            // What the parameters are called is up to the function.
+            (
+                "const VALUE = (x: A, y: typeof x): x is B => go(x, y);",
+                "const VALUE = (a: A, b: typeof a): a is B => go(a, b);",
+            ),
+            ("declare function VALUE(a: A): A;", "declare function VALUE(b: A): A;"),
             // Each `T` is that of its function.
             (
                 "const VALUE = { a: <T>(x: T) => x, b: <T>(y: T) => y };",
@@ -861,6 +889,7 @@ mod tests {
             (("x: A", "x"), ("y: A", "y")),
             (("x?: A", "x"), ("y: undefined | A", "y")),
             (("{ size }: Options", "size"), ("{ size: rows }: Options", "rows")),
+            (("...x: A[]", "x"), ("...y: A[]", "y")),
         ] {
             assert!(are_same(left, right), "{left:?} / {right:?}");
         }

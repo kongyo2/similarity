@@ -34,6 +34,7 @@ mod ignore_directive;
 mod module_scope;
 mod overlap_detector;
 mod parser;
+mod signature;
 mod source;
 mod subtree_fingerprint;
 mod text;
