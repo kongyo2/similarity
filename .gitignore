@@ -3,8 +3,6 @@ dist/
 coverage/
 *.log
 
-# Rust build artifacts
 native/**/target/
 
-# Tarballs from `npm pack`
 *.tgz
