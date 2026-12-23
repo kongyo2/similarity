@@ -1,12 +1,16 @@
 //! Class comparison: member-by-member structural similarity of two class
 //! shapes, and the pairwise scan.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
+use oxc_allocator::Allocator;
+
+use crate::assignment::best_assignment;
 use crate::class_extractor::{ClassDefinition, ClassMethod, ClassProperty};
 use crate::module_scope::unqualified_name;
 use crate::text::levenshtein_similarity;
-use crate::type_normalizer::split_top_level;
+use crate::type_normalizer::Similarities;
+use crate::type_syntax::without_class_names;
 
 /// A class prepared for comparison: its members keyed for lookup, with the
 /// spellings the matching passes compare computed once.
@@ -16,8 +20,8 @@ pub struct NormalizedClass {
     /// Members keyed by [`member_key`]: a static member and an instance
     /// member may share a name, and keying by the bare name let one
     /// silently overwrite the other.
-    pub properties: HashMap<String, NormalizedProperty>,
-    pub methods: HashMap<String, NormalizedMethod>,
+    pub properties: BTreeMap<String, NormalizedProperty>,
+    pub methods: BTreeMap<String, NormalizedMethod>,
     pub constructor_wiring: Vec<(String, String)>,
     pub extends: Option<String>,
     pub implements: Vec<String>,
@@ -26,18 +30,19 @@ pub struct NormalizedClass {
 #[derive(Debug, Clone)]
 pub struct NormalizedProperty {
     pub property: ClassProperty,
-    /// The annotation with class-shaped names replaced by a placeholder
-    /// (see [`replace_camelcase_identifiers`]).
+    /// The type with class-shaped names replaced by a placeholder (see
+    /// [`without_class_names`]).
     rename_tolerant_type: String,
 }
 
 #[derive(Debug, Clone)]
 pub struct NormalizedMethod {
     pub method: ClassMethod,
-    /// `(params) => return type`, as written.
-    signature: String,
-    /// The signature without parameter names and class-shaped names (see
-    /// [`rename_tolerant_signature`]).
+    /// The signature with class-shaped names replaced by a placeholder: a
+    /// method whose body references the surrounding class also exposes that
+    /// class in its parameters or its return type, and two methods with the
+    /// same structural signature in renamed classes are to be recognised
+    /// as matching.
     rename_tolerant_signature: String,
 }
 
@@ -75,8 +80,6 @@ fn opposite_surface_key(key: &str) -> String {
 
 #[must_use]
 pub fn normalize_class(class: &ClassDefinition) -> NormalizedClass {
-    // Member annotations arrive normalized by the extractor (type mode's
-    // renderer plus `normalize_type_name`).
     let properties = class
         .properties
         .iter()
@@ -84,7 +87,7 @@ pub fn normalize_class(class: &ClassDefinition) -> NormalizedClass {
             (
                 member_key(&property.name, property.is_static),
                 NormalizedProperty {
-                    rename_tolerant_type: replace_camelcase_identifiers(&property.type_annotation),
+                    rename_tolerant_type: without_class_names(&property.type_annotation),
                     property: property.clone(),
                 },
             )
@@ -98,12 +101,7 @@ pub fn normalize_class(class: &ClassDefinition) -> NormalizedClass {
             (
                 member_key(&method.name, method.is_static),
                 NormalizedMethod {
-                    signature: format!(
-                        "({}) => {}",
-                        method.parameters.join(", "),
-                        method.return_type
-                    ),
-                    rename_tolerant_signature: rename_tolerant_signature(method),
+                    rename_tolerant_signature: without_class_names(&method.signature),
                     method: method.clone(),
                 },
             )
@@ -125,137 +123,24 @@ pub fn normalize_class(class: &ClassDefinition) -> NormalizedClass {
     }
 }
 
-/// Strip parameter names and class-shaped tokens so two methods that have
-/// the same structural signature but sit in renamed classes can still be
-/// recognised as matching.
-///
-/// `ClassMethod.parameters` is populated by the class extractor as a
-/// one-element `Vec<String>` containing the whole comma-separated
-/// parameter list (e.g. `["a: A, b: B"]`). Splitting it requires
-/// brackets-aware handling because parameter types legitimately contain
-/// commas (`Map<string, number>`, tuples `[a, b]`, object literals,
-/// function types `(a, b) => c`).
-///
-/// Class-shaped tokens (CamelCase identifiers) get a placeholder both in
-/// parameter types AND in the return type — a method whose body
-/// references the surrounding class also exposes that class in its
-/// parameter signature, and we want renamed-class methods to match on
-/// either side.
-fn rename_tolerant_signature(method: &ClassMethod) -> String {
-    let joined = method.parameters.join(", ");
-    let stripped_params: Vec<String> = if joined.trim().is_empty() {
-        Vec::new()
-    } else {
-        split_top_level(&joined, ',')
-            .iter()
-            .filter(|piece| !piece.is_empty())
-            .map(|piece| {
-                // Drop the parameter NAME but keep what it said about the
-                // parameter: `x?: T` is optional and `...xs: T[]` is the
-                // rest parameter, both part of the call contract.
-                let (head, without_name) = match piece.find(':') {
-                    Some(idx) => (piece[..idx].trim(), piece[idx + 1..].trim()),
-                    None => ("", piece.as_str()),
-                };
-                let marker = if head.starts_with("...") {
-                    "..."
-                } else if head.ends_with('?') {
-                    "?"
-                } else {
-                    ""
-                };
-                format!("{marker}{}", replace_camelcase_identifiers(without_name))
-            })
-            .collect()
-    };
-    let normalized_return = replace_camelcase_identifiers(&method.return_type);
-    format!("({}) => {}", stripped_params.join(", "), normalized_return)
-}
-
-/// Replace every class-shaped (CamelCase) identifier with one placeholder,
-/// so `repo: InvoiceRepo` and `repo: ReceiptRepo` — the same dependency
-/// slot in two renamed class families — spell the same.
-fn replace_camelcase_identifiers(input: &str) -> String {
-    let chars: Vec<char> = input.chars().collect();
-    let is_token_char = |ch: char| ch.is_ascii_alphabetic() || ch == '_' || ch.is_ascii_digit();
-    // A `.` joining two path segments, as opposed to a spread `...`.
-    let is_qualifier_dot = |position: usize| {
-        chars.get(position) == Some(&'.')
-            && (position == 0 || chars[position - 1] != '.')
-            && chars.get(position + 1) != Some(&'.')
-    };
-    let mut out = String::with_capacity(input.len());
-    let mut index = 0;
-    while index < chars.len() {
-        if !is_token_char(chars[index]) {
-            out.push(chars[index]);
-            index += 1;
-            continue;
-        }
-        let start = index;
-        while index < chars.len() && is_token_char(chars[index]) {
-            index += 1;
-        }
-        let token: String = chars[start..index].iter().collect();
-        // Segments of a qualified path keep their spelling: an enum member
-        // (`SyntaxKind.Block` vs `SyntaxKind.Identifier`) or a namespace
-        // (`React.ComponentType` vs `Preact.ComponentType`) is an identity,
-        // not a class renamed along with its family, and placeholdering
-        // every segment made all qualified references compare equal.
-        let qualified = (start > 0 && is_qualifier_dot(start - 1)) || is_qualifier_dot(index);
-        // Primitive type names (string, number, boolean, void, …) are
-        // lowercase and stay intact.
-        let is_camel_class = token.chars().next().is_some_and(|c| c.is_ascii_uppercase())
-            && token.chars().any(|c| c.is_ascii_lowercase());
-        if is_camel_class && !qualified {
-            out.push_str("#T");
-        } else {
-            out.push_str(&token);
-        }
-    }
-    out
-}
-
-/// Rough Jaccard on alphabetic tokens. Good enough to give a small bonus
-/// when two normalised signatures share a few tokens but aren't identical
-/// (e.g. partially overlapping parameter types).
-#[allow(clippy::cast_precision_loss)]
-fn normalized_signature_overlap(sig1: &str, sig2: &str) -> f64 {
-    let tokens = |signature: &'_ str| -> HashSet<String> {
-        signature
-            .split(|c: char| !c.is_ascii_alphabetic())
-            .filter(|token| !token.is_empty())
-            .map(str::to_string)
-            .collect()
-    };
-    let (tokens1, tokens2) = (tokens(sig1), tokens(sig2));
-    if tokens1.is_empty() && tokens2.is_empty() {
-        return 1.0;
-    }
-    let intersection = tokens1.intersection(&tokens2).count();
-    let union = tokens1.union(&tokens2).count();
-    if union == 0 {
-        0.0
-    } else {
-        intersection as f64 / union as f64
-    }
-}
-
 #[cfg(test)]
 #[must_use]
 pub fn compare_classes(
     class1: &ClassDefinition,
     class2: &ClassDefinition,
 ) -> ClassComparisonResult {
-    compare_normalized_classes(&normalize_class(class1), &normalize_class(class2))
+    let (class1, class2) = (normalize_class(class1), normalize_class(class2));
+    let arena = Allocator::default();
+    compare_normalized_classes(&class1, &class2, &mut Similarities::new(&arena))
 }
 
 /// [`compare_classes`] for classes that are already normalized — a scan
-/// normalizes each class once, not once per pair it takes part in.
-#[must_use]
-pub fn compare_normalized_classes(
-    class1: &NormalizedClass,
-    class2: &NormalizedClass,
+/// normalizes each class once, not once per pair it takes part in — with
+/// the similarities of signatures taken from `similarities`.
+fn compare_normalized_classes<'a>(
+    class1: &'a NormalizedClass,
+    class2: &'a NormalizedClass,
+    similarities: &mut Similarities<'a>,
 ) -> ClassComparisonResult {
     // Namespace qualifiers stay out of name similarity: `Legacy.Pager` vs
     // `Pager` is the same name, and two unrelated classes in the same
@@ -264,7 +149,7 @@ pub fn compare_normalized_classes(
     let naming_similarity =
         calculate_name_similarity(unqualified_name(&class1.name), unqualified_name(&class2.name));
 
-    let structural_similarity = calculate_structural_similarity(class1, class2);
+    let structural_similarity = calculate_structural_similarity(class1, class2, similarities);
 
     // Combined similarity (weighted average). Structural evidence
     // dominates, mirroring the type comparator's 0.85/0.15 rebalance: a
@@ -285,22 +170,100 @@ fn calculate_name_similarity(name1: &str, name2: &str) -> f64 {
     levenshtein_similarity(name1, name2)
 }
 
+/// A member as `this.<name>` finds it: on the class itself in a static
+/// method (`true`), on the instance in any other.
+type Member<'a> = (bool, &'a str);
+
+impl ClassProperty {
+    fn member(&self) -> Member<'_> {
+        (self.is_static, &self.name)
+    }
+}
+
+impl ClassMethod {
+    fn member(&self) -> Member<'_> {
+        (self.is_static, &self.name)
+    }
+}
+
+/// Which member of one class is which of the other.
+#[derive(Default)]
+struct MemberPairing<'a> {
+    /// The members each class declares itself.
+    own1: HashSet<Member<'a>>,
+    own2: HashSet<Member<'a>>,
+    pairs: HashSet<(Member<'a>, Member<'a>)>,
+    paired1: HashSet<Member<'a>>,
+    paired2: HashSet<Member<'a>>,
+}
+
+impl<'a> MemberPairing<'a> {
+    fn between(class1: &'a NormalizedClass, class2: &'a NormalizedClass) -> Self {
+        let own = |class: &'a NormalizedClass| {
+            let fields = class.properties.values().map(|field| field.property.member());
+            let methods = class.methods.values().map(|method| method.method.member());
+            fields.chain(methods).collect()
+        };
+        Self { own1: own(class1), own2: own(class2), ..Self::default() }
+    }
+
+    fn pair(&mut self, member1: Member<'a>, member2: Member<'a>) {
+        self.pairs.insert((member1, member2));
+        self.paired1.insert(member1);
+        self.paired2.insert(member2);
+    }
+
+    /// Whether `member1` of the first class may be `member2` of the second.
+    /// What a class does not declare it inherits, and that is known by its
+    /// name.
+    fn allows(&self, member1: Member, member2: Member) -> bool {
+        match (self.own1.contains(&member1), self.own2.contains(&member2)) {
+            (true, true) => {
+                self.pairs.contains(&(member1, member2))
+                    || !(self.paired1.contains(&member1) || self.paired2.contains(&member2))
+            }
+            (false, false) => member1 == member2,
+            _ => false,
+        }
+    }
+}
+
+/// Whether two methods do the same, as far as `pairing` tells which member
+/// is which: `this.width / this.height` is not `this.height / this.width`.
+fn is_same_body(method1: &ClassMethod, method2: &ClassMethod, pairing: &MemberPairing) -> bool {
+    matches!(
+        (&method1.body, &method2.body),
+        (Some(body1), Some(body2))
+            if body1.fingerprint == body2.fingerprint
+                && body1
+                    .this_members
+                    .iter()
+                    .zip(&body2.this_members)
+                    .all(|(member1, member2)| {
+                        pairing.allows((method1.is_static, member1), (method2.is_static, member2))
+                    })
+    )
+}
+
 /// Multiplier applied to a matched method pair's credit reflecting how
 /// much the two methods actually agree beyond their names/signatures:
 ///
-/// * canonical body fingerprints disagree → bodies compute different
-///   things (`0.55`) — signatures alone used to hide this entirely;
+/// * canonical bodies disagree → they compute different things (`0.55`)
+///   — signatures alone used to hide this entirely;
 /// * `static` mismatch → different runtime surface (`0.4`);
 /// * accessor-kind mismatch (getter/setter vs plain method) → different
 ///   call contract (`0.5`);
 /// * optionality mismatch (`f?(): T` vs `f(): T`) → one side may lack the
 ///   method (`0.5`, the type comparator's optionality discount).
-fn method_agreement_factor(method1: &ClassMethod, method2: &ClassMethod) -> f64 {
+fn method_agreement_factor(
+    method1: &ClassMethod,
+    method2: &ClassMethod,
+    pairing: &MemberPairing,
+) -> f64 {
     let mut factor = 1.0;
-    if let (Some(fp1), Some(fp2)) = (method1.body_fingerprint, method2.body_fingerprint) {
-        if fp1 != fp2 {
-            factor *= 0.55;
-        }
+    if method1.body.is_some() && method2.body.is_some() && !is_same_body(method1, method2, pairing)
+    {
+        factor *= 0.55;
     }
     if method1.is_static != method2.is_static {
         factor *= 0.4;
@@ -312,6 +275,17 @@ fn method_agreement_factor(method1: &ClassMethod, method2: &ClassMethod) -> f64 
         factor *= 0.5;
     }
     factor
+}
+
+/// What two matched methods add to the score: twice — once for each side —
+/// how alike they are, as far as they agree in what they do.
+fn method_credit(
+    similarity: f64,
+    normalized1: &NormalizedMethod,
+    normalized2: &NormalizedMethod,
+    pairing: &MemberPairing,
+) -> f64 {
+    2.0 * similarity * method_agreement_factor(&normalized1.method, &normalized2.method, pairing)
 }
 
 /// Discount for a matched property pair that lives on different runtime
@@ -329,48 +303,43 @@ fn property_modifier_factor(prop1: &ClassProperty, prop2: &ClassProperty) -> f64
     factor
 }
 
-/// Keys of `class1`'s members matched by key (pass 1), then by the same
-/// name on the other runtime surface (pass 2), as `(key1, key2)` pairs in
-/// a deterministic order. Everything left over goes to the fuzzy passes.
-fn match_member_keys<'a, T>(
-    members1: &'a HashMap<String, T>,
-    members2: &'a HashMap<String, T>,
-) -> Vec<(&'a str, &'a str)> {
-    let mut keys1: Vec<&String> = members1.keys().collect();
-    keys1.sort();
-    let mut matched2: HashSet<&str> = HashSet::new();
-    let mut pairs = Vec::new();
-    let mut leftovers = Vec::new();
-    for key in keys1 {
-        if let Some((key2, _)) = members2.get_key_value(key) {
-            matched2.insert(key2.as_str());
-            pairs.push((key.as_str(), key2.as_str()));
-        } else {
-            leftovers.push(key);
-        }
-    }
-    for key in leftovers {
-        let opposite = opposite_surface_key(key);
-        if let Some((key2, _)) = members2.get_key_value(&opposite) {
-            if matched2.insert(key2.as_str()) {
-                pairs.push((key.as_str(), key2.as_str()));
-            }
-        }
-    }
-    pairs
+/// The members of two classes, sorted into those one key matches and the
+/// rest.
+struct KeyedMembers<'a, T> {
+    /// Matched by key, or by the same name on the other runtime surface.
+    pairs: Vec<(&'a T, &'a T)>,
+    /// Everything left over goes to the best assignment.
+    leftovers1: Vec<&'a T>,
+    leftovers2: Vec<&'a T>,
 }
 
-/// The keys of `members` that are not in `matched`, sorted. Sorting makes
-/// the greedy fuzzy passes produce the same pairings on every run (hash
-/// map iteration order is randomised).
-fn sorted_leftovers<'a, T>(
-    members: &'a HashMap<String, T>,
-    matched: &HashSet<&str>,
-) -> Vec<&'a str> {
-    let mut leftovers: Vec<&str> =
-        members.keys().map(String::as_str).filter(|key| !matched.contains(key)).collect();
-    leftovers.sort_unstable();
-    leftovers
+impl<'a, T> KeyedMembers<'a, T> {
+    fn of(members1: &'a BTreeMap<String, T>, members2: &'a BTreeMap<String, T>) -> Self {
+        let mut matched2: HashSet<&str> = HashSet::new();
+        let mut pairs = Vec::new();
+        let mut unmatched1 = Vec::new();
+        for (key, member1) in members1 {
+            if let Some((key2, member2)) = members2.get_key_value(key) {
+                matched2.insert(key2);
+                pairs.push((member1, member2));
+            } else {
+                unmatched1.push((key, member1));
+            }
+        }
+        let mut leftovers1 = Vec::new();
+        for (key, member1) in unmatched1 {
+            match members2.get_key_value(&opposite_surface_key(key)) {
+                Some((key2, member2)) if matched2.insert(key2) => pairs.push((member1, member2)),
+                _ => leftovers1.push(member1),
+            }
+        }
+        let leftovers2 = members2
+            .iter()
+            .filter(|(key, _)| !matched2.contains(key.as_str()))
+            .map(|(_, member)| member)
+            .collect();
+        Self { pairs, leftovers1, leftovers2 }
+    }
 }
 
 /// Constructor-wiring positions on which the two classes disagree: the
@@ -380,11 +349,8 @@ fn sorted_leftovers<'a, T>(
 fn wiring_mismatches(
     wiring1: &[(String, String)],
     wiring2: &[(String, String)],
-    field_pairing: &HashMap<String, String>,
+    field_pairing: &HashMap<&str, &str>,
 ) -> usize {
-    if wiring1.is_empty() || wiring2.is_empty() {
-        return 0;
-    }
     let targets = |wiring: &[(String, String)]| -> HashMap<String, Vec<String>> {
         let mut map: HashMap<String, Vec<String>> = HashMap::new();
         for (parameter, target) in wiring {
@@ -407,15 +373,13 @@ fn wiring_mismatches(
             let Some(list2) = targets2.get(*parameter) else {
                 return false;
             };
+            // (A `super(…)` slot is no field.)
             let mut translated: Vec<String> = list1
                 .iter()
                 .map(|target| {
-                    if target.starts_with("super[") {
-                        target.clone()
-                    } else {
-                        field_pairing.get(target).cloned().unwrap_or_else(|| target.clone())
-                    }
+                    field_pairing.get(target.as_str()).map_or(target.as_str(), |field| field)
                 })
+                .map(str::to_string)
                 .collect();
             translated.sort();
             translated != *list2
@@ -423,10 +387,114 @@ fn wiring_mismatches(
         .count()
 }
 
-#[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
-fn calculate_structural_similarity(class1: &NormalizedClass, class2: &NormalizedClass) -> f64 {
+/// What says that a field of one class is a field of the other under
+/// another name.
+#[derive(Clone, Copy)]
+struct SharedUses {
+    /// How many constructor parameters both are filled from. Two unrelated
+    /// records of two numbers agree on that much.
+    wired: usize,
+    /// How many methods of one name do the same with them.
+    used: usize,
+}
+
+impl SharedUses {
+    fn of(
+        (field1, field2): (&ClassProperty, &ClassProperty),
+        (class1, class2): (&NormalizedClass, &NormalizedClass),
+        methods: &[(&NormalizedMethod, &NormalizedMethod)],
+    ) -> Self {
+        let filled_from = |class: &NormalizedClass, field: &ClassProperty| -> HashSet<String> {
+            let wiring = class
+                .constructor_wiring
+                .iter()
+                .filter(|(_, target)| !field.is_static && *target == field.name);
+            wiring.map(|(parameter, _)| parameter.clone()).collect()
+        };
+        let wired = filled_from(class1, field1).intersection(&filled_from(class2, field2)).count();
+        let used = methods
+            .iter()
+            .filter(|(method1, method2)| match (&method1.method.body, &method2.method.body) {
+                (Some(body1), Some(body2)) if body1.fingerprint == body2.fingerprint => {
+                    let mut members = body1.this_members.iter().zip(&body2.this_members);
+                    members.any(|(member1, member2)| {
+                        (method1.method.is_static, member1.as_str()) == field1.member()
+                            && (method2.method.is_static, member2.as_str()) == field2.member()
+                    })
+                }
+                _ => false,
+            })
+            .count();
+        Self { wired, used }
+    }
+}
+
+/// Whether two fields may be one under two names, and how alike the pair
+/// is: only fields of the same type on the same terms, a little less so the
+/// less their names have in common.
+fn renamed_field_similarity(prop1: &ClassProperty, prop2: &ClassProperty) -> Option<f64> {
+    (prop1.type_annotation == prop2.type_annotation
+        && prop1.is_static == prop2.is_static
+        && prop1.is_optional == prop2.is_optional)
+        .then(|| 0.8 + 0.2 * calculate_name_similarity(&prop1.name, &prop2.name))
+}
+
+/// Whether two methods may be one under two names, and how alike the pair
+/// is.
+fn renamed_method_similarity<'a>(
+    normalized1: &'a NormalizedMethod,
+    normalized2: &'a NormalizedMethod,
+    pairing: &MemberPairing,
+    similarities: &mut Similarities<'a>,
+) -> Option<f64> {
+    let (method1, method2) = (&normalized1.method, &normalized2.method);
+    // Tiered signature match: exact > shape-only > what they share. The
+    // shape tier leaves out what the parameters and the surrounding class
+    // are called, so methods that genuinely have the same shape but sit in
+    // renamed classes (UserBuilder.withName vs CustomerBuilder.withLabel)
+    // still register as similar.
+    let (shape1, shape2) =
+        (&normalized1.rename_tolerant_signature, &normalized2.rename_tolerant_signature);
+    let signatures = if method1.signature == method2.signature
+        && method1.parameter_names == method2.parameter_names
+    {
+        1.0
+    } else if shape1 == shape2 {
+        0.85
+    } else {
+        0.4 + 0.4 * similarities.of_types(shape1, shape2)
+    };
+    let names = calculate_name_similarity(&method1.name, &method2.name);
+    let mut similarity = 0.6 * signatures + 0.4 * names;
+    // Identical canonical body fingerprints are the strongest duplicate
+    // signal there is: a full method rename (`addSample` → `recordPoint`)
+    // leaves no lexical overlap for the name term, but two methods that
+    // parse to the same canonical tree DO the same thing. Let the body
+    // evidence dominate the name evidence instead of averaging with it —
+    // but only when the signatures agree (exactly or in shape): the
+    // fingerprint tree carries no TypeScript type annotations, so `(input:
+    // string) => string` and `(input: number) => string` around the same
+    // body hash identically while exposing different public contracts.
+    if signatures >= 0.85 && is_same_body(method1, method2, pairing) {
+        similarity = similarity.max(0.95);
+    }
+    // Threshold tuned so a same-shape method whose name has some lexical
+    // overlap with the original (`withName` vs `withLabel` share a `with`
+    // prefix) registers, but a structurally different method with a
+    // tangentially similar name does not.
+    (similarity >= 0.65).then_some(similarity)
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn calculate_structural_similarity<'a>(
+    class1: &'a NormalizedClass,
+    class2: &'a NormalizedClass,
+    similarities: &mut Similarities<'a>,
+) -> f64 {
     // class1 field → class2 field, for the constructor-wiring check.
-    let mut field_pairing: HashMap<String, String> = HashMap::new();
+    let mut field_pairing: HashMap<&str, &str> = HashMap::new();
+    // The same for every member, for what the methods do with them.
+    let mut pairing = MemberPairing::between(class1, class2);
 
     // Properties: two-phase matching.
     //
@@ -434,196 +502,115 @@ fn calculate_structural_similarity(class1: &NormalizedClass, class2: &Normalized
     // refactors so this is the primary signal. Members are keyed by name
     // and runtime surface; a same-named static/instance pair still matches
     // here, at the surface discount.
-    //
-    // Phase 2 — fuzzy by type for the leftovers. A common refactor pattern
-    // is renaming a private storage field (`store` → `items` between two
-    // cache classes); strict-name matching scores those as a full mismatch
-    // which then drowns out an otherwise-identical method surface. Pairing
-    // unmatched properties by type — and crediting them as partial matches
-    // — recovers that signal without falsely matching properties of
-    // unrelated types.
     let mut property_score = 0.0;
-    let property_total_count = (class1.properties.len() + class2.properties.len()) as f64;
-    let mut matched_in_class1: HashSet<&str> = HashSet::new();
-    let mut matched_in_class2: HashSet<&str> = HashSet::new();
-
-    for (key1, key2) in match_member_keys(&class1.properties, &class2.properties) {
-        let normalized1 = &class1.properties[key1];
-        let normalized2 = &class2.properties[key2];
+    let properties = KeyedMembers::of(&class1.properties, &class2.properties);
+    for (normalized1, normalized2) in &properties.pairs {
         let (prop1, prop2) = (&normalized1.property, &normalized2.property);
-        let modifier_factor = property_modifier_factor(prop1, prop2);
         // Class-reference types tolerate renames: `repo: InvoiceRepo`
         // and `repo: ReceiptRepo` are the same dependency slot in two
         // renamed class families (the same placeholdering the fuzzy
         // method matcher applies to signatures). Primitive types are
         // untouched — `count: number` vs `count: string` stays a
-        // genuine mismatch.
-        if prop1.type_annotation == prop2.type_annotation
-            || normalized1.rename_tolerant_type == normalized2.rename_tolerant_type
-        {
-            // Strict match — credit both class1 and class2 sides.
-            property_score += 2.0 * modifier_factor;
-        } else {
-            // Same name, different type — partial match.
-            property_score += 1.4 * modifier_factor;
-        }
+        // genuine mismatch, worth a partial match.
+        let types_agree = normalized1.rename_tolerant_type == normalized2.rename_tolerant_type;
+        let credit = if types_agree { 2.0 } else { 1.4 };
+        property_score += credit * property_modifier_factor(prop1, prop2);
+        pairing.pair(prop1.member(), prop2.member());
         if !prop1.is_static && !prop2.is_static {
-            field_pairing.insert(prop1.name.clone(), prop2.name.clone());
+            field_pairing.insert(&prop1.name, &prop2.name);
         }
-        matched_in_class1.insert(key1);
-        matched_in_class2.insert(key2);
+    }
+    let methods = KeyedMembers::of(&class1.methods, &class2.methods);
+    for (normalized1, normalized2) in &methods.pairs {
+        pairing.pair(normalized1.method.member(), normalized2.method.member());
     }
 
-    let leftovers_class1 = sorted_leftovers(&class1.properties, &matched_in_class1);
-    let leftovers_class2 = sorted_leftovers(&class2.properties, &matched_in_class2);
-
-    // Greedy best-match by type for the leftovers. This is N×M but class
-    // properties are typically a handful so the quadratic factor is fine.
-    let mut leftover_consumed_class2: HashSet<&str> = HashSet::new();
-    for name1 in &leftovers_class1 {
-        let prop1 = &class1.properties[*name1].property;
-        let mut best_match: Option<(&str, f64)> = None;
-        for name2 in &leftovers_class2 {
-            if leftover_consumed_class2.contains(name2) {
-                continue;
-            }
-            let prop2 = &class2.properties[*name2].property;
-            // Score: type match dominates, name similarity tie-breaks.
-            let type_match = if prop1.type_annotation == prop2.type_annotation {
-                1.0
-            } else if !prop1.type_annotation.is_empty() && !prop2.type_annotation.is_empty() {
-                // Both annotated but mismatched: weak partial credit if the
-                // annotation strings share a non-trivial prefix (e.g.
-                // `Map<string, A>` vs `Map<string, B>`).
-                let shared_prefix = prop1
-                    .type_annotation
-                    .chars()
-                    .zip(prop2.type_annotation.chars())
-                    .take_while(|(a, b)| a == b)
-                    .count();
-                let max_len = prop1
-                    .type_annotation
-                    .chars()
-                    .count()
-                    .max(prop2.type_annotation.chars().count())
-                    .max(1) as f64;
-                (shared_prefix as f64 / max_len).min(0.6)
-            } else {
-                0.4
-            };
-            let name_sim = calculate_name_similarity(&prop1.name, &prop2.name);
-            // Same runtime-surface and optionality rules as the strict
-            // pass: a static field is not a rename of an instance field.
-            let score =
-                (0.8 * type_match + 0.2 * name_sim) * property_modifier_factor(prop1, prop2);
-            if best_match.is_none_or(|(_, b)| score > b) {
-                best_match = Some((name2, score));
-            }
-        }
-        if let Some((name2, score)) = best_match {
-            if score >= 0.7 {
-                // Credit it as a rename match — both sides count.
-                property_score += 2.0 * score;
-                leftover_consumed_class2.insert(name2);
-                let prop2 = &class2.properties[name2].property;
-                if !prop1.is_static && !prop2.is_static {
-                    field_pairing.insert(prop1.name.clone(), prop2.name.clone());
-                }
-            }
+    // Phase 2 — by type for the leftovers. A common refactor pattern is
+    // renaming a private storage field (`store` → `items` between two
+    // cache classes); strict-name matching scores those as a full mismatch
+    // which then drowns out an otherwise-identical method surface. Pairing
+    // unmatched properties by type — and crediting them as partial matches
+    // — recovers that signal without falsely matching properties of
+    // unrelated types.
+    //
+    // Fields that the two constructors fill from the same parameter, or that
+    // methods of one name use in the same places, are the same field
+    // whatever they are called: among fields of one type that decides
+    // first, the names second.
+    let uses: Vec<Vec<SharedUses>> = properties
+        .leftovers1
+        .iter()
+        .map(|field1| {
+            let fields2 = properties.leftovers2.iter();
+            fields2
+                .map(|field2| {
+                    let fields = (&field1.property, &field2.property);
+                    SharedUses::of(fields, (class1, class2), &methods.pairs)
+                })
+                .collect()
+        })
+        .collect();
+    let pairs =
+        best_assignment(properties.leftovers1.len(), properties.leftovers2.len(), |left, right| {
+            let prop1 = &properties.leftovers1[left].property;
+            let prop2 = &properties.leftovers2[right].property;
+            let SharedUses { wired, used } = uses[left][right];
+            renamed_field_similarity(prop1, prop2)
+                .map_or(0.0, |similarity| similarity + (wired + used) as f64)
+        });
+    for (left, right) in pairs {
+        let prop1 = &properties.leftovers1[left].property;
+        let prop2 = &properties.leftovers2[right].property;
+        // Credit it as a rename match — both sides count. Where a method
+        // shows that the two are one, their names take nothing off it.
+        let similarity = renamed_field_similarity(prop1, prop2).unwrap_or_default();
+        let shown = if uses[left][right].used > 0 { 0.95 } else { 0.0 };
+        property_score += 2.0 * similarity.max(shown);
+        pairing.pair(prop1.member(), prop2.member());
+        if !prop1.is_static && !prop2.is_static {
+            field_pairing.insert(&prop1.name, &prop2.name);
         }
     }
 
-    // Check methods — same two-phase matching strategy so renamed methods
-    // (e.g. `findById` → `lookupById`) still register as related.
-    let method_total_count = (class1.methods.len() + class2.methods.len()) as f64;
+    // Methods — same two-phase matching strategy so renamed methods
+    // (e.g. `findById` → `lookupById`) still register as related. The
+    // leftovers first: which of them are one says what a call of
+    // `this.lookupById` in the others is.
+    let alike: Vec<Vec<Option<f64>>> = methods
+        .leftovers1
+        .iter()
+        .map(|left| {
+            let rights = methods.leftovers2.iter();
+            rights
+                .map(|right| renamed_method_similarity(left, right, &pairing, similarities))
+                .collect()
+        })
+        .collect();
+    let renamed =
+        best_assignment(methods.leftovers1.len(), methods.leftovers2.len(), |left, right| {
+            let (method1, method2) = (methods.leftovers1[left], methods.leftovers2[right]);
+            alike[left][right]
+                .map_or(0.0, |similarity| method_credit(similarity, method1, method2, &pairing))
+        });
+    for &(left, right) in &renamed {
+        let (method1, method2) =
+            (&methods.leftovers1[left].method, &methods.leftovers2[right].method);
+        pairing.pair(method1.member(), method2.member());
+    }
+
     let mut method_score = 0.0;
-    let mut method_matched_in_class1: HashSet<&str> = HashSet::new();
-    let mut method_matched_in_class2: HashSet<&str> = HashSet::new();
-
-    for (key1, key2) in match_member_keys(&class1.methods, &class2.methods) {
-        let normalized1 = &class1.methods[key1];
-        let normalized2 = &class2.methods[key2];
+    for (left, right) in &methods.pairs {
         // Parameter renames (`findById(id)` vs `findById(key)`) are
-        // neutral refactors — when the name matches and the
-        // name-stripped signatures agree, credit a full match instead
-        // of the partial-mismatch rate.
-        let agreement = method_agreement_factor(&normalized1.method, &normalized2.method);
-        let signatures_agree = normalized1.signature == normalized2.signature
-            || normalized1.rename_tolerant_signature == normalized2.rename_tolerant_signature;
-        let credit = if signatures_agree { 2.0 } else { 1.4 };
-        method_score += credit * agreement;
-        method_matched_in_class1.insert(key1);
-        method_matched_in_class2.insert(key2);
+        // neutral refactors — a signature carries no names, and when the
+        // method's own matches and the signatures agree, it is a full
+        // match instead of a partial one.
+        let agree = left.rename_tolerant_signature == right.rename_tolerant_signature;
+        method_score += method_credit(if agree { 1.0 } else { 0.7 }, left, right, &pairing);
     }
-
-    let method_leftovers_class1 = sorted_leftovers(&class1.methods, &method_matched_in_class1);
-    let method_leftovers_class2 = sorted_leftovers(&class2.methods, &method_matched_in_class2);
-
-    let mut method_leftover_consumed: HashSet<&str> = HashSet::new();
-    for name1 in &method_leftovers_class1 {
-        let normalized1 = &class1.methods[*name1];
-        let method1 = &normalized1.method;
-        let mut best_match: Option<(&str, f64)> = None;
-        for name2 in &method_leftovers_class2 {
-            if method_leftover_consumed.contains(name2) {
-                continue;
-            }
-            let normalized2 = &class2.methods[*name2];
-            let method2 = &normalized2.method;
-            // Tiered signature match: exact > param-shape-only > nothing.
-            // The "param-shape" tier strips identifier names from
-            // parameters and the surrounding-class name from the return
-            // type, so methods that genuinely have the same shape but
-            // sit in renamed classes (UserBuilder.withName vs
-            // CustomerBuilder.withLabel) still register as similar.
-            let sig_match = if normalized1.signature == normalized2.signature {
-                1.0
-            } else if normalized1.rename_tolerant_signature == normalized2.rename_tolerant_signature
-            {
-                0.85
-            } else {
-                let name_overlap = normalized_signature_overlap(
-                    &normalized1.rename_tolerant_signature,
-                    &normalized2.rename_tolerant_signature,
-                );
-                0.4 + 0.4 * name_overlap
-            };
-            let name_sim = calculate_name_similarity(&method1.name, &method2.name);
-            let mut score = 0.6 * sig_match + 0.4 * name_sim;
-            // Identical canonical body fingerprints are the strongest
-            // duplicate signal there is: a full method rename
-            // (`addSample` → `recordPoint`) leaves no lexical overlap for
-            // the name term, but two methods that parse to the same
-            // canonical tree DO the same thing. Let the body evidence
-            // dominate the name evidence instead of averaging with it —
-            // but only when the signatures agree (exactly or after the
-            // fuzzy name-stripping): the fingerprint tree carries no
-            // TypeScript type annotations, so `(input: string) => string`
-            // and `(input: number) => string` around the same body hash
-            // identically while exposing different public contracts.
-            let fingerprints_match = matches!(
-                (method1.body_fingerprint, method2.body_fingerprint),
-                (Some(fp1), Some(fp2)) if fp1 == fp2
-            );
-            if fingerprints_match && sig_match >= 0.85 {
-                score = score.max(0.95);
-            }
-            if best_match.is_none_or(|(_, b)| score > b) {
-                best_match = Some((name2, score));
-            }
-        }
-        if let Some((name2, score)) = best_match {
-            // Threshold tuned so a same-shape method whose name has
-            // some lexical overlap with the original (`withName` vs
-            // `withLabel` share a `with` prefix) registers, but a
-            // structurally different method with a tangentially similar
-            // name does not.
-            if score >= 0.65 {
-                let method2 = &class2.methods[name2].method;
-                method_score += 2.0 * score * method_agreement_factor(method1, method2);
-                method_leftover_consumed.insert(name2);
-            }
-        }
+    for (left, right) in renamed {
+        let similarity = alike[left][right].unwrap_or_default();
+        let (method1, method2) = (methods.leftovers1[left], methods.leftovers2[right]);
+        method_score += method_credit(similarity, method1, method2, &pairing);
     }
 
     // `implements` clauses are declared elements of the class shape: an
@@ -649,7 +636,10 @@ fn calculate_structural_similarity(class1: &NormalizedClass, class2: &Normalized
     // Calculate overall structural similarity. Each side counts once, so
     // a "complete match" pair contributes 2 to the score and 2 to the
     // denominator — leaving the ratio at 1.0 for an exact match.
-    let member_count = property_total_count + method_total_count;
+    let member_count = (class1.properties.len()
+        + class2.properties.len()
+        + class1.methods.len()
+        + class2.methods.len()) as f64;
     let total_elements = member_count + unmatched_implements as f64 + 2.0 * miswired as f64;
     let matched_elements = property_score + method_score;
 
@@ -666,8 +656,8 @@ fn calculate_structural_similarity(class1: &NormalizedClass, class2: &Normalized
         // elsewhere (inherited members, `super` dispatch, `instanceof`
         // identity): `class AuditLog extends EventEmitter { … }` is not a
         // duplicate of a standalone class with the same own members, nor
-        // of one that extends `Readable`. Only the same base — as written,
-        // type arguments included — leaves the score alone.
+        // of one that extends `Readable`. Only the same base — type
+        // arguments included — leaves the score alone.
         if class1.extends != class2.extends {
             ratio *= 0.7;
         }
@@ -696,10 +686,12 @@ pub fn find_similar_classes(classes: &[ClassDefinition], threshold: f64) -> Vec<
         .map(|class| (class, normalize_class(class)))
         .collect();
 
+    let arena = Allocator::default();
+    let mut similarities = Similarities::new(&arena);
     let mut similar_pairs = Vec::new();
     for (i, (class1, normalized1)) in candidates.iter().enumerate() {
         for (class2, normalized2) in &candidates[i + 1..] {
-            let result = compare_normalized_classes(normalized1, normalized2);
+            let result = compare_normalized_classes(normalized1, normalized2, &mut similarities);
             if result.similarity >= threshold {
                 similar_pairs.push(SimilarClassPair {
                     class1: (*class1).clone(),
@@ -723,6 +715,29 @@ mod tests {
         let classes1 = extract_classes_from_code(source1, "a.ts").unwrap();
         let classes2 = extract_classes_from_code(source2, "b.ts").unwrap();
         compare_classes(&classes1[0], &classes2[0])
+    }
+
+    #[test]
+    fn a_static_member_is_not_what_an_instance_inherits() {
+        // `this.foo` is the field of `Base` in both.
+        let store = |own: &str| {
+            format!(
+                "class Store extends Base {{
+                   private static {own} = 0;
+                   read(): number {{ return this.foo; }}
+                 }}"
+            )
+        };
+        let same = compare_sources(&store("bar"), &store("bar"));
+        let renamed = compare_sources(&store("foo"), &store("bar"));
+        assert!((same.similarity - 1.0).abs() < 1e-9, "got {}", same.similarity);
+        assert!(renamed.similarity > 0.9, "got {}", renamed.similarity);
+        // A static method that reads the static field does something else.
+        let count = |read: &str| {
+            format!("class Count {{ static a = 0; a = 0; b = 0; {read}(): number {{ return this.a; }} }}")
+        };
+        let surfaces = compare_sources(&count("get"), &count("static get"));
+        assert!(surfaces.similarity < 0.85, "got {}", surfaces.similarity);
     }
 
     #[test]
@@ -1325,5 +1340,123 @@ export declare class OptionalStore {
             "matching names plus the same member still pass, got {}",
             related.similarity
         );
+    }
+
+    /// Two classes of two fields and a constructor that stores both.
+    fn frame(name: &str, fields: (&str, &str), methods: &str) -> String {
+        let (first, second) = fields;
+        format!(
+            "export class {name} {{
+               private {first}: number;
+               private {second}: number;
+               constructor(a: number, b: number) {{ this.{first} = a; this.{second} = b; }}
+               {methods}
+             }}"
+        )
+    }
+
+    #[test]
+    fn members_in_the_place_of_other_members_are_a_difference() {
+        // A method body used to be compared with every `this.<field>` alike:
+        // a ratio and its reciprocal were one method.
+        let ratio = frame(
+            "Frame",
+            ("width", "height"),
+            "ratio(): number { return this.width / this.height; }
+             area(): number { return this.width * this.height; }",
+        );
+        let reciprocal = frame(
+            "Panel",
+            ("width", "height"),
+            "ratio(): number { return this.height / this.width; }
+             area(): number { return this.width * this.height; }",
+        );
+        let twisted = compare_sources(&ratio, &reciprocal);
+        assert!(twisted.structural_similarity < 0.95, "got {}", twisted.structural_similarity);
+        assert!(twisted.structural_similarity > 0.8, "one method of four members");
+
+        // One field in the place of two.
+        let square = frame(
+            "Square",
+            ("width", "height"),
+            "ratio(): number { return this.width / this.width; }
+             area(): number { return this.width * this.height; }",
+        );
+        assert!(compare_sources(&ratio, &square).structural_similarity < 0.95);
+
+        // Inherited members are known by their names.
+        let emits = |event: &str| {
+            format!(
+                "export class Source extends Emitter {{
+                   private size = 0;
+                   open(): void {{ this.size += 1; this.{event}(this.size); }}
+                 }}"
+            )
+        };
+        let same = compare_sources(&emits("emit"), &emits("emit"));
+        assert!((same.structural_similarity - 1.0).abs() < 1e-9);
+        assert!(compare_sources(&emits("emit"), &emits("off")).structural_similarity < 0.8);
+    }
+
+    #[test]
+    fn renamed_members_are_told_apart_by_what_uses_them() {
+        // The names say nothing — or the wrong thing: `heightPx` is the
+        // first of the two, the way `width` is.
+        let named = frame(
+            "Frame",
+            ("width", "height"),
+            "ratio(): number { return this.width / this.height; }
+             scaled(k: number): number { return this.ratio() * k; }",
+        );
+        for fields in [("a", "b"), ("heightPx", "widthPx")] {
+            let (first, second) = fields;
+            let renamed = frame(
+                "Panel",
+                fields,
+                &format!(
+                    "aspect(): number {{ return this.{first} / this.{second}; }}
+                     scaled(k: number): number {{ return this.aspect() * k; }}"
+                ),
+            );
+            let result = compare_sources(&named, &renamed);
+            // Less than one for the names alone: every body agrees.
+            assert!(
+                result.structural_similarity > 0.88,
+                "{fields:?}: got {}",
+                result.structural_similarity
+            );
+        }
+        // Without a constructor, the methods alone tell.
+        let queue = |first: &str, second: &str| {
+            format!(
+                "export class Queue {{
+                   private {first}: string[] = [];
+                   private {second}: string[] = [];
+                   push(item: string): void {{ this.{first}.push(item); }}
+                   flip(): void {{ this.{second} = this.{first}; this.{first} = []; }}
+                 }}"
+            )
+        };
+        let result = compare_sources(&queue("inbox", "outbox"), &queue("outgoing", "incoming"));
+        assert!(result.structural_similarity > 0.9, "got {}", result.structural_similarity);
+    }
+
+    #[test]
+    fn members_are_matched_as_a_whole() {
+        // One after the other, `load` took `reload` — the closest name —
+        // and left `loadAll` with a method that returns something else.
+        let left = "export class A {
+            private at = 0;
+            load(id: string): Row { return this.read(id); }
+            loads(id: string): Row[] { return this.scan(id); }
+        }";
+        let right = "export class B {
+            private at = 0;
+            reload(id: string): Row { return this.read(id); }
+            reloads(id: string): Row[] { return this.scan(id); }
+        }";
+        let (forward, backward) = (compare_sources(left, right), compare_sources(right, left));
+        assert!((forward.similarity - backward.similarity).abs() < 1e-12);
+        assert!(forward.structural_similarity > 0.8, "got {}", forward.structural_similarity);
     }
 }

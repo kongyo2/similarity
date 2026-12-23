@@ -93,10 +93,24 @@ impl TreeNode {
     pub fn hash_structure(&self, hasher: &mut impl Hasher) {
         self.label.hash(hasher);
         self.kind.hash(hasher);
-        self.children.len().hash(hasher);
+        // As wide on every platform, unlike the length.
+        (self.children.len() as u64).hash(hasher);
         for child in &self.children {
             child.hash_structure(hasher);
         }
+    }
+
+    /// The number of the symbol of its function this node names, when it
+    /// does — `§3`, or `async §0` — with what the label says before it (see
+    /// [`crate::parser`]).
+    #[must_use]
+    pub fn local(&self) -> Option<(&str, u32)> {
+        let can_name_one = matches!(
+            self.kind,
+            "Identifier" | "BindingIdentifier" | "FunctionDeclaration" | "ClassDeclaration"
+        );
+        let (prefix, number) = self.label.split_once('§').filter(|_| can_name_one)?;
+        Some((prefix, number.parse().ok()?))
     }
 
     /// Whether two subtrees have the same shape, labels and kinds.
@@ -128,6 +142,15 @@ mod tests {
         assert_eq!(root.subtree_size(), 4);
         root.add_child(leaf("c", "Identifier"));
         assert_eq!(root.subtree_size(), 5, "the cached size is invalidated by add_child");
+    }
+
+    #[test]
+    fn a_node_that_names_a_local_knows_its_number() {
+        assert_eq!(TreeNode::new("§12", "Identifier").local(), Some(("", 12)));
+        assert_eq!(TreeNode::new("async §0", "FunctionDeclaration").local(), Some(("async ", 0)));
+        assert_eq!(TreeNode::new("section", "Identifier").local(), None);
+        assert_eq!(TreeNode::new("§12", "StringLiteral").local(), None);
+        assert_eq!(TreeNode::new("§", "Identifier").local(), None);
     }
 
     #[test]

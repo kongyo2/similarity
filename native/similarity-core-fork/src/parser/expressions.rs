@@ -9,6 +9,7 @@ use oxc_ast::ast::{
     UpdateOperator,
 };
 use oxc_span::GetSpan;
+use oxc_syntax::identifier::is_identifier_name;
 use std::rc::Rc;
 
 use super::jsx::{jsx_element_to_tree_node, jsx_fragment_to_tree_node};
@@ -22,7 +23,6 @@ use super::predicates::{
 };
 use super::statements::{class_declaration_to_tree_node, function_body_to_tree_node};
 use super::{leaf, make_node, stamp, strip_parentheses, ConversionContext};
-use crate::function_extractor::is_plain_identifier;
 use crate::tree::TreeNode;
 
 /// Canonicalization for expressions whose value is discarded (statement
@@ -1324,7 +1324,7 @@ pub(super) fn property_key_to_tree_node(
         // data, and twins that differ in such a key are parameterizable
         // duplicates like any that differ in a literal.)
         PropertyKey::StringLiteral(text)
-            if cx.canonical && is_plain_identifier(text.value.as_str()) =>
+            if cx.canonical && is_identifier_name(text.value.as_str()) =>
         {
             Some(leaf(text.value.as_str(), "Identifier"))
         }

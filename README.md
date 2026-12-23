@@ -27,7 +27,7 @@ apart.
 - **Built for automation**: a JSON report, exit codes for CI, a library
   API, and a Claude Code skill that turns the report into a refactoring
   plan.
-- **Measured**: a labeled corpus of 423 pairs, duplicates and lookalikes,
+- **Measured**: a labeled corpus of 475 pairs, duplicates and lookalikes,
   gates every change to the engine.
 
 A TypeScript-only fork of [mizchi/similarity](https://github.com/mizchi/similarity).
@@ -146,25 +146,33 @@ members in another order; only their names keep them from 1.000.
 
 | Mode | What is compared | What a finding says |
 | --- | --- | --- |
-| `functions` | Every function with a body: declarations, arrows and function expressions bound to a name, methods, accessors and constructors, arrow-valued class fields, members of object literals | Two functions are the same code up to renames and rewrites |
+| `functions` | Every function with a body: declarations; arrows and function expressions bound to a name by a variable, by an assignment (`module.exports.load = …`) or through the call they are handed to (`const load = memo(() => {…})`); methods, accessors and constructors; arrow-valued class fields; members of object literals | Two functions are the same code up to renames and rewrites |
 | `types` | Interfaces and type aliases | Two declarations describe the same shape |
 | `classes` | Class declarations and class expressions | Two classes have the same fields, methods and constructor |
 | `overlap` | Fragments inside functions, as written | A piece of code was pasted into functions that differ as a whole |
 
 All four run by default; `--modes` selects. A pair gets a similarity from 0
-to 1 and is reported from 0.8 (`--threshold`). Declarations without a body
-(overload signatures, `declare function`, `abstract` methods) are not
-compared: there is no code behind them.
+to 1 and is reported from 0.8 (`--threshold`). Declarations are found
+wherever they are: at the top level, in a block, in a function or a
+callback, in a `namespace` or in `declare global`. Two kinds are not
+compared: those without a body (overload signatures, `declare function`,
+`abstract` methods), which have no code behind them, and callbacks that
+nothing gives a name to, as in `app.get("/", (req, res) => {…})`.
 
 ## What counts as the same code
 
 Before two functions are compared, each is rewritten into a canonical
 form. The names a function declares itself (parameters, locals, inner
 functions, its own name) are replaced by their position, so a consistent
-rename changes nothing, however many identifiers it touches. The names it
-does not declare (imported helpers, globals, properties) are kept: which
-function is called is behavior. Then the spellings below are brought onto
-one shape.
+rename changes nothing, however many identifiers it touches. When one of
+the two functions declares more than the other, its names are matched by
+what takes whose place: a `const` more at the top of a copy leaves every
+variable below it what it was. What its callers know is matched the way
+they know it: a parameter by its place, unless its name or its type says
+that the copy takes them in another order, and what is taken out of one
+(`({ from, to }) => …`) by its key. The names a function does not declare
+(imported helpers, globals, properties) are kept: which function is called
+is behavior. Then the spellings below are brought onto one shape.
 
 ### Functions
 
@@ -205,7 +213,9 @@ like any other, so two components pair when their markup does.
 | --- | --- |
 | Declaration kind | an `interface` ⇔ a `type` alias with the same members (`--no-allow-cross-kind` turns this off) |
 | Members | the same members in any order; members under other names when their types line up |
-| Type spellings | `Array<T>` ⇔ `T[]`; `x?: T` ⇔ `x: T \| undefined`; a union in any order; `'a'` ⇔ `"a"`; type parameters under other names |
+| Type spellings | `Array<T>` ⇔ `T[]`; `ReadonlyArray<T>` ⇔ `readonly T[]`; `x?: T` ⇔ `x: T \| undefined`; `run(x: T): R` ⇔ `run: (x: T) => R`; a union or an intersection in any order; `[from: Date]` ⇔ `[Date]`; `'a'` ⇔ `"a"` |
+| Type parameters | under other names, also those of a method, a mapped type or an `infer` |
+| Types of values | `typeof userSchema` ⇔ `typeof accountSchema` when both constants hold the same value, written with the same types, as in the `z.infer<typeof …>` of a copied schema |
 | Aliases of a shape | `type F = (a: A) => R` ⇔ `interface F { (a: A): R }`; `Record<string, V>` ⇔ `{ [key: string]: V }`; `Base & { … }` ⇔ an interface that extends `Base` |
 
 ### Classes
@@ -213,7 +223,7 @@ like any other, so two components pair when their markup does.
 | Rewrite | Spellings that compare as equal |
 | --- | --- |
 | Members | fields and methods in any order |
-| Names | private fields under other names; class type parameters under other names (`ItemList<T> extends Collection<T>` ⇔ `EntryList<U> extends Collection<U>`); methods under other names when their bodies are the same code |
+| Names | private fields under other names, matched by the methods that use them; class type parameters under other names (`ItemList<T> extends Collection<T>` ⇔ `EntryList<U> extends Collection<U>`); methods under other names when their bodies are the same code |
 | Constructors | parameter properties ⇔ fields assigned in the constructor |
 
 ### What stays different
@@ -227,7 +237,9 @@ equal:
 | A builtin | `.map` and `.filter`, `Math.max` and `Math.min` |
 | A callee the function does not declare | `sendEmail(…)` and `sendSms(…)` |
 | An operator | `*` and `/`, `&&` and `\|\|`, `<` and `<=`, `??` and `\|\|`, `&&=` and `\|\|=`, `== null` and `=== null` |
-| The order of operands | `a - b` and `b - a`, `n < limit` and `limit < n` |
+| The order of operands | `a - b` and `b - a`, `n < limit` and `limit < n`, `move(from, to)` and `move(to, from)` |
+| A condition | `if (ready) { start(); }` and `if (!ready) { start(); }` |
+| A variable or a property | `return total` and `return fee`, `invoice.paid` and `invoice.due`; `open(from); close(to)` and `open(to); close(from)`; an ascending and a descending order |
 | A boundary | `.at(-1)` and `.at(0)`, `.slice(0, n)` and `.slice(n)`, `xs.length > 0` and `xs.length > 1`, `includes(x)` and `indexOf(x) > 0` |
 | Optionality | `a?.b` and `a.b`; `typeof x === "undefined"` and `x === undefined` for a global `x` |
 | The loop | `for…of` and `for…in`; `while` and `do…while`; an added `break`; a `return` in a `forEach` callback and a `return` in a loop; a loop that reads `xs[i]` and one that writes it |
@@ -241,35 +253,43 @@ a promise: a `Promise<…>` return type, a returned `Promise.resolve(…)`, or
 the `.then` chain the other one awaits.
 
 How far below 1.000 such a pair lands depends on how much else the two
-functions share. Two rules keep the most telling differences out of a
-default report whatever the size of the functions, and a third lowers the
-score:
+functions share. These rules keep the most telling differences out of a
+default report, the first two whatever the size of the functions:
 
 - **A substitution caps the score at 0.75.** When each function uses
   something the other does not use at all (a free name such as a callee or
   a builtin method, an operator, an index passed to `at` or `slice`, the
   direction of a string fold), or applies `-`, `/`, `<` and their kin to
-  the same operands the other way round, the pair scores at most 0.75, and
-  less the more such atoms differ.
+  the same operands in another way (the other way round, or `<=` for `<`),
+  the pair scores at most 0.75, and less the more such places there are.
 - **A different loop or call contract caps it at 0.72**: another kind of
   loop, a `break` or `continue` only one side has, `async` against sync, a
   generator against a plain function.
+- **One thing in the place of another caps it by its share.** Both
+  functions may use both and still not do the same: one of three calls of
+  `begin` is a call of `commit`, two arguments change places, `total` is
+  returned where `fee` was, a condition is turned around. (A statement or
+  a property that is elsewhere in the same list has only moved.) That caps
+  the score at 0.75 too, until the function is so large that it is a detail:
+  with more than 80 names and operators to one such place the cap rises,
+  and at 100 it is 0.8.
 - **Dependent statements in another order cost 15%.**
 
 Everything else is priced by the size of the difference. Something only
 one of the two functions has, such as an added call or an added `?.`, is
-not a substitution but a copy that grew (see below). And a swap the first
-rule cannot see, such as `*` turned into `/` in a function that uses both
-elsewhere, is scored on the trees alone. So 1.000 says the canonical trees
-are identical; a pair below it deserves a look at what differs before the
-two are merged.
+not a substitution but a copy that grew (see below). Neither is another
+key by which a function takes its own parameter apart, `{ onOpen }` for
+`{ onClose }`: that is a name its callers chose (two keys that both
+functions have, each used as the other, are another matter). So 1.000 says
+the canonical trees are identical; a pair below it deserves a look at what
+differs before the two are merged.
 
 In type and class mode a difference is priced by the member it is in:
 
 | Mode | Counts as a difference |
 | --- | --- |
-| `types` | a different payload (`Promise<ShopUser>` and `Promise<ShopOrder>`); swapped type arguments (`Map<K, V>` and `Map<V, K>`); an index signature against a concrete member; another `extends` clause, type arguments included (`Box<string>` and `Box<number>`); the same generic under another qualifier (`React.ComponentType<P>` and `Preact.ComponentType<P>`); the `kind` literal of a discriminated-union variant; an optional member against a required one |
-| `classes` | another base class, or a base class only one side has; an `implements` clause only one side has; a static member against its instance namesake; an optional member against a required one; constructors that store the same parameters in different fields; a constructor that does more than store its parameters |
+| `types` | a different payload (`Promise<ShopUser>` and `Promise<ShopOrder>`); swapped type arguments (`Map<K, V>` and `Map<V, K>`); an index signature against a concrete member; another `extends` clause, type arguments included (`Box<string>` and `Box<number>`); the same generic under another qualifier (`React.ComponentType<P>` and `Preact.ComponentType<P>`); a list of either type and one or a list (`(A \| B)[]` and `A \| B[]`); a conditional type on another condition; the type of a constant that holds another value; the `kind` literal of a discriminated-union variant; an optional member against a required one |
+| `classes` | another base class, or a base class only one side has; an `implements` clause only one side has; a static member against its instance namesake; an optional member against a required one; constructors that store the same parameters in different fields; a constructor that does more than store its parameters; methods that use two fields in each other's place (`width / height` and `height / width`) |
 
 Shapes too small to be evidence do not pair on structure alone: two types
 of one or two members that share nothing but primitive types
@@ -297,6 +317,8 @@ these score low:
   and a sequence of `await`s
 - a loop over `Object.keys` and a loop over `Object.entries`
 - `x == null ? undefined : x.y` and `x?.y`
+- a name taken from a namespace and the same name imported on its own
+  (`React.useState` and `useState`, `React.ReactNode` and `ReactNode`)
 
 ## Reading the report
 
@@ -338,7 +360,8 @@ Total pairs: 9 (9 in 3 clusters, 0 standalone)
 - **A location** is `path:startLine-endLine name`. The name is the path to
   the declaration: a member under its class or object (`Repo.save`,
   `Repo.constructor`, `handlers.onSave`), a declaration in a namespace
-  under the namespace (`Legacy.Options`, `Legacy.Repo.save`). In the
+  under the namespace (`Legacy.Options`, `Legacy.Repo.save`), a function
+  that is assigned under what it is assigned to (`exports.load`). In the
   overlap section the lines are those of the fragment and the name is the
   function that holds it.
 - **A cluster** is connected through reported pairs, so two of its members
@@ -563,16 +586,16 @@ The options are those of the command line in camel case: `modes`,
 
 ## Accuracy
 
-The engine is held to a labeled corpus in [`bench/`](bench): 423 pairs of
+The engine is held to a labeled corpus in [`bench/`](bench): 475 pairs of
 declarations, each labeled as a duplicate that a refactoring plan must see
-(254) or as a lookalike it must not flag (169). At the default settings
+(275) or as a lookalike it must not flag (200). At the default settings
 every pair is classified correctly:
 
 | Mode | Labeled pairs | Classified correctly |
 | --- | ---: | ---: |
-| `functions` | 269 | 269 |
-| `types` | 110 | 110 |
-| `classes` | 44 | 44 |
+| `functions` | 296 | 296 |
+| `types` | 130 | 130 |
+| `classes` | 49 | 49 |
 
 `npm run bench:accuracy` prints the report that is kept in
 [`docs/accuracy-benchmark.md`](docs/accuracy-benchmark.md), and the test
@@ -583,8 +606,29 @@ The corpus is a regression gate, not a sample of real code. It pins the
 rewrites and the lookalikes listed above, so a full score says that
 nothing the engine is known to handle has broken; it does not estimate
 precision or recall on another codebase. Overlap mode is not part of the
-corpus and is covered by unit tests. What each release changed, on the
-corpus and on real codebases, is in the [changelog](CHANGELOG.md).
+corpus and is covered by unit tests.
+
+For function mode there is a second measure, on code nobody wrote for it.
+`npm run bench:mutation -- <directories>` takes functions of 5 to 60 lines
+out of a codebase, changes one thing in each, and compares the original
+with the changed one. A *twin* has another name, operator, variable or
+order of arguments in one place, or does with either of two parameters
+what the original does with the other: it does something else and should
+not be reported. A *copy* has a statement or a parameter more, or its
+parameters in another order: it is what the report is for. On the sources
+of 21 npm packages (the changelog lists them, and what they had a say in):
+
+| Made from real functions | Pairs | Reported |
+| --- | ---: | ---: |
+| Twins | 11,418 | 0.5% |
+| Copies of functions of 10 to 60 lines | 4,217 | 97.1% |
+| Copies of functions of 5 to 9 lines | 1,755 | 70.5% |
+
+In a function of three statements one more is a quarter of it, which is
+where the copies that are not reported come from.
+
+What each release changed, on the corpus and on real codebases, is in the
+[changelog](CHANGELOG.md).
 
 ## Performance
 
@@ -593,23 +637,26 @@ publish to npm:
 
 | Sources | Files | Time |
 | --- | ---: | ---: |
-| `rxjs@7.8.2`, `src` | 251 | 0.2 s |
-| `@reduxjs/toolkit@2.16.0`, `src` | 107 | 0.5 s |
-| `zod@4.6.7`, `src` | 332 | 2.9 s |
-| `effect@4.2.1`, `src` | 904 | 29 s |
+| `rxjs@7.8.2`, `src` | 251 | 0.4 s |
+| `@reduxjs/toolkit@2.16.0`, `src` | 107 | 0.8 s |
+| `zod@4.6.7`, `src` | 332 | 28 s |
+| `effect@4.2.1`, `src` | 904 | 65 s |
 
-Measured on a 4-core 2.3 GHz Xeon with Node.js 22, best of several runs,
-without the start of the Node.js process. The time follows the number and
+Measured on a shared 4-core 2.8 GHz Xeon with Node.js 22, without the
+start of the Node.js process. The time follows the number and
 the size of the declarations rather than the number of files: every mode
 compares candidates pairwise, after bounds and indexes have ruled out
-most of them. On a large codebase run the modes you need. In `effect`,
-type mode takes more than half of the run.
+most of them. What is left in function mode, the pairs that are about to
+be reported, are laid over each other node by node; many near-identical
+functions of a hundred lines, like the fifty locales of `zod`, are what
+takes the longest. On a large codebase run the modes you need and exclude
+generated code.
 
 ## How it works
 
-1. **Parse.** Each file is parsed once with [oxc](https://oxc.rs), and the
-   functions, types and classes of all modes are extracted from that one
-   tree.
+1. **Parse.** Each file is parsed once with [oxc](https://oxc.rs), and one
+   walk over the tree finds the functions, types and classes of all modes,
+   wherever the grammar lets them be.
 2. **Canonicalize.** A function becomes a tree in which the names it
    declares are positions and the spellings listed above have one shape.
    A function with a collecting loop keeps a second tree in which the
@@ -624,18 +671,33 @@ type mode takes more than half of the run.
    costs 0.3, an operator or a literal 0.6, a node by one of another kind
    0.9, and one builtin method by another nearly as much as deleting and
    inserting it.
-4. **Score.** The similarity is TSED: `max(1 − δ / MaxNodes(G1, G2), 0)`.
-   It is lowered for short functions, capped for substituted atoms and
-   different contracts, and discounted for dependent statements in another
-   order (see [What stays different](#what-stays-different)).
-5. **Types and classes** are compared member by member: by name first,
-   then renamed members by their types. Class methods carry a fingerprint
-   of their canonical body, so equal signatures do not hide different
-   bodies and other names do not hide equal ones.
-6. **Overlap** hashes every subtree of every function as written and
+4. **Match the names.** The distance says how much two trees differ, not in
+   what. When two functions do not declare the same locals, their trees are
+   laid over each other with all locals alike, along the cheapest edit
+   script between them ([APTED](https://crates.io/crates/apted)), and each
+   local is matched with the one it shares the most places with, as long as
+   that leaves their callers the parameters and keys they know. The trees
+   in the same names, laid over each other again, then say what stands in
+   the place of what. A script keeps to the order of the nodes; statements,
+   properties and operands that have changed places are laid over
+   themselves.
+5. **Score.** The similarity is TSED: `max(1 − δ / MaxNodes(G1, G2), 0)`.
+   It is lowered for short functions, capped for substituted atoms,
+   replaced names and different contracts, and discounted for dependent
+   statements in another order (see
+   [What stays different](#what-stays-different)).
+6. **Types and classes** are compared member by member: by name first,
+   then the members that are left by the pairing that fits best as a
+   whole. The type of a member is a syntax tree too, brought onto one
+   spelling and compared part by part, each part weighted by its size.
+   Class methods carry a fingerprint of their canonical body, so equal
+   signatures do not hide different bodies and other names do not hide
+   equal ones, and what a method does with which field tells the fields
+   apart.
+7. **Overlap** hashes every subtree of every function as written and
    answers from an index over all functions which fragments of 8 to 30
    nodes two functions share.
-7. **Cluster.** In each mode the reported pairs are grouped into their
+8. **Cluster.** In each mode the reported pairs are grouped into their
    connected components; those of three or more members are the clusters.
 
 ## Development
@@ -665,6 +727,7 @@ and the command line load it from. `npm test` includes the accuracy gate.
 | `npm run lint`, `npm run typecheck` | ESLint and `tsc --noEmit` |
 | `cargo test --manifest-path native/Cargo.toml --workspace` | The unit tests of the engine |
 | `npm run bench:accuracy:report` | Rewrites `docs/accuracy-benchmark.md` |
+| `npm run bench:mutation -- <directories>` | Makes twins and copies out of the functions there and prints which are reported; `--wrong` lists the others |
 | `npm pack`, then `npm run test:package -- <tarball>` | Installs the tarball into an empty project and uses it the way a user gets it |
 
 CI runs the linters, the type check, both test suites and the package
@@ -690,13 +753,18 @@ which a deleted node hands its children to its parent. This project
 computes a top-down distance instead, in which a node is matched with a
 node at its own depth (with the one exception for statements inside an
 `if` or a `try`), and adds the canonical form, the caps and the size
-adjustment described above.
+adjustment described above. APTED takes part in another place: the edit
+script it gives next to the distance tells which local of one function is
+which of the other, and what is replaced by what. What has moved is looked
+for the way GumTree does, by what two nodes have in common. That copies
+are the same up to a systematic substitution of names goes back to Baker's
+`dup`.
 
 Song et al. find that the weights of the three edit operations influence
 the metric and note that the best setting may differ between languages.
 The weights used here (rename 0.3, delete 1.0, insert 1.0) are calibrated
 on the labeled corpus: every setting in rename 0.2–0.4 × delete and insert
-0.8–1.0 classifies all 423 pairs correctly.
+0.8–1.0 classifies all 475 pairs correctly.
 
 Which rewrites keep behavior, and which lookalikes do not, follows the
 catalogues of the work on the robustness of clone and plagiarism detectors
@@ -725,6 +793,21 @@ decision logic.
   the Tree Edit Distance.* ACM Transactions on Database Systems 40(1), and
   2016. *Tree edit distance: Robust and memory-efficient.* Information
   Systems 56. The APTED algorithms.
+- Jean-Rémy Falleri, Floréal Morandat, Xavier Blanc, Matias Martinez, and
+  Martin Monperrus. 2014. *Fine-grained and Accurate Source Code
+  Differencing.* In ASE '14. GumTree: edit scripts for syntax trees in
+  which nodes move.
+  [doi:10.1145/2642937.2642982](https://doi.org/10.1145/2642937.2642982)
+- Brenda S. Baker. 1995. *On Finding Duplication and Near-Duplication in
+  Large Software Systems.* In Proceedings of the 2nd Working Conference on
+  Reverse Engineering. Code that is the same except for a systematic
+  substitution of one set of names for another.
+  [doi:10.1109/WCRE.1995.514697](https://doi.org/10.1109/WCRE.1995.514697)
+- Chanchal K. Roy and James R. Cordy. 2009. *A Mutation/Injection-Based
+  Automatic Framework for Evaluating Code Clone Detection Tools.* In ICST
+  Workshops. Measuring a detector on edited copies, as the mutation
+  benchmark does.
+  [doi:10.1109/ICSTW.2009.18](https://doi.org/10.1109/ICSTW.2009.18)
 - Zhiwei Xu, Weixian Deng, Xuyang Liu, Xiaolin Peng, Jiabao Gao, Tian
   Qiu, Hai Wan, and Xibin Zhao. 2026. *Characterizing Robustness in
   Semantic Code Clone Detection.* SCT, 51 behavior-preserving operators

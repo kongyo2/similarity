@@ -3,15 +3,15 @@
 use std::rc::Rc;
 
 use super::{parse_and_convert_to_tree, parse_and_convert_to_tree_canonical};
-use crate::apted::{compute_edit_distance, APTEDOptions};
 use crate::tree::TreeNode;
+use crate::tree_distance::{compute_edit_distance, EditCosts};
 
 fn canonical_tree(source: &str) -> Rc<TreeNode> {
     parse_and_convert_to_tree_canonical("test.ts", source).expect("source must parse")
 }
 
-fn structural_options() -> APTEDOptions {
-    APTEDOptions { rename_cost: 0.3, delete_cost: 1.0, insert_cost: 1.0 }
+fn structural_options() -> EditCosts {
+    EditCosts { rename_cost: 0.3, delete_cost: 1.0, insert_cost: 1.0 }
 }
 
 fn assert_canonically_equal(source1: &str, source2: &str) {
@@ -2148,4 +2148,55 @@ fn a_using_declaration_is_no_let_with_two_assignments() {
         "function f(c: boolean) { using b = c ? openA() : openB(); use(b); }",
         "function f(c: boolean) { let b; if (c) { b = openA(); } else { b = openB(); } use(b); }",
     );
+}
+
+#[test]
+fn the_base_of_a_class_is_part_of_the_code() {
+    // A mixin is all about what the class it returns extends.
+    assert_canonically_distinct(
+        "const Timed = (Base) => class extends Base { at = clock.now(); };",
+        "const Timed = (Base) => class { at = clock.now(); };",
+    );
+    assert_canonically_distinct(
+        "function f(run) { class Job extends Task {} return run(Job); }",
+        "function f(run) { class Job extends Batch {} return run(Job); }",
+    );
+    assert_canonically_equal(
+        "const Timed = (Base) => class extends Base { at = clock.now(); };",
+        "const Stamped = (Parent) => class extends Parent { at = clock.now(); };",
+    );
+}
+
+#[test]
+fn a_constant_that_changes_keeps_its_place_among_the_others() {
+    let function = |constants: [&str; 4]| {
+        format!(
+            "function f(o: Options) {{ {} open(name, size, ends, edge); close(name, size, ends, edge); }}",
+            constants.join(" ")
+        )
+    };
+    let [name, size, ends, edge] = [
+        "const name = o.name;",
+        "const size = o.width - o.left;",
+        "const ends = [1, 2];",
+        "const edge = { top: 1 };",
+    ];
+    let original = function([name, size, ends, edge]);
+    for order in [[edge, ends, size, name], [size, name, edge, ends]] {
+        assert_canonically_equal(&original, &function(order));
+    }
+    // In a copy that holds other data or reads another property, the change
+    // is all there is: nothing else is in another place.
+    for (constants, cost) in [
+        ([name, size, "const ends = [9, 2];", edge], 0.6),
+        (["const name = o.title;", size, ends, edge], 0.3),
+        ([edge, ends, "const size = o.height - o.left;", name], 0.3),
+    ] {
+        let distance = compute_edit_distance(
+            &canonical_tree(&original),
+            &canonical_tree(&function(constants)),
+            &structural_options(),
+        );
+        assert!((distance - cost).abs() < 1e-9, "{constants:?}: {distance}");
+    }
 }

@@ -49,7 +49,8 @@ fn test_extract_functions() {
     let add_func = functions.iter().find(|f| f.name == "add").unwrap();
     assert_eq!(add_func.class_name, None);
     assert_eq!(add_func.function_type, FunctionType::Function);
-    assert_eq!(add_func.parameters, vec!["a", "b"]);
+    let names: Vec<_> = add_func.parameters.iter().map(|p| p.name.as_deref()).collect();
+    assert_eq!(names, [Some("a"), Some("b")]);
 
     let multiply_func = functions.iter().find(|f| f.name == "multiply").unwrap();
     assert_eq!(multiply_func.function_type, FunctionType::Arrow);
@@ -113,7 +114,7 @@ fn test_find_similar_functions_in_file() {
         ";
 
     let mut options = TSEDOptions::default();
-    options.apted_options.rename_cost = 0.3; // Lower rename cost for better similarity detection
+    options.costs.rename_cost = 0.3; // Lower rename cost for better similarity detection
     options.size_penalty = false; // Disable for test with small functions
     options.min_lines = 1; // Allow small functions in test
 
@@ -174,7 +175,7 @@ fn test_find_similar_functions_across_files() {
     );
 
     let mut options = TSEDOptions::default();
-    options.apted_options.rename_cost = 0.3;
+    options.costs.rename_cost = 0.3;
     options.size_penalty = false; // Disable for test with small functions
     options.min_lines = 1; // Allow small functions in test
 
@@ -1410,8 +1411,9 @@ function factory() {
             "handlers.nested.flush",
             "default.transform",
             "factory",
+            "inner",
         ],
-        "objects bound to a name are scanned; a returned object stays part of its builder"
+        "a member is reported under what its object is bound to, or by its key alone"
     );
     assert_eq!(functions[0].function_type, FunctionType::Method);
     assert_eq!(functions[1].function_type, FunctionType::Arrow);
@@ -2152,4 +2154,288 @@ export function summarizeEntries(entries: Order[], factor: number): Summary {
     let functions = extract_functions("test.ts", code).unwrap();
     let similarity = compare_functions(&functions[0], &functions[1], code, code, &options).unwrap();
     assert!(similarity >= 0.8, "got {similarity}");
+}
+
+/// The similarity of the two functions `code` declares one after the other,
+/// in either order.
+fn similarity_in(code: &str) -> f64 {
+    let options = TSEDOptions { min_lines: 1, ..Default::default() };
+    let functions = extract_functions("test.ts", code).unwrap();
+    let first = &functions[0];
+    let second = functions.iter().find(|func| func.start_line > first.end_line).unwrap();
+    let compare = |left, right| compare_functions(left, right, code, code, &options).unwrap();
+    let (forward, backward) = (compare(first, second), compare(second, first));
+    assert!((forward - backward).abs() < 1e-9, "{forward} one way, {backward} the other");
+    forward
+}
+
+/// A function of `lines` audited steps, with the first call spelled as
+/// given.
+fn long_function(name: &str, first_call: &str, lines: usize) -> String {
+    let steps: String = (0..lines)
+        .map(|step| format!("    ledger.post(order.id, \"step-{step}\", order.total * {step});\n"))
+        .collect();
+    format!("export function {name}(ledger: Ledger, order: Order): void {{\n    ledger.open(order.id);\n    ledger.{first_call}(order.id);\n{steps}    ledger.close(order.id);\n}}\n")
+}
+
+#[test]
+fn a_copy_keeps_its_locals_whatever_it_declares_before_them() {
+    // Locals are numbered in the order they are declared in: the clock at
+    // the top used to make every variable of the copy another one.
+    let body = r"
+    const invoice = invoices.find((entry) => entry.id === id);
+    if (!invoice) { return null; }
+    const due = invoice.total - invoice.paid;
+    notify(invoice.customer, due, invoice.currency);
+    return { invoice, due };
+";
+    let original = format!("export function settle(invoices: Invoice[], id: string) {{{body}}}\n");
+    for copy in [
+        format!("export function settleTimed(invoices: Invoice[], id: string) {{\n    const startedAt = clock.now();{body}}}\n"),
+        format!("export function settleLogged(log: Log, invoices: Invoice[], id: string) {{{body}}}\n"),
+    ] {
+        let similarity = similarity_in(&format!("{original}{copy}"));
+        assert!(similarity > 0.85, "got {similarity} for\n{copy}");
+    }
+}
+
+#[test]
+fn a_twin_is_told_apart_by_what_stands_in_the_place_of_what() {
+    // Both functions use `begin`, `commit` and every variable: nothing is
+    // missing on either side.
+    let twin = |used: &str, first: &str, second: &str| {
+        similarity_in(&format!(
+            r"
+export function post(store: Store, entry: Entry, batch: Batch): Entry {{
+    store.begin(batch);
+    store.commit(entry);
+    store.begin(entry);
+    const saved = store.write(entry, batch);
+    audit(saved, entry);
+    return saved;
+}}
+export function postAgain(store: Store, entry: Entry, batch: Batch): Entry {{
+    store.begin(batch);
+    store.commit(entry);
+    store.{used}(entry);
+    const saved = store.write({first}, {second});
+    audit(saved, entry);
+    return saved;
+}}
+"
+        ))
+    };
+    assert!((twin("begin", "entry", "batch") - 1.0).abs() < 1e-9);
+    for (used, first, second) in
+        [("commit", "entry", "batch"), ("begin", "batch", "entry"), ("begin", "batch", "batch")]
+    {
+        let similarity = twin(used, first, second);
+        assert!(similarity <= 0.75, "{used}({first}, {second}): got {similarity}");
+    }
+}
+
+#[test]
+fn a_replacement_weighs_as_much_as_the_function_is_small() {
+    let compare = |lines: usize| {
+        similarity_in(&format!(
+            "{}{}",
+            long_function("bookOrder", "open", lines),
+            long_function("bookReturn", "close", lines)
+        ))
+    };
+    // Another function of a few lines…
+    assert!(compare(3) <= 0.75, "got {}", compare(3));
+    // …and the same hundred lines with a detail changed.
+    assert!(compare(100) > 0.9, "got {}", compare(100));
+    let (short, long) = (compare(20), compare(40));
+    assert!(short < long, "{short} / {long}");
+}
+
+#[test]
+fn an_operation_turned_around_caps_functions_of_any_size() {
+    let checked = |name: &str, test: &str| {
+        long_function(name, "open", 100)
+            .replace(
+                "order.id);\n    ledger.close",
+                &format!("order.id);\n    if ({test}) {{ return; }}\n    ledger.close"),
+            )
+            .replace(
+                "\"step-99\", order.total * 99);\n",
+                &format!("\"step-99\", order.total * 99);\n    if ({test}) {{ return; }}\n"),
+            )
+    };
+    let compare = |left: &str, right: &str| {
+        similarity_in(&format!("{}{}", checked("bookOrder", left), checked("bookReturn", right)))
+    };
+    assert!((compare("order.paid < order.total", "order.paid < order.total") - 1.0).abs() < 1e-9);
+    for right in ["order.paid <= order.total", "order.total < order.paid"] {
+        let similarity = compare("order.paid < order.total", right);
+        assert!(similarity <= 0.75, "{right}: got {similarity}");
+    }
+}
+
+#[test]
+fn a_key_is_behavior_unless_the_caller_chose_it() {
+    let watch = |name: &str, parameters: &str, first: &str, handler: &str, event: &str| {
+        format!(
+            r#"
+export function {name}(client: Client, {parameters}) {{
+    {first}
+    return client.watch({{
+        ...rest,
+        address: token,
+        event: "{event}",
+        onLogs: (logs: Log[]) => {{ for (const log of logs) {handler}(log.args, log); }},
+    }});
+}}
+"#
+        )
+    };
+    // The options of the function, taken apart in its head or in its body.
+    for (parameters, first) in [
+        ("{ KEY, token, ...rest }: Options", ""),
+        ("options: Options", "const { KEY, token, ...rest } = options;"),
+        ("options: Options = {}", "const { KEY, token, ...rest } = options;"),
+    ] {
+        let function = |name: &str, key: &str, event: &str| {
+            let [parameters, first] = [parameters, first].map(|text| text.replace("KEY", key));
+            watch(name, &parameters, &first, key, event)
+        };
+        let similarity = similarity_in(&format!(
+            "{}{}",
+            function("watchBurn", "onBurn", "Burn"),
+            function("watchTransfer", "onTransfer", "Transfer"),
+        ));
+        assert!(similarity > 0.9, "got {similarity}");
+    }
+
+    // What is read from something else is what the function does.
+    let read = |name: &str, taken: &str| {
+        format!(
+            r"
+export async function {name}(accounts: Accounts, id: string): Promise<string> {{
+    {taken}
+    accounts.log(id, found);
+    if (!found) {{ throw new MissingError(id); }}
+    return format(found, id);
+}}
+"
+        )
+    };
+    for (left, right) in [
+        (
+            "const { owner: found } = await accounts.load(id);",
+            "const { payer: found } = await accounts.load(id);",
+        ),
+        (
+            "const found = (await accounts.load(id)).owner;",
+            "const found = (await accounts.load(id)).payer;",
+        ),
+    ] {
+        let similarity =
+            similarity_in(&format!("{}{}", read("ownerOf", left), read("payerOf", right)));
+        assert!(similarity <= 0.75, "got {similarity} for {left}");
+    }
+}
+
+#[test]
+fn a_function_is_found_at_the_threshold_whatever_an_edit_costs() {
+    // Where nodes come for nothing, the trees with all locals alike are at
+    // no distance and score less for it than the named ones.
+    let code = r"
+function f(a) { audit(); record(); publish(); return a; }
+function g(p0, p1, p2, p3, p4, p5, a) {
+    audit(); record(); publish(); return a;
+}
+";
+    let functions = extract_functions("test.ts", code).unwrap();
+    let options = TSEDOptions {
+        costs: crate::tree_distance::EditCosts {
+            rename_cost: 0.3,
+            delete_cost: 1.0,
+            insert_cost: 0.0,
+        },
+        min_lines: 1,
+        size_penalty: false,
+        ..Default::default()
+    };
+    let similarity = compare_functions(&functions[0], &functions[1], code, code, &options).unwrap();
+    let reported = |threshold: f64| {
+        !find_similar_functions_in_file("test.ts", code, threshold, &options).unwrap().is_empty()
+    };
+    assert!(reported(similarity - 1e-6), "a score of {similarity} is not found below it");
+    assert!(!reported(similarity + 1e-6), "a score of {similarity} is found above it");
+}
+
+#[test]
+fn two_things_the_callers_know_are_not_each_other() {
+    // What they are given they do the same to, but for which is which: the
+    // two orders, and a component with its texts the other way round.
+    let twins = |given: (&str, &str), body: &str, turned: &str| {
+        similarity_in(&format!(
+            "export function one({}) {{{body}}}\nexport function two({}) {{{turned}}}\n",
+            given.0, given.1
+        ))
+    };
+    let order = |a: &str, b: &str| {
+        format!(
+            r"
+    if ({a}.rank < {b}.rank) return -1;
+    if ({a}.rank > {b}.rank) return 1;
+    if ({a}.name < {b}.name) return -1;
+    if ({a}.name > {b}.name) return 1;
+    return 0;
+"
+        )
+    };
+    let opened = |a: &str, b: &str| {
+        format!(
+            r"
+    const source = open({a}.path);
+    const target = create({b});
+    audit(source, target);
+    return target.write(source);
+"
+        )
+    };
+    for given in [("a: Item, b: Item", "a: Item, b: Item"), ("{ a, b }: Pair", "{ a, b }: Pair")] {
+        for body in [&order as &dyn Fn(&str, &str) -> String, &opened] {
+            assert!((twins(given, &body("a", "b"), &body("a", "b")) - 1.0).abs() < 1e-9);
+            let turned = twins(given, &body("a", "b"), &body("b", "a"));
+            assert!(turned < 0.8, "got {turned} for {given:?}: {}", body("b", "a"));
+        }
+    }
+    // The keys of an object have no order of their own, so the two would be
+    // one tree by the order they are declared in.
+    let turned = twins(("{ a, b }", "{ b, a }"), &order("a", "b"), &order("b", "a"));
+    assert!(turned < 0.8, "got {turned}");
+    assert!(twins(("{ a, b }", "{ b, a }"), &order("a", "b"), &order("a", "b")) > 0.95);
+}
+
+#[test]
+fn a_parameter_list_may_be_written_in_another_order() {
+    for (list, other, body) in [
+        // The one parameter that is used, in the one place that uses it.
+        (
+            "_: unknown, row: Row",
+            "row: Row, _: unknown",
+            "const cells = split(row); if (cells.length === 0) { return []; } return cells.map(trim);",
+        ),
+        // What is taken out of a parameter goes with it.
+        (
+            "a, b",
+            "b, a",
+            "const { id: one, ...left } = a; const { id: two, ...right } = b; return equal(left, right) && one === two;",
+        ),
+        (
+            "_index: number, onMessage: (data: Data) => void, onError: (error: Error) => void",
+            "onMessage: (data: Data) => void, onError: (error: Error) => void, _index: number",
+            "worker.onmessage = (e) => onMessage(e.data); worker.onerror = (e) => onError(e.error); return worker;",
+        ),
+    ] {
+        let similarity = similarity_in(&format!(
+            "export function one({list}) {{ {body} }}\nexport function two({other}) {{ {body} }}\n"
+        ));
+        assert!(similarity > 0.9, "got {similarity} for {other}");
+    }
 }

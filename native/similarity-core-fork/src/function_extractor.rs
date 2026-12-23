@@ -1,19 +1,25 @@
-//! Function discovery: every function-shaped declaration of a source file.
+//! What a function is to the comparison: every form one is written in, and
+//! the parts it is compared and reported by. Where functions are found is
+//! the business of [`crate::declarations`].
 
 use oxc_ast::ast::{
-    ArrowFunctionExpression, BindingPattern, Class, ClassElement, Declaration,
-    ExportDefaultDeclarationKind, Expression, FormalParameters, Function, FunctionBody,
-    MethodDefinitionKind, ObjectExpression, ObjectProperty, ObjectPropertyKind, Program,
-    PropertyKey, PropertyKind, Statement, TSModuleDeclaration, TSModuleDeclarationBody, TSType,
-    TSTypeAnnotation, TSTypeName, VariableDeclaration,
+    ArrowFunctionExpression, BindingPattern, Class, FormalParameters, Function, FunctionBody,
+    PropertyKey, TSType, TSTypeAnnotation, TSTypeName, TSTypeParameterDeclaration,
 };
 use oxc_span::{GetSpan, Span};
 
-use crate::ignore_directive::has_ignore_directive_above;
-use crate::module_scope::{module_qualifier, qualified_name};
 #[cfg(test)]
-use crate::source::with_checked_program;
+use crate::declarations::{extract_declarations, DeclarationKinds};
 use crate::source::{slice, LineIndex};
+
+/// A parameter as the declaration spells it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Parameter {
+    /// `None` for one that is taken apart (`{ id }`).
+    pub name: Option<String>,
+    /// Where its type is written.
+    pub type_span: Option<Span>,
+}
 
 #[derive(Debug, Clone)]
 pub struct FunctionDefinition {
@@ -25,7 +31,10 @@ pub struct FunctionDefinition {
     /// name alone.
     pub name: String,
     pub function_type: FunctionType,
-    pub parameters: Vec<String>,
+    /// The names of its type parameters.
+    pub type_parameters: Vec<String>,
+    /// The parameters in order, a rest parameter last.
+    pub parameters: Vec<Parameter>,
     /// Span of the whole declaration: the function or arrow itself, or the
     /// class or object member that holds it. Its text parses on its own the
     /// way [`Self::form`] says; nested functions sit strictly inside it.
@@ -172,38 +181,16 @@ pub fn extract_functions(
     filename: &str,
     source_text: &str,
 ) -> Result<Vec<FunctionDefinition>, String> {
-    let lines = LineIndex::new(source_text);
-    with_checked_program(filename, source_text, |program| {
-        extract_functions_from_program(program, source_text, &lines)
-    })
-}
-
-/// [`extract_functions`] for an already parsed file.
-#[must_use]
-pub fn extract_functions_from_program(
-    program: &Program,
-    source_text: &str,
-    lines: &LineIndex,
-) -> Vec<FunctionDefinition> {
-    let mut context = ExtractionContext {
-        functions: Vec::new(),
-        source_text,
-        lines,
-        qualifier: String::new(),
-        parent_function: None,
-        ignored: false,
-    };
-    for stmt in &program.body {
-        context.statement(stmt);
-    }
-    context.functions
+    let kinds = DeclarationKinds { functions: true, ..DeclarationKinds::default() };
+    extract_declarations(filename, source_text, kinds).map(|declarations| declarations.functions)
 }
 
 /// The parts every function form shares, whether it is written as a
 /// `function` or as an arrow.
-struct Callable<'a, 'b> {
-    params: &'b FormalParameters<'a>,
-    body: &'b FunctionBody<'a>,
+pub(crate) struct Callable<'a, 'b> {
+    type_parameters: Option<&'b TSTypeParameterDeclaration<'a>>,
+    pub(crate) params: &'b FormalParameters<'a>,
+    pub(crate) body: &'b FunctionBody<'a>,
     return_type: Option<&'b TSTypeAnnotation<'a>>,
     is_async: bool,
     is_generator: bool,
@@ -217,8 +204,9 @@ impl<'a, 'b> Callable<'a, 'b> {
     /// code to deduplicate there, and comparing their (type-less)
     /// parameter lists used to report every overload of the same function
     /// as a 1.0 duplicate of the next one.
-    fn of_function(func: &'b Function<'a>) -> Option<Self> {
+    pub(crate) fn of_function(func: &'b Function<'a>) -> Option<Self> {
         Some(Self {
+            type_parameters: func.type_parameters.as_deref(),
             params: &func.params,
             body: func.body.as_deref()?,
             return_type: func.return_type.as_deref(),
@@ -228,8 +216,9 @@ impl<'a, 'b> Callable<'a, 'b> {
         })
     }
 
-    fn of_arrow(arrow: &'b ArrowFunctionExpression<'a>) -> Self {
+    pub(crate) fn of_arrow(arrow: &'b ArrowFunctionExpression<'a>) -> Self {
         Self {
+            type_parameters: arrow.type_parameters.as_deref(),
             params: &arrow.params,
             body: &arrow.body,
             return_type: arrow.return_type.as_deref(),
@@ -241,456 +230,71 @@ impl<'a, 'b> Callable<'a, 'b> {
 }
 
 /// How a [`Callable`] is declared: what it is called and where it sits.
-struct DeclarationSite {
-    name: String,
-    /// The name functions nested in the body record as their parent.
-    scope_name: String,
-    function_type: FunctionType,
-    method_kind: MethodKind,
-    is_static: bool,
-    display_name: String,
-    self_alias: Option<String>,
-    class_name: Option<String>,
-    span: Span,
-    form: SourceForm,
+pub(crate) struct DeclarationSite {
+    /// See [`FunctionDefinition::name`]; functions nested in the body
+    /// record it as their parent.
+    pub(crate) name: String,
+    pub(crate) function_type: FunctionType,
+    pub(crate) method_kind: MethodKind,
+    pub(crate) is_static: bool,
+    pub(crate) display_name: String,
+    pub(crate) self_alias: Option<String>,
+    pub(crate) class_name: Option<String>,
+    pub(crate) span: Span,
+    pub(crate) form: SourceForm,
     /// The span whose lines the function is reported at. An arrow-valued
     /// class field is reported at the field, not at the arrow alone.
-    reported: Span,
+    pub(crate) reported: Span,
 }
 
-struct ExtractionContext<'s> {
-    functions: Vec<FunctionDefinition>,
-    source_text: &'s str,
-    lines: &'s LineIndex,
-    /// Dotted path of the `namespace`/`module` blocks being walked (`""` at
-    /// the top level and inside a function body, whose declarations no
-    /// path leads to); see [`crate::module_scope`].
-    qualifier: String,
-    /// Name of the function whose body is being walked.
-    parent_function: Option<String>,
-    /// Whether the scope being walked belongs to a declaration under a
-    /// `similarity-ignore` directive.
-    ignored: bool,
-}
-
-impl ExtractionContext<'_> {
-    /// `name` as it is reported: under the namespaces it is declared in.
-    fn qualified(&self, name: &str) -> String {
-        qualified_name(&self.qualifier, name)
-    }
-
-    /// Whether a directive sits right above the line `offset` is on.
-    fn directive_above(&self, offset: u32) -> bool {
-        has_ignore_directive_above(self.source_text, self.lines, self.lines.line_of(offset))
-    }
-
-    /// Run `walk` with the scope marked ignored when `ignored` says so (or
-    /// when it already is).
-    fn within_scope(&mut self, ignored: bool, walk: impl FnOnce(&mut Self)) {
-        let outer = self.ignored;
-        self.ignored = outer || ignored;
-        walk(self);
-        self.ignored = outer;
-    }
-
-    fn statement(&mut self, stmt: &Statement) {
-        // A directive above a statement covers everything it declares:
-        // `export const handler: Handler<…> = async (event) => {…}` may
-        // start its arrow lines below the comment.
-        let ignored = self.directive_above(stmt.span().start);
-        self.within_scope(ignored, |this| this.statement_declarations(stmt));
-    }
-
-    fn statement_declarations(&mut self, stmt: &Statement) {
-        match stmt {
-            Statement::FunctionDeclaration(func) => {
-                if let Some(name) = &func.id {
-                    self.function(func, name.name.to_string());
-                }
-            }
-            Statement::ClassDeclaration(class) => self.class_members(class, own_name(class)),
-            Statement::VariableDeclaration(var_decl) => self.variable_functions(var_decl),
-            // `namespace`/`module` blocks are ordinary declaration scopes for
-            // the functions they contain (`namespace ts { export function
-            // isBlock(node) {…} }` is the classic TypeScript-compiler style);
-            // skipping them hid every function declared that way.
-            Statement::TSModuleDeclaration(module) => self.module_body(module),
-            Statement::ExportNamedDeclaration(export) => match &export.declaration {
-                Some(Declaration::FunctionDeclaration(func)) => {
-                    if let Some(name) = &func.id {
-                        self.function(func, name.name.to_string());
-                    }
-                }
-                Some(Declaration::ClassDeclaration(class)) => {
-                    self.class_members(class, own_name(class));
-                }
-                Some(Declaration::VariableDeclaration(var_decl)) => {
-                    self.variable_functions(var_decl);
-                }
-                Some(Declaration::TSModuleDeclaration(module)) => self.module_body(module),
-                _ => {}
-            },
-            // `export default` takes a declaration or an expression; the class
-            // and expression forms used to contribute nothing, so an arrow
-            // field or method in `export default class Relay {…}` never met
-            // its twin in a named class.
-            Statement::ExportDefaultDeclaration(export) => match &export.declaration {
-                ExportDefaultDeclarationKind::FunctionDeclaration(func) => {
-                    let name = func
-                        .id
-                        .as_ref()
-                        .map_or_else(|| "default".to_string(), |id| id.name.to_string());
-                    self.function(func, name);
-                }
-                // Like a default-exported function, a class is reported
-                // under its own name when it has one.
-                ExportDefaultDeclarationKind::ClassDeclaration(class) => {
-                    self.class_members(class, own_name(class).or(Some("default")));
-                }
-                // Expression forms, looking through transparent wrappers the
-                // same way variable initializers do (`export default (() =>
-                // {…}) satisfies Handler`).
-                other => {
-                    if let Some(expression) = other.as_expression() {
-                        self.bound_expression(expression, "default");
-                    }
-                }
-            },
-            _ => {}
-        }
-    }
-
-    /// Walk a `namespace`/`module` body (including the nested-name form
-    /// `namespace a.b.c { … }`, which oxc represents as nested declarations).
-    fn module_body(&mut self, module: &TSModuleDeclaration) {
-        let qualifier = module_qualifier(&module.id, &self.qualifier);
-        let outer = std::mem::replace(&mut self.qualifier, qualifier);
-        match &module.body {
-            Some(TSModuleDeclarationBody::TSModuleDeclaration(inner)) => self.module_body(inner),
-            Some(TSModuleDeclarationBody::TSModuleBlock(block)) => {
-                for stmt in &block.body {
-                    self.statement(stmt);
-                }
-            }
-            None => {}
-        }
-        self.qualifier = outer;
-    }
-
-    /// `const f = (x) => …` and `const f = function (x) { … }` both bind a
-    /// function to a name; the function-expression spelling used to be
-    /// invisible to the scan.
-    fn variable_functions(&mut self, var_decl: &VariableDeclaration) {
-        for decl in &var_decl.declarations {
-            let BindingPattern::BindingIdentifier(ident) = &decl.id else {
-                continue;
-            };
-            if let Some(init) = &decl.init {
-                self.bound_expression(init, ident.name.as_str());
-            }
-        }
-    }
-
-    /// The functions an expression bound to `name` contributes: the
-    /// function or arrow itself, or the members of an object literal or of
-    /// a class expression (`const Store = class { … }` declares a class as
-    /// much as `class Store { … }` does).
-    ///
-    /// Parentheses and TypeScript-only wrappers around the expression are
-    /// transparent at runtime — `const parse = (function (line) {…});`,
-    /// `const handle = ((event) => {…}) as Handler;`, `… satisfies Handler`,
-    /// `<Handler>(…)` and a trailing `!` all bind the inner function — so
-    /// they are looked through instead of hiding the function from the scan.
-    fn bound_expression(&mut self, expression: &Expression, name: &str) {
-        match expression.get_inner_expression() {
-            Expression::ArrowFunctionExpression(arrow) => {
-                self.arrow(arrow, self.qualified(name), name.to_string());
-            }
-            Expression::FunctionExpression(func) => self.function(func, name.to_string()),
-            Expression::ObjectExpression(object) => {
-                self.object_members(object, &self.qualified(name));
-            }
-            // Reported under the binding, the name the rest of the module
-            // knows the class by.
-            Expression::ClassExpression(class) => self.class_members(class, Some(name)),
-            _ => {}
-        }
-    }
-
-    /// Record a `function` (declaration, default export, or a function
-    /// expression bound to a variable) that the scope it is declared in
-    /// knows as `name`.
-    fn function(&mut self, func: &Function, name: String) {
-        let Some(callable) = Callable::of_function(func) else {
-            return;
-        };
-        // A named function expression (`const factorial = function recur(n)
-        // {…}`) binds its own name inside its body. The comparison fragment
-        // is rebuilt under that binding so `recur(n - 1)` keeps resolving to
-        // the function itself; rebuilding it under the variable name used to
-        // leave `recur` as a free identifier that differed between otherwise
-        // identical copies. The variable binding is the same function, so it
-        // is kept as an alias: a body recursing through `factorial(n - 1)`
-        // resolves to the function too.
-        let binding_name = func.id.as_ref().map_or_else(|| name.clone(), |id| id.name.to_string());
-        let self_alias = (binding_name != name && is_plain_identifier(&name)).then(|| name.clone());
-        let name = self.qualified(&name);
-        self.record(
-            DeclarationSite {
-                scope_name: name.clone(),
-                name,
-                function_type: FunctionType::Function,
-                method_kind: MethodKind::Normal,
-                is_static: false,
-                display_name: binding_name,
-                self_alias,
-                class_name: None,
-                span: func.span,
-                // A function without a name of its own is no statement.
-                form: if func.id.is_some() {
-                    SourceForm::Statement
-                } else {
-                    SourceForm::Expression
-                },
-                reported: func.span,
-            },
-            &callable,
-        );
-    }
-
-    /// Record an arrow function bound to a name (`const f = (x) => …`):
-    /// reported as `name`, and known inside its own body as
-    /// `display_name`.
-    fn arrow(&mut self, arrow: &ArrowFunctionExpression, name: String, display_name: String) {
-        self.record(
-            DeclarationSite {
-                scope_name: name.clone(),
-                display_name,
-                name,
-                function_type: FunctionType::Arrow,
-                method_kind: MethodKind::Normal,
-                is_static: false,
-                self_alias: None,
-                class_name: None,
-                span: arrow.span,
-                form: SourceForm::Expression,
-                reported: arrow.span,
-            },
-            &Callable::of_arrow(arrow),
-        );
-    }
-
-    /// Functions held by an object literal bound to a name — `const handlers
-    /// = { onSave(doc) {…}, onClose: (doc) => {…} }`, `export default {
-    /// transform(code) {…} }`, nested objects included. Dispatch tables,
-    /// plugin and handler objects, and test doubles are written this way, and
-    /// all of their functions used to be invisible to the scan. Members are
-    /// reported under the binding (`handlers.onSave`,
-    /// `table[SyntaxKind.Block]`); an object passed as an argument or returned
-    /// from a function stays part of the function that builds it.
-    fn object_members(&mut self, object: &ObjectExpression, qualifier: &str) {
-        for property in &object.properties {
-            let ObjectPropertyKind::ObjectProperty(prop) = property else {
-                continue;
-            };
-            let key = member_name(&prop.key, prop.computed, self.source_text);
-            let name = member_path(qualifier, &key);
-            let ignored = self.directive_above(prop.span.start);
-            self.within_scope(ignored, |this| match prop.value.get_inner_expression() {
-                // `save(doc) {…}`, `get size() {…}` and `save: function (doc)
-                // {…}` are methods: `this` is the object, exactly as in a class.
-                Expression::FunctionExpression(func) => this.object_method(func, prop, name),
-                Expression::ArrowFunctionExpression(arrow) => this.arrow(arrow, name.clone(), name),
-                Expression::ObjectExpression(inner) => this.object_members(inner, &name),
-                _ => {}
-            });
-        }
-    }
-
-    /// Record a function-valued object member as a method (see
-    /// [`Self::object_members`]).
-    fn object_method(&mut self, func: &Function, prop: &ObjectProperty, name: String) {
-        let Some(callable) = Callable::of_function(func) else {
-            return;
-        };
-        let method_kind = match prop.kind {
-            PropertyKind::Get => MethodKind::Getter,
-            PropertyKind::Set => MethodKind::Setter,
-            PropertyKind::Init => MethodKind::Normal,
-        };
-        let display_name = member_key_text(&prop.key, prop.computed, self.source_text)
-            .unwrap_or_else(|| name.clone());
-        self.record(
-            DeclarationSite {
-                scope_name: name.clone(),
-                name,
-                function_type: FunctionType::Method,
-                method_kind,
-                is_static: false,
-                display_name,
-                // `visit: function walk(node) {… walk(node.left) …}`: the
-                // function expression's own name is a binding inside the
-                // body, the property key is not. The own name is an alias of
-                // the fragment's declaration, so recursion through `walk`
-                // alpha-renames with the function instead of staying a free
-                // identifier that differs between otherwise identical copies.
-                // The fragment is not declared under the key (see
-                // `METHOD_FRAGMENT_NAME`), so a call to an outer `visit`
-                // stays free.
-                self_alias: func.id.as_ref().map(|id| id.name.to_string()),
-                class_name: None,
-                span: prop.span,
-                form: SourceForm::ObjectMember,
-                reported: prop.span,
-            },
-            &callable,
-        );
-    }
-
-    /// The methods, accessors, constructor and arrow-valued fields of a
-    /// class the scope it is declared in knows as `name`. They are reported
-    /// under the class (`Repo.save`, `Sequence[Symbol.iterator]`), like the
-    /// members of an object literal under its binding: a report that lists
-    /// four functions named `constructor` says nothing about which.
-    fn class_members(&mut self, class: &Class, name: Option<&str>) {
-        let class_name = name.map(|name| self.qualified(name));
-        let qualified = |member: &str| match &class_name {
-            Some(class) => member_path(class, member),
-            None => member.to_string(),
-        };
-        // Decorators sit above the `class` keyword (and above `export`).
-        let ignored =
-            class.decorators.first().is_some_and(|first| self.directive_above(first.span.start));
-        self.within_scope(ignored, |this| {
-            for element in &class.body.body {
-                match element {
-                    ClassElement::MethodDefinition(method) => {
-                        // Abstract methods and overload signatures have no
-                        // body — nothing to compare.
-                        let Some(callable) = Callable::of_function(&method.value) else {
-                            continue;
-                        };
-                        let key = member_name(&method.key, method.computed, this.source_text);
-                        // The key's source text keeps string, number and
-                        // computed keys spelled exactly during comparison,
-                        // and private `#name` methods apart from each other.
-                        let display_name =
-                            member_key_text(&method.key, method.computed, this.source_text)
-                                .unwrap_or_else(|| key.clone());
-                        let name = qualified(&key);
-                        this.record(
-                            DeclarationSite {
-                                scope_name: name.clone(),
-                                name,
-                                function_type: if method.kind == MethodDefinitionKind::Constructor {
-                                    FunctionType::Constructor
-                                } else {
-                                    FunctionType::Method
-                                },
-                                method_kind: match method.kind {
-                                    MethodDefinitionKind::Get => MethodKind::Getter,
-                                    MethodDefinitionKind::Set => MethodKind::Setter,
-                                    _ => MethodKind::Normal,
-                                },
-                                is_static: method.r#static,
-                                display_name,
-                                self_alias: None,
-                                class_name: class_name.clone(),
-                                span: method.span,
-                                form: SourceForm::ClassMember,
-                                reported: method.span,
-                            },
-                            &callable,
-                        );
-                    }
-                    // `handle = (event) => { … }` class fields are methods in
-                    // everything but declaration syntax (the class comparator
-                    // already treats them that way); extract them so an
-                    // arrow-field method and its `handle(event) { … }` twin
-                    // meet in the function scan.
-                    ClassElement::PropertyDefinition(prop) => {
-                        let Some(Expression::ArrowFunctionExpression(arrow)) =
-                            prop.value.as_ref().map(Expression::get_inner_expression)
-                        else {
-                            continue;
-                        };
-                        let key = member_name(&prop.key, prop.computed, this.source_text);
-                        let display_name =
-                            member_key_text(&prop.key, prop.computed, this.source_text)
-                                .unwrap_or_else(|| key.clone());
-                        let name = qualified(&key);
-                        this.record(
-                            DeclarationSite {
-                                scope_name: name.clone(),
-                                name,
-                                function_type: FunctionType::Method,
-                                method_kind: MethodKind::Normal,
-                                is_static: prop.r#static,
-                                display_name,
-                                self_alias: None,
-                                class_name: class_name.clone(),
-                                span: arrow.span,
-                                form: SourceForm::Expression,
-                                reported: prop.span,
-                            },
-                            &Callable::of_arrow(arrow),
-                        );
-                    }
-                    _ => {}
-                }
-            }
-        });
-    }
-
-    /// Record one function and walk its body for the functions declared in
-    /// it.
-    fn record(&mut self, declaration: DeclarationSite, callable: &Callable) {
-        let ignored = self.ignored || self.directive_above(declaration.reported.start);
-        self.functions.push(FunctionDefinition {
-            name: declaration.name,
-            function_type: declaration.function_type,
-            parameters: parameter_names(callable.params),
-            span: declaration.span,
-            form: declaration.form,
+impl FunctionDefinition {
+    /// The function `callable` declared at `site`.
+    pub(crate) fn new(
+        site: &DeclarationSite,
+        callable: &Callable,
+        lines: &LineIndex,
+        parent_function: Option<String>,
+        has_ignore_directive: bool,
+    ) -> Self {
+        Self {
+            name: site.name.clone(),
+            function_type: site.function_type,
+            type_parameters: callable
+                .type_parameters
+                .iter()
+                .flat_map(|declared| &declared.params)
+                .map(|parameter| parameter.name.to_string())
+                .collect(),
+            parameters: parameters_of(callable.params),
+            span: site.span,
+            form: site.form,
             params_span: callable.params.span,
             body_span: callable.body.span,
             is_arrow_expression: callable.is_expression,
             is_async: callable.is_async,
             is_generator: callable.is_generator,
             declares_promise_return: is_promise_annotation(callable.return_type),
-            is_static: declaration.is_static,
-            method_kind: declaration.method_kind,
-            display_name: declaration.display_name,
-            self_alias: declaration.self_alias,
-            start_line: self.lines.line_of(declaration.reported.start),
-            end_line: self.lines.line_of(declaration.reported.end),
-            class_name: declaration.class_name,
-            parent_function: self.parent_function.clone(),
-            has_ignore_directive: ignored,
-        });
-
-        // An expression body declares nothing.
-        if callable.is_expression {
-            return;
+            is_static: site.is_static,
+            method_kind: site.method_kind,
+            display_name: site.display_name.clone(),
+            self_alias: site.self_alias.clone(),
+            start_line: lines.line_of(site.reported.start),
+            end_line: lines.line_of(site.reported.end),
+            class_name: site.class_name.clone(),
+            parent_function,
+            has_ignore_directive,
         }
-        let outer_parent = self.parent_function.replace(declaration.scope_name);
-        // No path leads to what a function declares for itself.
-        let outer_qualifier = std::mem::take(&mut self.qualifier);
-        self.within_scope(ignored, |this| {
-            for stmt in &callable.body.statements {
-                this.statement(stmt);
-            }
-        });
-        self.qualifier = outer_qualifier;
-        self.parent_function = outer_parent;
     }
 }
 
 /// The path to the member `key` of `owner`, a class or an object bound to
 /// a name: `owner.key`, or `owner[key]` for a key the dot cannot spell — a
-/// computed key (which comes with its brackets) or a number.
-fn member_path(owner: &str, key: &str) -> String {
-    if key.starts_with('[') {
+/// computed key (which comes with its brackets) or a number. The key alone
+/// when nothing names the owner.
+pub(crate) fn member_path(owner: &str, key: &str) -> String {
+    if owner.is_empty() {
+        key.to_string()
+    } else if key.starts_with('[') {
         format!("{owner}{key}")
     } else if key.starts_with(|first: char| first.is_ascii_digit()) {
         format!("{owner}[{key}]")
@@ -700,7 +304,7 @@ fn member_path(owner: &str, key: &str) -> String {
 }
 
 /// The name a class declares for itself, if any.
-fn own_name<'a>(class: &'a Class) -> Option<&'a str> {
+pub(crate) fn own_name<'a>(class: &'a Class) -> Option<&'a str> {
     class.id.as_ref().map(|id| id.name.as_str())
 }
 
@@ -710,7 +314,7 @@ fn own_name<'a>(class: &'a Class) -> Option<&'a str> {
 /// non-identifier key used to collapse onto `anonymous`, which made the
 /// reported name useless even though `display_name` kept such methods
 /// apart during comparison.
-fn member_name(key: &PropertyKey, computed: bool, source_text: &str) -> String {
+pub(crate) fn member_name(key: &PropertyKey, computed: bool, source_text: &str) -> String {
     match key {
         PropertyKey::StaticIdentifier(ident) => ident.name.to_string(),
         PropertyKey::PrivateIdentifier(ident) => format!("#{}", ident.name),
@@ -722,20 +326,30 @@ fn member_name(key: &PropertyKey, computed: bool, source_text: &str) -> String {
 /// Exact source text of a member key (`"alpha"`, `#load`, `0`), bracketed
 /// when the key is computed so the text re-parses as a key inside the
 /// synthetic class wrapper. `None` when the span cannot be recovered.
-fn member_key_text(key: &PropertyKey, computed: bool, source_text: &str) -> Option<String> {
+pub(crate) fn member_key_text(
+    key: &PropertyKey,
+    computed: bool,
+    source_text: &str,
+) -> Option<String> {
     let text = slice(source_text, key.span())?;
     Some(if computed && !text.starts_with('[') { format!("[{text}]") } else { text.to_string() })
 }
 
-fn parameter_names(params: &FormalParameters) -> Vec<String> {
-    params
-        .items
-        .iter()
-        .filter_map(|param| match &param.pattern {
+fn parameters_of(params: &FormalParameters) -> Vec<Parameter> {
+    let parameter = |pattern: &BindingPattern, annotation: Option<&TSTypeAnnotation>| Parameter {
+        name: match pattern {
             BindingPattern::BindingIdentifier(ident) => Some(ident.name.to_string()),
             _ => None,
-        })
-        .collect()
+        },
+        type_span: annotation.map(|annotation| annotation.type_annotation.span()),
+    };
+    let items =
+        params.items.iter().map(|item| parameter(&item.pattern, item.type_annotation.as_deref()));
+    let rest = params
+        .rest
+        .iter()
+        .map(|rest| parameter(&rest.rest.argument, rest.type_annotation.as_deref()));
+    items.chain(rest).collect()
 }
 
 /// `Promise<…>` or `PromiseLike<…>` as a declared return type.
@@ -748,15 +362,4 @@ fn is_promise_annotation(annotation: Option<&TSTypeAnnotation>) -> bool {
         TSTypeName::IdentifierReference(ident)
             if matches!(ident.name.as_str(), "Promise" | "PromiseLike")
     )
-}
-
-pub(crate) fn is_plain_identifier(name: &str) -> bool {
-    !name.is_empty()
-        && name.chars().enumerate().all(|(idx, ch)| {
-            if idx == 0 {
-                ch.is_alphabetic() || ch == '_' || ch == '$'
-            } else {
-                ch.is_alphanumeric() || ch == '_' || ch == '$'
-            }
-        })
 }

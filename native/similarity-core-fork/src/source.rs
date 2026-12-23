@@ -136,17 +136,6 @@ impl LineIndex {
     pub fn line_count(&self) -> usize {
         self.line_starts.len()
     }
-
-    /// The text of a 1-based line, without its line terminator.
-    #[must_use]
-    pub fn line_text<'a>(&self, text: &'a str, line: u32) -> Option<&'a str> {
-        let index = (line as usize).checked_sub(1)?;
-        let start = *self.line_starts.get(index)? as usize;
-        let end = self.line_starts.get(index + 1).map_or(text.len(), |&next| next as usize);
-        let raw = text.get(start..end)?;
-        let raw = raw.strip_suffix('\n').unwrap_or(raw);
-        Some(raw.strip_suffix('\r').unwrap_or(raw))
-    }
 }
 
 /// Whether `(`, `[` and `{` nest more than `limit` levels deep anywhere in
@@ -342,12 +331,6 @@ mod tests {
         assert_eq!(index.line_of(14), 3);
         assert_eq!(index.line_of(15), 4);
         assert_eq!(index.line_of(1_000), 4, "offsets past the end stay on the last line");
-        assert_eq!(index.line_text(text, 1), Some("first"));
-        assert_eq!(index.line_text(text, 2), Some("second"), "CRLF is stripped");
-        assert_eq!(index.line_text(text, 3), Some(""));
-        assert_eq!(index.line_text(text, 4), Some("fourth"));
-        assert_eq!(index.line_text(text, 0), None);
-        assert_eq!(index.line_text(text, 5), None);
     }
 
     #[test]

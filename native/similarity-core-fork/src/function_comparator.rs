@@ -3,14 +3,21 @@
 use std::cell::OnceCell;
 use std::rc::Rc;
 
-use crate::apted::{PreparedTree, SymbolTable};
-use crate::function_atoms::{dependent_statements_permuted, AtomSets, BodyStatements};
+use crate::contract::ParameterSpelling;
+use crate::edit_script::{
+    are_numbered_alike, corresponding_locals, reorders_dependent_statements, replacements,
+    rewritten_operations, ScriptTree,
+};
+use crate::function_atoms::AtomSets;
 #[cfg(test)]
 use crate::function_extractor::extract_functions;
 use crate::function_extractor::FunctionDefinition;
-use crate::function_fragment::parse_function_for_comparison;
+use crate::function_fragment::{is_function_like_node, parse_function_for_comparison};
+use crate::source::slice;
 use crate::tree::TreeNode;
+use crate::tree_distance::SymbolTable;
 use crate::tsed::{prepared_tsed, prepared_tsed_with_threshold, TSEDOptions};
+use crate::type_syntax::{spell, Names};
 
 #[derive(Debug, Clone)]
 pub struct SimilarityResult {
@@ -29,38 +36,34 @@ impl SimilarityResult {
     }
 }
 
-/// One canonical tree of a function, the same tree prepared for the edit
-/// distance, and what the scoring layers read off it. Each of those is the
-/// same for every pair the function takes part in, so it is computed once
-/// — the scoring layers' the first time a pair gets far enough to need it.
+/// One canonical tree of a function, the same tree prepared for the
+/// distance and the edit script, and its behavioral atoms. Each of those is
+/// the same for every pair the function takes part in, so it is computed
+/// once — the atoms the first time a pair gets far enough to need them.
 struct View {
     tree: Rc<TreeNode>,
-    prepared: PreparedTree,
+    script: ScriptTree,
     atoms: OnceCell<AtomSets>,
-    body_statements: OnceCell<Option<BodyStatements>>,
 }
 
 impl View {
-    fn of(tree: Rc<TreeNode>, symbols: &mut SymbolTable) -> Self {
-        Self {
-            prepared: symbols.prepare(&tree),
-            tree,
-            atoms: OnceCell::new(),
-            body_statements: OnceCell::new(),
-        }
+    fn of(tree: Rc<TreeNode>, parameters: &[ParameterSpelling], symbols: &mut SymbolTable) -> Self {
+        let script = ScriptTree::of(&tree, parameters, symbols);
+        Self { script, tree, atoms: OnceCell::new() }
+    }
+
+    /// Number of nodes of the tree.
+    fn size(&self) -> usize {
+        self.script.prepared().len()
     }
 
     /// The size the token cutoff is measured on: the nodes of the tree.
     fn token_count(&self) -> u32 {
-        u32::try_from(self.prepared.len()).unwrap_or(u32::MAX)
+        u32::try_from(self.size()).unwrap_or(u32::MAX)
     }
 
     fn atoms(&self) -> &AtomSets {
         self.atoms.get_or_init(|| AtomSets::of(&self.tree))
-    }
-
-    fn body_statements(&self) -> Option<&BodyStatements> {
-        self.body_statements.get_or_init(|| BodyStatements::of(&self.tree)).as_ref()
     }
 }
 
@@ -85,10 +88,11 @@ impl<'a> ComparableFunction<'a> {
         symbols: &mut SymbolTable,
     ) -> Result<Self, String> {
         let views = parse_function_for_comparison(filename, func, source)?;
+        let parameters = spellings_of_parameters(func, source);
         Ok(Self {
             func,
-            view: View::of(views.tree, symbols),
-            with_loops: views.with_loops.map(|tree| View::of(tree, symbols)),
+            view: View::of(views.tree, &parameters, symbols),
+            with_loops: views.with_loops.map(|tree| View::of(tree, &parameters, symbols)),
             yields_promise: OnceCell::new(),
         })
     }
@@ -111,6 +115,22 @@ impl<'a> ComparableFunction<'a> {
     }
 }
 
+/// The parameters of `func`, their types in the canonical spelling.
+pub(crate) fn spellings_of_parameters(
+    func: &FunctionDefinition,
+    source: &str,
+) -> Vec<ParameterSpelling> {
+    let names = Names { declared: &func.type_parameters, ..Names::default() };
+    let parameters = func.parameters.iter().map(|parameter| ParameterSpelling {
+        name: parameter.name.clone(),
+        type_spelling: parameter
+            .type_span
+            .and_then(|span| slice(source, span))
+            .map(|text| spell(text, names)),
+    });
+    parameters.collect()
+}
+
 /// The similarity of two functions, each parsed from its own source.
 ///
 /// # Errors
@@ -127,7 +147,7 @@ pub fn compare_functions(
     let mut symbols = SymbolTable::new();
     let left = ComparableFunction::parse("func1.ts", func1, source1, &mut symbols)?;
     let right = ComparableFunction::parse("func2.ts", func2, source2, &mut symbols)?;
-    Ok(score_pair(&left, &right, &symbols, options, 0.0))
+    Ok(score_pair(&left, &right, &mut symbols, options, 0.0))
 }
 
 /// The similarity of two functions prepared by `symbols`: that of their
@@ -139,7 +159,7 @@ pub fn compare_functions(
 fn score_pair(
     left: &ComparableFunction,
     right: &ComparableFunction,
-    symbols: &SymbolTable,
+    symbols: &mut SymbolTable,
     options: &TSEDOptions,
     threshold: f64,
 ) -> f64 {
@@ -157,6 +177,21 @@ fn score_pair(
     similarity
 }
 
+/// From which score on a difference in behavior caps it. What the trees put
+/// below that is no twin of anything.
+const CAPPED_FROM: f64 = 0.6;
+
+/// Most that two functions score of which one does something in the place of
+/// something else the other does.
+const SUBSTITUTION_CAP: f64 = 0.75;
+
+/// [`SUBSTITUTION_CAP`] for a pair that differs in `atoms` behavior-carrying
+/// atoms, counted on both sides: the more they are, the lower.
+#[allow(clippy::cast_precision_loss)]
+fn substitution_cap(atoms: usize) -> f64 {
+    (SUBSTITUTION_CAP - 0.03 * atoms.saturating_sub(2) as f64).max(0.55)
+}
+
 /// The similarity of one view of each of two functions.
 #[allow(clippy::cast_precision_loss)]
 fn score_views(
@@ -164,12 +199,12 @@ fn score_views(
     left_view: &View,
     right: &ComparableFunction,
     right_view: &View,
-    symbols: &SymbolTable,
+    symbols: &mut SymbolTable,
     options: &TSEDOptions,
     threshold: f64,
 ) -> f64 {
-    let size1 = left_view.prepared.len() as f64;
-    let size2 = right_view.prepared.len() as f64;
+    let size1 = left_view.size() as f64;
+    let size2 = right_view.size() as f64;
     // Pre-filter by size ratio. The minimum edit distance is at least
     // `|size1 - size2| * min(delete_cost, insert_cost)` (one tree has to
     // consume the size gap via deletes or inserts at that per-op rate),
@@ -179,15 +214,15 @@ fn score_views(
     // WASM CLI ever sets and the documented default) this collapses to
     // `size_ratio`, which gives us a clean `size_ratio < threshold` gate.
     //
-    // Direct callers can override `apted_options` though, and with
+    // Direct callers can override `costs` though, and with
     // smaller per-op costs the bound is looser — pairs that the simple
     // `size_ratio` formula would discard might still legitimately clear
     // the threshold. Skip the prune entirely in that case rather than
     // attempt a more elaborate bound; the threshold-aware cutoff below
     // still keeps the worst case bounded.
     if threshold > 0.0 && size1 > 0.0 && size2 > 0.0 {
-        let delete_cost = options.apted_options.delete_cost;
-        let insert_cost = options.apted_options.insert_cost;
+        let delete_cost = options.costs.delete_cost;
+        let insert_cost = options.costs.insert_cost;
         if delete_cost >= 1.0 && insert_cost >= 1.0 {
             let size_ratio = size1.min(size2) / size1.max(size2);
             if size_ratio < threshold {
@@ -196,108 +231,104 @@ fn score_views(
         }
     }
 
-    // Use the threshold-pruned distance when the caller actually supplied
-    // a useful budget; otherwise fall through to the full computation so
-    // callers that expect the exact score still get it.
-    let mut similarity = if threshold > 0.0 {
-        // Every layer below only ever lowers the score — each is a factor
-        // of at most one or a cap — so a pair whose tree similarity is
-        // under the threshold stays under it, and the distance can give
-        // up at exactly the threshold. (It used to give up at 0.7 times
-        // the threshold, "for headroom": the alignment, by far the
-        // costliest step of a scan, ran to the end for every pair sharing
-        // little more than half its nodes.)
-        let sim = prepared_tsed_with_threshold(
-            &left_view.prepared,
-            &right_view.prepared,
-            symbols,
-            options,
-            threshold,
-        );
-        if sim == 0.0 {
-            return 0.0;
-        }
-        sim
-    } else {
-        prepared_tsed(&left_view.prepared, &right_view.prepared, symbols, options)
+    // Every layer below only ever lowers the score: each is a factor of at
+    // most one or a cap. So a pair stays under the threshold when one of the
+    // caps is…
+    let cap = behavior_cap(left, left_view, right, right_view);
+    if threshold > CAPPED_FROM && cap < threshold {
+        return 0.0;
+    }
+    // …or when the trees are with all locals alike, which is as close as any
+    // naming of the locals can bring them; the distance can give up at
+    // exactly the threshold. (Where nodes come or go for free, two trees of
+    // different size may be at no distance, and score less for it than at a
+    // small one.)
+    let (left_script, right_script) = (&left_view.script, &right_view.script);
+    let bound = prepared_tsed_with_threshold(
+        left_script.anonymous(),
+        right_script.anonymous(),
+        symbols,
+        options,
+        threshold,
+    );
+    let is_bound = options.costs.delete_cost > 0.0 && options.costs.insert_cost > 0.0;
+    if is_bound && with_line_penalty(bound, left, right, options) < threshold {
+        return 0.0;
+    }
+
+    // Numbered by position, the locals of two functions that declare the
+    // same ones line up. When they do not, they are named by what takes
+    // whose place: what is another local by its number alone — because one
+    // of the two copies declares one more before it — is the same local.
+    //
+    // Which of the two names what stands in the place of something else is
+    // not always the one that is closer: a parameter list in another order
+    // differs in every parameter, and in the one place that uses one of them
+    // when they go by their places.
+    let score = |right_script: &ScriptTree, symbols: &SymbolTable| {
+        score_scripts((left, left_script), (right, right_script), cap, symbols, options, threshold)
     };
+    let numbered = prepared_tsed(left_script.prepared(), right_script.prepared(), symbols, options);
+    let are_numbered_alike = are_numbered_alike(left_script, right_script);
+    if are_numbered_alike && is_bound && numbered >= bound {
+        return score(right_script, symbols);
+    }
+    let Some(locals) = corresponding_locals(left_script, right_script, symbols, &options.costs)
+    else {
+        return score(right_script, symbols);
+    };
+    let named = right_script.in_the_names_of(left_script, &locals, symbols);
+    let similarity = score(&named, symbols);
+    // (Two readings, unless every local has kept its number.)
+    if are_numbered_alike && named.prepared() != right_script.prepared() {
+        similarity.max(score(right_script, symbols))
+    } else {
+        similarity
+    }
+}
 
-    // Apply line-count size penalty for short functions if enabled. This is a
-    // second, coarser guard on top of the node-count penalty in
-    // `calculate_tsed` — the purpose is to filter trivial lookalikes like
-    // `() => 0` vs `() => 1`. But the original formulation (`similarity *=
-    // avg_lines / 10.0` for functions under 10 lines) was far too aggressive
-    // for rename-only duplicates: a genuinely-duplicated 6-line helper with
-    // renamed identifiers would have its real ~0.91 TSED reduced to 0.55
-    // purely because it happened to be short, hiding obvious duplication from
-    // the default 0.8 threshold. We still want to discount pairs where the
-    // similarity signal is thin AND the function is short, but we should not
-    // punish high-similarity matches on short functions just for being short.
-    if options.size_penalty {
-        let avg_lines = f64::from(left.func.line_count() + right.func.line_count()) / 2.0;
-        if avg_lines < 10.0 {
-            // Confidence softener: scale the base short-function factor back
-            // toward 1.0 as the raw similarity approaches 1.0. At sim >= 0.92
-            // (essentially identical bodies) we apply no further penalty;
-            // below 0.6 we apply the full original short-function discount.
-            // The previous curve still pulled identical 3-line functions
-            // down by ~30% because the confidence range bottomed out at
-            // similarity 0.6 — but identical bodies already register at the
-            // node-count layer's softened score (~0.85) so the avg_lines
-            // multiplier should let those through.
-            let base_factor = (avg_lines / 10.0).max(0.1);
-            let confidence = ((similarity - 0.6) / 0.32).clamp(0.0, 1.0);
-            let effective_factor = base_factor + (1.0 - base_factor) * confidence;
-            similarity *= effective_factor;
+/// The similarity of two functions whose locals of one number are the same
+/// local. `cap` is the [`behavior_cap`] of the two.
+#[allow(clippy::cast_precision_loss)]
+fn score_scripts(
+    (left, left_script): (&ComparableFunction, &ScriptTree),
+    (right, right_script): (&ComparableFunction, &ScriptTree),
+    cap: f64,
+    symbols: &SymbolTable,
+    options: &TSEDOptions,
+    threshold: f64,
+) -> f64 {
+    let similarity =
+        prepared_tsed(left_script.prepared(), right_script.prepared(), symbols, options);
+    let mut similarity = with_line_penalty(similarity, left, right, options);
+    if similarity < threshold {
+        return 0.0;
+    }
+
+    if similarity > CAPPED_FROM {
+        similarity = similarity.min(cap);
+        let rewritten = rewritten_operations(left_script, right_script);
+        if rewritten > 0 {
+            similarity = similarity.min(substitution_cap(2 * rewritten));
         }
     }
 
-    // Behavioral-atom twin cap. Alpha-renaming makes true rename clones
-    // exactly equal, so a pair that is near-identical EXCEPT for a couple
-    // of behavior-carrying atoms — a different callee (`sendEmail` vs
-    // `sendSms`), a flipped operator (`*` vs `/`, `&&` vs `||`), a
-    // different builtin (`find` vs `findLast`), a for-of turned for-in —
-    // is precisely the "twins that do different things" false-positive
-    // shape. The direction of the difference matters:
+    // The atoms are sets, and see a substitution only when a function loses
+    // the last use of a name to one it did not have. The edit script says
+    // what stands in the place of what: one of three calls of `read` that
+    // calls `peek` instead, the arguments of a call the other way round,
+    // `total` where `subtotal` was.
     //
-    //   * SUBSTITUTIONS (each side has atoms the other lacks) rewrite
-    //     behavior and cap hard;
-    //   * one-sided ADDITIONS (one function is the other plus extra
-    //     work, e.g. an added logging line) are the classic
-    //     copy-paste-and-extend duplicate and stay reportable;
-    //   * any CONTROL-flow atom difference (loop kind, `break`,
-    //     `continue`) caps hard even one-sided — an added `break`
-    //     changes what the loop computes, unlike an added call.
-    //
-    // Plain string/number/boolean literals are deliberately NOT atoms:
-    // twins differing only in data constants are parameterizable
-    // duplicates (the corpus's F-P02 precedent).
-    if similarity > 0.6 {
-        let difference = left_view.atoms().difference(right_view.atoms());
-        if difference.control > 0 {
-            similarity = similarity.min(0.72);
-        } else if difference.missing_in_left > 0 && difference.missing_in_right > 0 {
-            let total = difference.missing_in_left + difference.missing_in_right;
-            let cap = (0.75 - 0.03 * (total.saturating_sub(2)) as f64).max(0.55);
-            similarity = similarity.min(cap);
-        } else if difference.missing_in_left + difference.missing_in_right >= 4 {
-            similarity = similarity.min(0.85);
+    // One such place makes another function of ten lines and is a detail in
+    // two hundred, so the cap goes up as the part of the function that is
+    // replaced goes down: at one in a hundred it is 0.8.
+    if similarity > SUBSTITUTION_CAP && similarity < 1.0 {
+        let replaced = replacements(left_script, right_script, symbols, &options.costs);
+        if replaced > 0 {
+            let size = left_script.behavior_size().min(right_script.behavior_size()).max(1);
+            let kept = 1.0 - 20.0 * replaced as f64 / size as f64;
+            similarity = similarity.min(substitution_cap(2 * replaced).max(kept));
         }
-    }
-
-    // Call-contract cap: an `async` function returns a promise and a
-    // generator returns an iterator, so a plain twin with the same body is
-    // a different contract for every caller (`getSymbol(): Promise<Symbol>`
-    // in an async API vs `getSymbol(): Symbol` in its sync sibling). The
-    // one equivalence is a sync function that chains the same promise —
-    // `return fetch(u).then((r) => …)` vs `const r = await fetch(u); …` —
-    // and the canonicalizer has already lowered that `.then` into the
-    // `await` the async twin spells, so an awaiting sync side is not a
-    // contract change. The marker used to be one relabelled node (or, for
-    // static methods and accessors, nothing at all), which identical
-    // bodies easily outweighed.
-    if similarity > 0.6 && call_contract_differs(left, right) {
-        similarity = similarity.min(0.72);
     }
 
     // Statement-order factor: two bodies made of the same statements in a
@@ -306,13 +337,105 @@ fn score_views(
     // behavior (`total += fee; total *= rate;` vs the reverse) and the
     // pair gets a distinctness multiplier; independent statements (two
     // unrelated `const`s swapped) reorder freely and stay untouched.
-    if similarity >= 0.8
-        && dependent_statements_permuted(left_view.body_statements(), right_view.body_statements())
-    {
+    if similarity >= 0.8 && reorders_dependent_statements(left_script, right_script) {
         similarity *= 0.85;
     }
 
     similarity
+}
+
+/// The line-count size penalty for short functions, where it is enabled: a
+/// second, coarser guard on top of the node-count penalty of the tree
+/// similarity, to filter trivial lookalikes like `() => 0` vs `() => 1`.
+///
+/// The original formulation (`similarity *= avg_lines / 10.0` for functions
+/// under 10 lines) was far too aggressive for rename-only duplicates: a
+/// genuinely-duplicated 6-line helper with renamed identifiers would have
+/// its real ~0.91 TSED reduced to 0.55 purely because it happened to be
+/// short, hiding obvious duplication from the default 0.8 threshold. We
+/// still want to discount pairs where the similarity signal is thin AND the
+/// function is short, but we should not punish high-similarity matches on
+/// short functions just for being short.
+fn with_line_penalty(
+    similarity: f64,
+    left: &ComparableFunction,
+    right: &ComparableFunction,
+    options: &TSEDOptions,
+) -> f64 {
+    let avg_lines = f64::from(left.func.line_count() + right.func.line_count()) / 2.0;
+    if !options.size_penalty || avg_lines >= 10.0 {
+        return similarity;
+    }
+    // Confidence softener: scale the base short-function factor back toward
+    // 1.0 as the raw similarity approaches 1.0. At sim >= 0.92 (essentially
+    // identical bodies) we apply no further penalty; below 0.6 we apply the
+    // full original short-function discount. The previous curve still pulled
+    // identical 3-line functions down by ~30% because the confidence range
+    // bottomed out at similarity 0.6 — but identical bodies already register
+    // at the node-count layer's softened score (~0.85) so the avg_lines
+    // multiplier should let those through.
+    let base_factor = (avg_lines / 10.0).max(0.1);
+    let confidence = ((similarity - 0.6) / 0.32).clamp(0.0, 1.0);
+    similarity * (base_factor + (1.0 - base_factor) * confidence)
+}
+
+/// Most that two functions score for what they do, whatever they call their
+/// locals and however alike they are otherwise. It applies to pairs above
+/// [`CAPPED_FROM`].
+///
+/// *Behavioral atoms.* Alpha-renaming makes true rename clones exactly
+/// equal, so a pair that is near-identical EXCEPT for a couple of
+/// behavior-carrying atoms — a different callee (`sendEmail` vs `sendSms`),
+/// a flipped operator (`*` vs `/`, `&&` vs `||`), a different builtin
+/// (`find` vs `findLast`), a for-of turned for-in — is precisely the "twins
+/// that do different things" false-positive shape. The direction of the
+/// difference matters:
+///
+///   * SUBSTITUTIONS (each side has atoms the other lacks) rewrite
+///     behavior and cap hard;
+///   * one-sided ADDITIONS (one function is the other plus extra work,
+///     e.g. an added logging line) are the classic copy-paste-and-extend
+///     duplicate and stay reportable;
+///   * any CONTROL-flow atom difference (loop kind, `break`, `continue`)
+///     caps hard even one-sided — an added `break` changes what the loop
+///     computes, unlike an added call.
+///
+/// Plain string/number/boolean literals are deliberately NOT atoms: twins
+/// differing only in data constants are parameterizable duplicates (the
+/// corpus's F-P02 precedent).
+///
+/// *Call contract.* An `async` function returns a promise and a generator
+/// returns an iterator, so a plain twin with the same body is a different
+/// contract for every caller (`getSymbol(): Promise<Symbol>` in an async API
+/// vs `getSymbol(): Symbol` in its sync sibling). The one equivalence is a
+/// sync function that chains the same promise — `return fetch(u).then((r)
+/// => …)` vs `const r = await fetch(u); …` — and the canonicalizer has
+/// already lowered that `.then` into the `await` the async twin spells, so
+/// an awaiting sync side is not a contract change. The marker used to be one
+/// relabelled node (or, for static methods and accessors, nothing at all),
+/// which identical bodies easily outweighed.
+fn behavior_cap(
+    left: &ComparableFunction,
+    left_view: &View,
+    right: &ComparableFunction,
+    right_view: &View,
+) -> f64 {
+    let difference = left_view.atoms().difference(right_view.atoms());
+    let changed = difference.missing_in_left + difference.missing_in_right;
+    let atoms = if difference.control > 0 {
+        0.72
+    } else if difference.missing_in_left > 0 && difference.missing_in_right > 0 {
+        substitution_cap(changed)
+    } else if changed >= 4 {
+        0.85
+    } else {
+        1.0
+    };
+    if call_contract_differs(left, right) {
+        atoms.min(0.72)
+    } else {
+        atoms
+    }
 }
 
 /// Whether the two functions expose different call contracts: generator vs
@@ -328,16 +451,6 @@ fn call_contract_differs(left: &ComparableFunction, right: &ComparableFunction) 
     }
     let sync_side = if left.func.is_async { right } else { left };
     !sync_side.yields_promise()
-}
-
-fn is_function_like_node(kind: &str) -> bool {
-    matches!(
-        kind,
-        "FunctionDeclaration"
-            | "FunctionExpression"
-            | "ArrowFunctionExpression"
-            | "MethodDefinition"
-    )
 }
 
 /// Whether `matches` holds for a node of the comparison fragment's own
@@ -500,7 +613,7 @@ pub fn find_similar_function_pairs(
             }
 
             let similarity =
-                score_pair(&left.function, &right.function, &symbols, options, threshold);
+                score_pair(&left.function, &right.function, &mut symbols, options, threshold);
             if similarity >= threshold {
                 similar_pairs.push(SimilarFunctionPair {
                     left_file: left.file_index,

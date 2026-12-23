@@ -1,5 +1,289 @@
 # Changelog
 
+## Unreleased
+
+What corresponds to what: which declarations there are to compare, which
+local of a function is which of its copy, what stands in the place of
+what, and which part of a type is which. The engine had an answer of its
+own making to each of these: lists of the statements that may hold a
+declaration, sets of names, the text of a type split at `|`. Where an
+established implementation of the same thing exists it takes over now —
+oxc's visitor, scopes and printer, the APTED edit script, the Hungarian
+method (see *Dependencies*) — and what those know that the hand-written
+code did not is what changes in the report. 52 new ground-truth pairs pin
+it (corpus now **475 pairs**); the v0.10.1 engine gets 36 of them wrong,
+this one classifies all 475 correctly.
+
+No option, report field or symbol name changes. Scores do, and so does
+what is found: functions, types and classes that were never compared with
+anything join the report, and twins that do something else leave it.
+
+### Detection accuracy
+
+Scores are v0.10.1 → this version for the corpus pair named.
+
+- **Functions — a copy that declares more** (recall): locals are numbered
+  in the order they are declared in, so one `const` at the top of a copy,
+  or one parameter in front, made every variable below it another one.
+  When two functions do not declare the same locals, their trees are laid
+  over each other with all locals alike, and each is matched with the one
+  it shares the most places with (0.749 → 0.870, 0.590 → 0.840; XF-P91,
+  XF-P92). What the callers know stays what it is: a parameter is the one
+  in the same place unless its name or its type says that the copy takes
+  them in another order, as a clamp does with its three numbers (0.894 →
+  0.977; XF-P93, XF-P99, XF-P100), and what is taken out of a parameter
+  goes by its key.
+- **Functions — one thing in the place of another** (precision): names
+  were compared as sets, so a twin that calls `commit` where the other
+  calls `begin`, passes two arguments the other way round, returns the
+  value before the update instead of the one after it, or divides where
+  the other multiplies was a duplicate as long as both functions used all
+  of them somewhere (0.94–0.99 → 0.750; XF-N69 – XF-N72, XF-N77). The
+  edit script says what stands in the place of what, and one such place
+  caps the score. Two things in each other's place are two: a backup and
+  the restore that does to either folder what the other does to the other
+  one (0.982 → 0.630; XF-N82). A statement or a property that has only
+  changed its place in a list is none, also when it was edited on the way:
+  the script keeps to the order of the nodes, so the members of a list are
+  laid over the ones they agree with most after it. So does `||` for `&&` next to conditions of both kinds
+  (0.976 → 0.690; XF-N74), a condition turned around that is asked twice
+  (0.992 → 0.750; XF-N75), and `queue.length > 1` for `queue.length > 0`,
+  which is converted as `queue.length` (0.924 → 0.750; XF-N76). In a
+  large function one such place is a detail: the cap is 0.75 up to 80
+  names and operators and 0.8 at a hundred, so the messages of two
+  languages that differ in one variable stay together (0.821; XF-P98).
+  Turning around a comparison or a subtraction of the same two operands
+  caps functions of any size, as before (XF-N79), and so does turning
+  around every one: the ascending and the descending order of the same
+  two items are not one function (0.956 → 0.570; XF-N80).
+- **Functions — which property is read** (precision): reading `owner`
+  out of a record and reading `payer` were one thing when the function
+  kept either in a constant (`const { owner: found } = await load(id)`),
+  because the keys of any destructuring counted as names the caller
+  chose. That holds for what a function takes its own parameter apart
+  by — viem has a watcher per event, one with `onBurn`, one with
+  `onTransfer` (0.987 as before; XF-P97) — and nowhere else (0.993 →
+  0.750; XF-N78).
+- **Functions — wherever they are declared** (recall): the walk listed
+  the statements that may hold a declaration. A function in a block, in a
+  callback or in an immediately invoked function was compared with
+  nothing, and neither was one in an object handed to a call
+  (`createSlice({ reducers: { … } })`), in a returned object, behind a
+  call that wraps it (`const load = memo(async () => {…})`) or behind an
+  assignment (`module.exports.load = …`). They are found now, once each,
+  and named after what leads to them (none → 1.000; XF-P94 – XF-P96).
+- **Functions — constants in any order**: independent constants that only
+  read are put in one order, which was that of a hash of their values. A
+  copy with another number in one of them had it in any other place, and
+  a difference of one literal cost as much as a statement more and one
+  less. They are ordered by what a copy changes last.
+- **Types — the tree instead of the text** (precision and recall): the
+  type of a member was rendered to text and read back by splitting it at
+  `|`, `&` and `=>` with counted brackets. Rendered without parentheses,
+  `(A | B)[]` was `A | B[]`, a callback that may be missing was one that
+  may return nothing, and a method that returns `User | undefined` an
+  optional method that returns a `User` (0.413 → 0.980, 0.984 → 0.393;
+  XT-P34, XT-N37). Two types that differ were as alike as their texts:
+  `Decode` and `Encode`, or two helpers of which one infers what the
+  other gives up, share most of their characters (0.925 → 0.418, 0.936 →
+  0.504, 0.879 → 0.204; XT-N40, XT-N41). Types are parsed, rewritten and
+  compared as syntax trees, part by part, each weighted by its size. A
+  conditional type on another condition is another type, however much of
+  the rest is equal.
+- **Types — type parameters inside a type** (recall): those of a method,
+  a mapped type or an `infer` go by position like those of the
+  declaration (0.127 → 0.977; XT-P35), and their defaults count like their
+  constraints. The labels of a tuple are documentation, wherever the tuple
+  is (0.804 → 0.970; XT-P39).
+- **Types — the types of values** (precision and recall): `typeof
+  schema` was one type in every file with a `schema`. It is the type of
+  what the constant holds: `z.infer<typeof schema>` of two forms are two
+  types, and of a copied schema one, whatever the copy is called (0.984 →
+  0.431, 0.505 → 0.990; XT-N38, XT-P37). What a constant is made of
+  counts: `z.object(fields)` is as many schemas as there are `fields`
+  (0.998 → 0.445; XT-N42). So do the types it is written with, which make
+  two of `createContext<User>(null)` and `createContext<Order>(null)`, and
+  the key it is picked by from another value. Every `Symbol()` is its own
+  (XT-N39).
+- **Types and classes — what a signature says of its parameters**
+  (precision and recall): `typeof` a parameter and a predicate like `value
+  is User` are about the parameter in that place, or a part of it, and not
+  about its name.
+- **Types and classes — wherever they are declared** (recall): in a
+  function, in a callback, in `declare global`; class expressions handed
+  to a call (none → 0.984, none → 0.918; XT-P36, XC-P22).
+- **Types and classes — members matched as a whole** (recall): members
+  under other names were paired one after the other, each with the first
+  that would do, which could leave the last two without a partner. The
+  pairing with the largest sum wins (0.631 → 0.892; XT-P38).
+- **Classes — what a method does with which field** (precision and
+  recall): the body of a method was compared with every `this.<field>`
+  alike, so a ratio and its reciprocal were one method and a call of
+  another method of the base class the same call (0.867 → 0.675, 0.812 →
+  0.557; XC-N18, XC-N19). The fields a method uses are numbered like the
+  locals of a function, and tell which private field is which where the
+  names do not (0.803 → 0.846; XC-P21). Two results kept apart by a
+  literal that spells the class are two (0.880 → 0.795; XC-N20).
+
+Left apart as before: a name taken from a namespace and the same name
+imported on its own (`React.useState` and `useState`, 0.790). Over 23
+packages, reading the one as the other would have paired a single helper
+of three lines.
+
+### Dependencies
+
+| Written by hand until now | Now |
+| --- | --- |
+| Three walks over a file, each with a list of the statements to enter | One `oxc_ast_visit::Visit` |
+| Splitting the text of a type at `\|`, `&` and `=>`; the scopes of its type parameters; printing it | `oxc_parser`, `oxc_semantic`, `oxc_codegen` |
+| Finding the comment above a declaration in the source text | The comments oxc attaches to tokens |
+| Tables of reserved words and of what an identifier may contain | `oxc_syntax` |
+| Pairing members one after the other | The Hungarian method of `pathfinding` |
+| Which operands of which operation are swapped | The edit script of `apted` |
+
+`apted`, `pathfinding`, `oxc_codegen` and `oxc_syntax` are new to the
+engine; the npm package has the dependencies it had.
+
+Tried and not taken:
+
+- *APTED for the distance itself.* TSED is defined with it, but it hands
+  the children of a deleted node to its parent, and code that is nested
+  otherwise is not the same code: two labeled pairs fell on the wrong
+  side, and so did pairs like tiptap's `skipWhitespace` and
+  `skipToWhitespace` (0.954).
+- *`oxc_minifier` for the canonical form.* On the 269 function pairs of
+  v0.10.0 the minifier alone gets 72 wrong, where no canonical form at
+  all gets 86 wrong, and it adds five errors to the engine's own, which
+  makes none.
+- *TypeScript's checker for types.* What it finds to be one type and the
+  engine does not are, in real packages, aliases of one name
+  (`type A = B`) and empty extensions, which are one definition already.
+
+### On code nobody wrote for it
+
+`npm run bench:mutation -- <directories>` is new: it takes functions of 5
+to 60 lines out of a codebase, changes one thing in each, and compares
+the original with the changed one at the default settings. The share of
+pairs that are reported, v0.10.1 → this version, on the sources of 21
+npm packages:
+
+| Twins: one thing is another | Pairs | Reported |
+| --- | ---: | ---: |
+| a method: a new name | 1,786 | 31.1% → 0.4% |
+| a method: another of the function | 1,072 | 95.7% → 0.7% |
+| a property: a new name | 1,484 | 52.7% → 0.3% |
+| a property: another of the function | 970 | 98.0% → 0.6% |
+| a variable: another of the function | 1,434 | 97.6% → 1.0% |
+| two arguments swapped | 1,324 | 93.8% → 0.5% |
+| two parameters swapped in the whole body | 775 | 99.2% → 0.0% |
+| an arithmetic operator | 288 | 69.4% → 1.0% |
+| a logical operator | 707 | 38.0% → 0.6% |
+| an equality | 789 | 52.5% → 0.6% |
+| a negation dropped | 448 | 80.8% → 0.4% |
+| the boundary of a comparison | 341 | 9.4% → 0.0% |
+| **all** | 11,418 | 70.1% → 0.5% |
+
+| Copies: one thing more, or in another order | Pairs | Reported |
+| --- | ---: | ---: |
+| a call first | 1,373 | 85.9% → 85.9% |
+| a constant first | 1,373 | 67.0% → 80.7% |
+| a constant in between | 1,373 | 86.2% → 87.3% |
+| a parameter first | 1,373 | 95.7% → 99.7% |
+| the parameters in another order | 480 | 99.2% → 99.8% |
+| **all** | 5,972 | 84.9% → 89.3% |
+| from functions of 10 to 60 lines | 4,217 | 94.9% → 97.1% |
+
+The packages: @noble/curves 2.5.2, @tanstack/ai 1.15.0,
+@tanstack/form-core 1.33.6, @tanstack/react-query 5.108.9,
+@tanstack/react-router 1.171.0, @tanstack/router-core 1.172.0,
+@tanstack/solid-router 1.170.44, @tanstack/virtual-core 3.22.2,
+@uniswap/v3-sdk 3.31.12, @wagmi/core 3.6.10, cheerio 1.2.0, chevrotain
+13.6.0, css-select 7.0.0, domutils 4.1.2, entities 9.0.0, htmlparser2
+12.0.0, immer 11.2.26, ox 1.10.7, prosemirror-model 1.26.0,
+prosemirror-view 1.45.0, wagmi 3.7.12. The rules were tuned on others,
+but for two things that these showed: the order of constants, and what it
+is that two swapped parameters leave behind. That one was checked on ten
+more, whose functions had not been changed like this before (ai, ethers,
+mobx, msw, @tanstack/query-core, redux-toolkit, rxdb, rxjs, tiptap core
+and @trpc/server): 99.0% → 0.8% of 878 pairs, among 65.4% → 0.3% of
+12,842 twins and 87.8% → 91.4% of 5,800 copies.
+
+### Real-world effect
+
+Default settings, pairs reported by v0.10.1 → this version and the time of
+a run (the two in turn, on a shared 4-core 2.8 GHz Xeon), over the sources
+these packages publish to npm:
+
+| Target | functions | types | classes | overlap | time |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| ai 7.1.18 `src` (430 files) | 365 → 458 | 30 → 28 | 22 → 22 | 1,882 → 2,274 | 1.8 s → 2.3 s |
+| effect 4.2.1 `src` (904 files) | 3,865 → 5,117 | 1,238 → 601 | 28 → 32 | 10,356 → 19,338 | 52 s → 65 s |
+| ethers 6.18.0 `src.ts` (143 files) | 74 → 90 | 3 → 3 | 1 → 1 | 508 → 513 | 1.4 s → 1.4 s |
+| msw 2.15.0 `src` (158 files) | 11 → 27 | 5 → 4 | 0 → 54 | 106 → 125 | 0.36 s → 0.48 s |
+| redux-toolkit 2.16.0 `src` (107 files) | 17 → 18 | 32 → 14 | 1 → 0 | 194 → 210 | 0.79 s → 0.79 s |
+| rxdb 17.7.2 `src` (294 files) | 296 → 308 | 46 → 47 | 2 → 2 | 1,780 → 1,915 | 2.0 s → 2.3 s |
+| rxjs 7.8.2 `src` (251 files) | 21 → 30 | 9 → 7 | 0 → 0 | 90 → 104 | 0.41 s → 0.44 s |
+| tiptap core 3.35.3 `src` (330 files) | 44 → 209 | 10 → 9 | 1 → 1 | 737 → 935 | 0.57 s → 0.76 s |
+| viem 2.58.15 (1,520 files) | 2,671 → 2,700 | 21,814 → 21,685 | 496 → 496 | 6,647 → 6,775 | 16 s → 9.7 s |
+| zod 4.6.7 `src` (332 files) | 4,622 → 4,858 | 154 → 230 | 3 → 13 | 23,799 → 24,615 | 5.1 s → 28 s |
+
+- **New function pairs** are functions that were not looked at: the
+  `addAttributes` and `addOptions` of tiptap's extensions, the `onNone`
+  and `onFailure` handlers of effect, the handlers and mocks inside the
+  tests of msw and ai; and the locales of zod, whose constants stay in
+  line now.
+- **Function pairs that left** (39) do different things: effect's
+  `withConsoleLog` and `withConsoleError`, its `pick` and `omit` and its
+  `encodeSchema` and `encodeSchemaString`, zod's `_safeParse` and
+  `_safeParseAsync` and the `utf8ToBytes` and `bytesToUtf8` of its tests,
+  viem's `getBalance` and `hasRole`, msw's `announceConnection` and
+  `failConnection`, rxdb's `patch` and `incrementalPatch`.
+- **Types that left** are aliases like `type Message = typeof
+  Message.Type`, declared per module of effect over another `Message`,
+  the inference helpers that give back another parameter
+  (`Success`/`Error`/`Services` of effect, `$InferObjectInput` and
+  `$InferObjectOutput` of zod, `QueryKeys` and `MutationKeys` of
+  redux-toolkit) and viem's `TransactionSerializedEIP1559` and its
+  siblings, which are told apart by their template literal.
+- **New types and classes** are the declarations inside the tests of zod
+  and msw — one `HttpFrame` declared in seven callbacks — and types whose
+  parentheses or type parameters used to be in the way.
+- Redux-toolkit's `RejectWithValue` and `FulfillWithMeta` left class mode
+  (0.880 → 0.795).
+
+### Performance
+
+Function mode computes an edit script for every pair that is about to be
+reported and is not identical, and a second one where the locals do not
+line up. That is what zod's fifty locales of a hundred lines each take
+the time for. Without such a family a scan takes up to a third longer
+than before, most of it for the functions it finds in addition; type mode
+takes less, which shows on viem. Two generated functions of ten thousand
+nodes each are compared without a script.
+
+### Internals
+
+- The module of the tree distance is `tree_distance`. It was called
+  `apted`, which it never was; the crate of that name computes the edit
+  script now.
+- A hash that ordered constants took the width of the platform's integers
+  into account, so a native build of the engine did not always report
+  what the WebAssembly one does. They agree on every package above.
+
+### Weights
+
+- The operation weights (rename 0.3, delete 1.0, insert 1.0) keep 475/475
+  under every setting in rename 0.2–0.4 × delete/insert 0.8–1.0. At
+  rename 0.5 the one pair of v0.10.0 falls that did (XF-P84). The closest
+  negative is XF-N36 at rename 0.2 (0.797 against the 0.8 threshold).
+
+### Accuracy
+
+| Engine | Corpus | Wrong labels | Error rate | Accuracy |
+| --- | --- | ---: | ---: | ---: |
+| v0.10.1 | 475 pairs | 36 / 475 | 7.58% | 92.42% |
+| this version | 475 pairs | 0 / 475 | 0.00% | 100.00% |
+
 ## 0.10.1 — 2026-12-16
 
 Version bump only.

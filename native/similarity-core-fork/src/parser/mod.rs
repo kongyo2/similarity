@@ -55,6 +55,8 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
+pub(crate) use peephole::is_reorderable_declaration;
+
 use crate::source::with_program;
 use crate::tree::TreeNode;
 

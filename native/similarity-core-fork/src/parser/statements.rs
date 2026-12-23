@@ -509,6 +509,14 @@ pub(super) fn class_declaration_to_tree_node(
         .map_or_else(|| default_label.to_string(), |id| cx.identifier_label(id.span, &id.name));
     let mut node = TreeNode::new(label, "ClassDeclaration");
 
+    // `class extends Base { … }` in a mixin is all about `Base`.
+    if let Some(base) = &class.super_class {
+        let mut heritage = TreeNode::new("extends", "ClassHeritage");
+        if let Some(base) = expression_to_tree_node(base, cx) {
+            heritage.add_child(base);
+        }
+        node.add_child(Rc::new(heritage));
+    }
     for element in &class.body.body {
         if let Some(elem_node) = class_element_to_tree_node(element, cx) {
             node.add_child(elem_node);

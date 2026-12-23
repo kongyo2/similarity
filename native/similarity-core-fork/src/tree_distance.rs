@@ -1,12 +1,13 @@
 use crate::tree::TreeNode;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
+use std::ops::Range;
 use std::rc::Rc;
 
 /// What one edit costs. A rename is scaled by what it renames (see
 /// [`SymbolTable::rename_cost`]).
 #[derive(Debug, Clone)]
-pub struct APTEDOptions {
+pub struct EditCosts {
     pub rename_cost: f64,
     pub delete_cost: f64,
     pub insert_cost: f64,
@@ -153,6 +154,36 @@ pub struct SymbolTable {
     identifier_like_kinds: Vec<bool>,
 }
 
+/// A symbol with what the rename cost reads of it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Symbol {
+    number: u32,
+    traits: SymbolTraits,
+}
+
+impl Symbol {
+    /// See [`SymbolTable::rename_cost`].
+    pub(crate) fn rename_cost(self, other: Self, options: &EditCosts) -> f64 {
+        if self.number == other.number {
+            return 0.0;
+        }
+        let (traits1, traits2) = (self.traits, other.traits);
+        if traits1.kind == traits2.kind {
+            if traits1.identifier_like {
+                if traits1.semantic_builtin && traits2.semantic_builtin {
+                    rename_cap(options)
+                } else {
+                    options.rename_cost
+                }
+            } else {
+                (options.rename_cost * 2.0).min(rename_cap(options))
+            }
+        } else {
+            (options.rename_cost * 3.0).min(rename_cap(options))
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct SymbolTraits {
     /// The kind, numbered.
@@ -190,6 +221,12 @@ impl SymbolTable {
         symbol
     }
 
+    /// The number of `(label, kind)`, for what is compared with the nodes of
+    /// trees by number.
+    pub(crate) fn symbol(&mut self, label: &str, kind: &'static str) -> u32 {
+        self.intern(label, kind)
+    }
+
     /// Prepare `root` for comparison with the other trees prepared by this
     /// table.
     pub fn prepare(&mut self, root: &TreeNode) -> PreparedTree {
@@ -203,7 +240,15 @@ impl SymbolTable {
             sizes.push(node.subtree_size() as u32);
             stack.extend(node.children.iter().rev().map(Rc::as_ref));
         }
+        PreparedTree { histogram: self.histogram(&symbols), symbols, sizes }
+    }
 
+    /// `tree` with other symbols on its nodes.
+    pub(crate) fn with_symbols(&self, tree: &PreparedTree, symbols: Vec<u32>) -> PreparedTree {
+        PreparedTree { histogram: self.histogram(&symbols), symbols, sizes: tree.sizes.clone() }
+    }
+
+    fn histogram(&self, symbols: &[u32]) -> Vec<SymbolCount> {
         let mut sorted: Vec<(u32, u32)> =
             symbols.iter().map(|&symbol| (self.traits[symbol as usize].kind, symbol)).collect();
         sorted.sort_unstable();
@@ -214,7 +259,7 @@ impl SymbolTable {
                 _ => histogram.push(SymbolCount { kind, symbol, count: 1 }),
             }
         }
-        PreparedTree { symbols, sizes, histogram }
+        histogram
     }
 
     /// A lower bound on the edit distance between two prepared trees, from
@@ -237,7 +282,7 @@ impl SymbolTable {
         &self,
         tree1: &PreparedTree,
         tree2: &PreparedTree,
-        options: &APTEDOptions,
+        options: &EditCosts,
     ) -> f64 {
         // The cheapest a pair of unequal nodes can be: within an
         // identifier-like kind, within any other kind, and across kinds
@@ -339,25 +384,12 @@ impl SymbolTable {
     ///     e.g. CallExpression vs BinaryExpression). Capped so that the
     ///     alignment still prefers a rename over delete+insert when the
     ///     rename would otherwise be cheaper than delete + insert.
-    fn rename_cost(&self, symbol1: u32, symbol2: u32, options: &APTEDOptions) -> f64 {
-        if symbol1 == symbol2 {
-            return 0.0;
-        }
+    fn rename_cost(&self, symbol1: u32, symbol2: u32, options: &EditCosts) -> f64 {
+        self.described(symbol1).rename_cost(self.described(symbol2), options)
+    }
 
-        let (traits1, traits2) = (self.traits[symbol1 as usize], self.traits[symbol2 as usize]);
-        if traits1.kind == traits2.kind {
-            if traits1.identifier_like {
-                if traits1.semantic_builtin && traits2.semantic_builtin {
-                    rename_cap(options)
-                } else {
-                    options.rename_cost
-                }
-            } else {
-                (options.rename_cost * 2.0).min(rename_cap(options))
-            }
-        } else {
-            (options.rename_cost * 3.0).min(rename_cap(options))
-        }
+    pub(crate) fn described(&self, symbol: u32) -> Symbol {
+        Symbol { number: symbol, traits: self.traits[symbol as usize] }
     }
 }
 
@@ -369,7 +401,7 @@ impl SymbolTable {
 /// collapse to zero for callers that configure very small per-operation
 /// costs, and a zero cap would make substitutions free, so the cap scales
 /// with the configured costs instead.
-fn rename_cap(options: &APTEDOptions) -> f64 {
+fn rename_cap(options: &EditCosts) -> f64 {
     ((options.delete_cost + options.insert_cost) * 0.99).max(0.0)
 }
 
@@ -381,7 +413,7 @@ fn rename_cap(options: &APTEDOptions) -> f64 {
 /// and the sibling after a node `c` is `c + size(c)`. No child lists are
 /// stored at all. A function is prepared once, however many functions it
 /// is compared with.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreparedTree {
     /// The symbol of each node.
     symbols: Vec<u32>,
@@ -392,7 +424,7 @@ pub struct PreparedTree {
 }
 
 /// How often one symbol occurs in a tree.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SymbolCount {
     /// The kind of the symbol, numbered.
     kind: u32,
@@ -405,6 +437,42 @@ impl PreparedTree {
     #[must_use]
     pub fn len(&self) -> usize {
         self.symbols.len()
+    }
+
+    /// The symbol of each node, in pre-order.
+    pub(crate) fn symbols(&self) -> &[u32] {
+        &self.symbols
+    }
+
+    /// The indices of `index`'s children, in order.
+    pub(crate) fn children(&self, index: usize) -> impl Iterator<Item = usize> + '_ {
+        let end = index + self.sizes[index] as usize;
+        let first = Some(index + 1).filter(|&first| first < end);
+        std::iter::successors(first, move |&child| {
+            Some(child + self.sizes[child] as usize).filter(|&next| next < end)
+        })
+    }
+
+    /// What holds each node: `None` for the root.
+    pub(crate) fn parents(&self) -> Vec<Option<usize>> {
+        let mut parents = vec![None; self.len()];
+        for index in 0..self.len() {
+            for child in self.children(index) {
+                parents[child] = Some(index);
+            }
+        }
+        parents
+    }
+
+    /// The nodes of the subtree at `index`.
+    pub(crate) fn nodes_of(&self, index: usize) -> Range<usize> {
+        index..index + self.sizes[index] as usize
+    }
+
+    /// The nodes in `range`, one or several whole subtrees: two runs are the
+    /// same trees when both of their lists are equal.
+    pub(crate) fn run(&self, range: Range<usize>) -> (&[u32], &[u32]) {
+        (&self.symbols[range.clone()], &self.sizes[range])
     }
 
     fn size(&self, index: usize) -> f64 {
@@ -461,7 +529,7 @@ struct Alignment<'t> {
     tree1: &'t PreparedTree,
     tree2: &'t PreparedTree,
     table: &'t SymbolTable,
-    options: &'t APTEDOptions,
+    options: &'t EditCosts,
     /// Stack of child-cost matrices and alignment rows.
     costs: Vec<f64>,
     /// Stack of child index lists.
@@ -501,7 +569,7 @@ impl<'t> Alignment<'t> {
         tree1: &'t PreparedTree,
         tree2: &'t PreparedTree,
         table: &'t SymbolTable,
-        options: &'t APTEDOptions,
+        options: &'t EditCosts,
     ) -> Self {
         Self {
             tree1,
@@ -1108,7 +1176,7 @@ fn walk_back(rounds: &[Vec<isize>], left_len: isize, right_len: isize) -> Vec<(u
 pub fn compute_edit_distance(
     tree1: &Rc<TreeNode>,
     tree2: &Rc<TreeNode>,
-    options: &APTEDOptions,
+    options: &EditCosts,
 ) -> f64 {
     let mut table = SymbolTable::new();
     let (prepared1, prepared2) = (table.prepare(tree1), table.prepare(tree2));
@@ -1121,7 +1189,7 @@ pub fn prepared_edit_distance(
     tree1: &PreparedTree,
     tree2: &PreparedTree,
     table: &SymbolTable,
-    options: &APTEDOptions,
+    options: &EditCosts,
 ) -> f64 {
     Alignment::new(tree1, tree2, table, options).distance(0, 0)
 }
@@ -1140,7 +1208,7 @@ pub fn prepared_edit_distance(
 pub fn compute_edit_distance_with_cutoff(
     tree1: &Rc<TreeNode>,
     tree2: &Rc<TreeNode>,
-    options: &APTEDOptions,
+    options: &EditCosts,
     max_distance: f64,
 ) -> f64 {
     let mut table = SymbolTable::new();
@@ -1154,7 +1222,7 @@ pub fn prepared_edit_distance_with_cutoff(
     tree1: &PreparedTree,
     tree2: &PreparedTree,
     table: &SymbolTable,
-    options: &APTEDOptions,
+    options: &EditCosts,
     max_distance: f64,
 ) -> f64 {
     // Sound global lower bound: every edit script has to bridge the size
@@ -1198,8 +1266,8 @@ mod tests {
         Rc::new(inner)
     }
 
-    fn unit_options() -> APTEDOptions {
-        APTEDOptions { rename_cost: 1.0, delete_cost: 1.0, insert_cost: 1.0 }
+    fn unit_options() -> EditCosts {
+        EditCosts { rename_cost: 1.0, delete_cost: 1.0, insert_cost: 1.0 }
     }
 
     #[test]
@@ -1265,14 +1333,14 @@ mod tests {
         // must still flag the pair without running the full DP.
         let t1 = node("F", "K", (1..=12).map(|i| leaf(&format!("a{i}"), "Identifier")).collect());
         let t2 = node("F", "K", (1..=12).map(|i| leaf(&format!("z{i}"), "Identifier")).collect());
-        let options = APTEDOptions { rename_cost: 0.3, ..unit_options() };
+        let options = EditCosts { rename_cost: 0.3, ..unit_options() };
         let distance = compute_edit_distance_with_cutoff(&t1, &t2, &options, 1.0);
         assert!(distance >= DISTANCE_EXCEEDED);
     }
 
     #[test]
     fn builtin_method_swap_costs_more_than_identifier_rename() {
-        let options = APTEDOptions { rename_cost: 0.3, ..unit_options() };
+        let options = EditCosts { rename_cost: 0.3, ..unit_options() };
         let map1 = leaf("map", "Identifier");
         let filter = leaf("filter", "Identifier");
         let local1 = leaf("total", "Identifier");
@@ -1286,7 +1354,7 @@ mod tests {
     /// The distance with child lists aligned exactly up to `exact_cells`
     /// cells.
     fn distance_with_limit(t1: &Rc<TreeNode>, t2: &Rc<TreeNode>, exact_cells: usize) -> f64 {
-        let options = APTEDOptions { rename_cost: 0.3, ..unit_options() };
+        let options = EditCosts { rename_cost: 0.3, ..unit_options() };
         let mut table = SymbolTable::new();
         let (prepared1, prepared2) = (table.prepare(t1), table.prepare(t2));
         let mut alignment = Alignment::new(&prepared1, &prepared2, &table, &options);
@@ -1483,7 +1551,7 @@ mod tests {
                 .collect();
             node("ArrayExpression", "ArrayExpression", entries)
         };
-        let options = APTEDOptions { rename_cost: 0.3, ..unit_options() };
+        let options = EditCosts { rename_cost: 0.3, ..unit_options() };
         let distance = compute_edit_distance(&table(10), &table(1400), &options);
         // Two entries renamed.
         assert!((distance - 2.0 * 0.6).abs() < 1e-9, "{distance}");
@@ -1503,7 +1571,7 @@ mod tests {
                 .collect();
             node("ArrayExpression", "ArrayExpression", entries)
         };
-        let options = APTEDOptions { rename_cost: 0.3, ..unit_options() };
+        let options = EditCosts { rename_cost: 0.3, ..unit_options() };
         let distance = compute_edit_distance(&table(&[]), &table(&[3, 700, 1499]), &options);
         assert!((distance - 3.0 * 0.6).abs() < 1e-9, "{distance}");
         assert_eq!(compute_edit_distance(&table(&[]), &table(&[]), &options), 0.0);
@@ -1527,7 +1595,7 @@ mod tests {
 
     #[test]
     fn statements_match_the_same_statements_inside_a_wrapper() {
-        let options = APTEDOptions { rename_cost: 0.3, ..unit_options() };
+        let options = EditCosts { rename_cost: 0.3, ..unit_options() };
         let body = || vec![call("load"), call("check"), call("store"), call("notify")];
         let flat = block(body());
         // The whole body inside a condition: the `if`, its test and its
@@ -1561,7 +1629,7 @@ mod tests {
 
     #[test]
     fn a_wrapper_is_only_taken_when_it_is_cheaper() {
-        let options = APTEDOptions { rename_cost: 0.3, ..unit_options() };
+        let options = EditCosts { rename_cost: 0.3, ..unit_options() };
         // Two lists that differ in one statement are one rename apart,
         // with or without an `if` among them.
         let left = block(vec![call("a"), if_around("c", vec![call("b")]), call("d")]);
@@ -1604,12 +1672,12 @@ mod tests {
     fn the_lower_bound_never_exceeds_the_distance() {
         let mut next = random_numbers(23);
         let option_sets = [
-            APTEDOptions { rename_cost: 0.3, ..unit_options() },
+            EditCosts { rename_cost: 0.3, ..unit_options() },
             unit_options(),
             // Costs under which a rename is dearer than a delete and an
             // insert, and asymmetric ones.
-            APTEDOptions { rename_cost: 5.0, ..unit_options() },
-            APTEDOptions { rename_cost: 0.4, delete_cost: 0.5, insert_cost: 2.0 },
+            EditCosts { rename_cost: 5.0, ..unit_options() },
+            EditCosts { rename_cost: 0.4, delete_cost: 0.5, insert_cost: 2.0 },
         ];
         let mut tight = 0;
         for round in 0..400 {
@@ -1625,7 +1693,7 @@ mod tests {
                     "round {round}, {options:?}: bound {bound} > distance {distance}"
                 );
                 // The bound is symmetric in what it counts.
-                let reversed = APTEDOptions {
+                let reversed = EditCosts {
                     delete_cost: options.insert_cost,
                     insert_cost: options.delete_cost,
                     ..options.clone()
@@ -1658,7 +1726,7 @@ mod tests {
 
     #[test]
     fn the_lower_bound_prices_what_differs_by_what_it_is() {
-        let options = APTEDOptions { rename_cost: 0.3, ..unit_options() };
+        let options = EditCosts { rename_cost: 0.3, ..unit_options() };
         let bound = |left: &Rc<TreeNode>, right: &Rc<TreeNode>| {
             let mut table = SymbolTable::new();
             let (prepared1, prepared2) = (table.prepare(left), table.prepare(right));

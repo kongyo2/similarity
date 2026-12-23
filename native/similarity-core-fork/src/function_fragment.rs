@@ -6,10 +6,14 @@
 //! convert to the same tree whether they were written as a declaration, an
 //! arrow, a method or an object member.
 
-use crate::function_extractor::{
-    is_plain_identifier, FunctionDefinition, FunctionType, MethodKind, SourceForm,
-};
+use std::collections::HashSet;
+
+use oxc_syntax::identifier::is_identifier_name;
+use oxc_syntax::keyword::is_reserved_keyword;
+
+use crate::function_extractor::{FunctionDefinition, FunctionType, MethodKind, SourceForm};
 use crate::parser::{parse_canonical_views, CanonicalViews};
+use crate::tree::TreeNode;
 
 /// The comparison fragment of a function and the top-level binding it
 /// declares, which is what a self-alias resolves to.
@@ -41,6 +45,93 @@ pub(crate) const METHOD_FRAGMENT_NAME: &str = "__m__";
 
 /// Name a function that has no usable name of its own is declared under.
 const ANONYMOUS_FRAGMENT_NAME: &str = "__sim__";
+
+/// Where a node of a fragment's tree is, seen from the function that is
+/// compared.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum FragmentPlace {
+    /// Around the function.
+    #[default]
+    Outside,
+    /// In what its callers pass in: a parameter of the function itself, or
+    /// the pattern that takes one apart.
+    Contract,
+    /// In what the function does, the functions inside it included.
+    Body,
+}
+
+/// Tells where the nodes of a fragment's tree are.
+#[derive(Debug)]
+pub(crate) struct FragmentPlaces<'t> {
+    /// The parameters of the function that have a name.
+    parameters: HashSet<&'t str>,
+}
+
+impl<'t> FragmentPlaces<'t> {
+    pub(crate) fn of(tree: &'t TreeNode) -> Self {
+        // The first function on the way down is the one compared.
+        fn function_of(node: &TreeNode) -> Option<&TreeNode> {
+            if is_function_like_node(node.kind) {
+                return Some(node);
+            }
+            node.children.iter().find_map(|child| function_of(child))
+        }
+        fn named(target: &TreeNode) -> Option<&str> {
+            match target.kind {
+                "BindingIdentifier" => Some(&target.label),
+                // `options = {}`
+                "AssignmentPattern" => named(target.children.first()?),
+                _ => None,
+            }
+        }
+        let children = function_of(tree).into_iter().flat_map(|function| &function.children);
+        let parameters = children.filter(|child| child.kind == "Parameter");
+        let parameters =
+            parameters.filter_map(|parameter| named(parameter.children.first()?)).collect();
+        Self { parameters }
+    }
+
+    /// The place of `child` when that of its parent, `node`, is `place`.
+    pub(crate) fn of_child(
+        &self,
+        place: FragmentPlace,
+        node: &TreeNode,
+        child: &TreeNode,
+    ) -> FragmentPlace {
+        match place {
+            FragmentPlace::Outside if is_function_like_node(node.kind) => match child.kind {
+                "Parameter" => FragmentPlace::Contract,
+                _ => FragmentPlace::Body,
+            },
+            // `function f(options) { const { size } = options; … }` is
+            // `function f({ size }) { … }`.
+            FragmentPlace::Body if node.kind == "VariableDeclarator" => {
+                match node.children.as_slice() {
+                    [pattern, value]
+                        if std::ptr::eq(pattern.as_ref(), child)
+                            && value.kind == "Identifier"
+                            && self.parameters.contains(value.label.as_str()) =>
+                    {
+                        FragmentPlace::Contract
+                    }
+                    _ => place,
+                }
+            }
+            _ => place,
+        }
+    }
+}
+
+/// Whether a node of this kind is a function.
+pub(crate) fn is_function_like_node(kind: &str) -> bool {
+    matches!(
+        kind,
+        "FunctionDeclaration"
+            | "FunctionExpression"
+            | "ArrowFunctionExpression"
+            | "MethodDefinition"
+    )
+}
 
 /// Build a normalization-friendly fragment for a function. The goal is that
 /// two functions whose bodies and parameter lists agree end up producing
@@ -210,74 +301,20 @@ fn method_normalizes_to_function(func: &FunctionDefinition) -> bool {
     func.function_type == FunctionType::Method
         && func.method_kind == MethodKind::Normal
         && !func.is_static
-        && is_plain_identifier(&func.display_name)
+        && is_identifier_name(&func.display_name)
 }
 
 fn sanitize_function_name(name: &str) -> String {
-    if !is_plain_identifier(name) {
+    if !is_identifier_name(name) {
         ANONYMOUS_FRAGMENT_NAME.to_string()
-    } else if is_reserved_function_name(name) {
-        // `export default function () {…}` is recorded as `default`,
-        // which cannot head a `function` declaration.
+    } else if is_reserved_keyword(name) {
+        // A valid key (`delete(key)` on a cache class) or a recorded name
+        // (`default`, for `export default function () {…}`) that cannot
+        // head a `function` declaration.
         format!("__f_{name}")
     } else {
         name.to_string()
     }
-}
-
-/// Words that cannot appear as a `function <name>` in a strict-mode
-/// module even though they are perfectly valid method keys (`delete(key)`
-/// on a cache class being the canonical example).
-fn is_reserved_function_name(name: &str) -> bool {
-    matches!(
-        name,
-        "await"
-            | "break"
-            | "case"
-            | "catch"
-            | "class"
-            | "const"
-            | "continue"
-            | "debugger"
-            | "default"
-            | "delete"
-            | "do"
-            | "else"
-            | "enum"
-            | "export"
-            | "extends"
-            | "false"
-            | "finally"
-            | "for"
-            | "function"
-            | "if"
-            | "implements"
-            | "import"
-            | "in"
-            | "instanceof"
-            | "interface"
-            | "let"
-            | "new"
-            | "null"
-            | "package"
-            | "private"
-            | "protected"
-            | "public"
-            | "return"
-            | "static"
-            | "super"
-            | "switch"
-            | "this"
-            | "throw"
-            | "true"
-            | "try"
-            | "typeof"
-            | "var"
-            | "void"
-            | "while"
-            | "with"
-            | "yield"
-    )
 }
 
 /// A declaration's own source text in a form that parses by itself.

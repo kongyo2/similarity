@@ -1,137 +1,105 @@
 //! `// similarity-ignore` — the comment that keeps a declaration out of the
 //! report.
 
-use crate::source::LineIndex;
+use std::collections::HashSet;
+
+use oxc_ast::ast::Program;
 
 const DIRECTIVE: &str = "similarity-ignore";
 
-/// Whether the comments directly above 1-based line `line` carry the
-/// `similarity-ignore` directive.
+/// Where a source file says `similarity-ignore`.
 ///
-/// The search walks upward from the line above `line` over blank lines,
-/// `//` comments and block comments (JSDoc included) and stops at the
-/// first line of code, so a directive only ever applies to the declaration
-/// right below it.
-pub(crate) fn has_ignore_directive_above(source_text: &str, lines: &LineIndex, line: u32) -> bool {
-    let mut current = line;
-    let mut in_block_comment = false;
+/// The parser attaches every comment to the token it comes before, over
+/// blank lines and other comments. A directive applies to the declaration
+/// that starts with that token, and to nothing else: not to a second
+/// declaration further down, nor to one that follows on a line that only
+/// looks like the inside of a comment (`*next() { … }` below an ignored
+/// member used to pass the directive on).
+#[derive(Debug, Default)]
+pub(crate) struct IgnoreDirectives {
+    /// Start of every token with a directive right above it.
+    tokens: HashSet<u32>,
+}
 
-    while current > 1 {
-        current -= 1;
-        // `None`: `line` lies past the end of the text.
-        let Some(text) = lines.line_text(source_text, current) else {
-            return false;
-        };
-        let text = text.trim();
-
-        if text.is_empty() {
-            continue;
-        }
-
-        if in_block_comment {
-            if text.contains(DIRECTIVE) {
-                return true;
-            }
-            if text.contains("/*") {
-                in_block_comment = false;
-            }
-            continue;
-        }
-
-        if text.starts_with("//") {
-            if text.contains(DIRECTIVE) {
-                return true;
-            }
-            continue;
-        }
-
-        if text.starts_with("/*") {
-            return text.contains(DIRECTIVE);
-        }
-
-        if text.ends_with("*/") || text.starts_with("*/") {
-            if text.contains(DIRECTIVE) {
-                return true;
-            }
-            if !text.contains("/*") {
-                in_block_comment = true;
-            }
-            continue;
-        }
-
-        if text.starts_with('*') {
-            if text.contains(DIRECTIVE) {
-                return true;
-            }
-            continue;
-        }
-
-        break;
+impl IgnoreDirectives {
+    pub(crate) fn of(program: &Program) -> Self {
+        let tokens = program
+            .comments
+            .iter()
+            .filter(|comment| {
+                comment.is_leading()
+                    && comment.content_span().source_text(program.source_text).contains(DIRECTIVE)
+            })
+            .map(|comment| comment.attached_to)
+            .collect();
+        Self { tokens }
     }
 
-    false
+    /// Whether a directive sits right above what starts at `offset`.
+    pub(crate) fn above(&self, offset: u32) -> bool {
+        self.tokens.contains(&offset)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::source::with_checked_program;
 
-    fn directive_above(source: &str, line: u32) -> bool {
-        has_ignore_directive_above(source, &LineIndex::new(source), line)
+    /// Whether a directive is above the first occurrence of `declaration`.
+    fn directive_above(source: &str, declaration: &str) -> bool {
+        let offset = u32::try_from(source.find(declaration).expect("the declaration")).unwrap();
+        with_checked_program("test.ts", source, |program| {
+            IgnoreDirectives::of(program).above(offset)
+        })
+        .unwrap()
     }
 
     #[test]
-    fn detects_single_line_directive() {
-        let source = r#"
-// similarity-ignore
-function test() {}
-"#;
-
-        assert!(directive_above(source, 3));
-    }
-
-    #[test]
-    fn detects_block_comment_directive() {
-        let source = r#"
-/**
- * similarity-ignore
- */
-function test() {}
-"#;
-
-        assert!(directive_above(source, 5));
-    }
-
-    #[test]
-    fn stops_at_non_comment_code() {
-        let source = r#"
-const marker = true;
-// similarity-ignore
-
-function test() {}
-"#;
-
-        assert!(directive_above(source, 5));
-        assert!(!directive_above(source, 2));
+    fn every_kind_of_comment_carries_the_directive() {
+        for comment in [
+            "// similarity-ignore",
+            "// similarity-ignore: generated twin",
+            "/* similarity-ignore */",
+            "/**\n * similarity-ignore\n */",
+            "/**\n * Docs.\n * similarity-ignore */",
+        ] {
+            for end in ["\n", "\r\n", "\n\n", " "] {
+                if comment.starts_with("//") && end == " " {
+                    continue;
+                }
+                let source = format!("{comment}{end}function test() {{}}\n");
+                assert!(directive_above(&source, "function"), "{source}");
+            }
+        }
+        assert!(!directive_above("// similarity\nfunction test() {}\n", "function"));
     }
 
     #[test]
     fn a_directive_applies_to_the_next_declaration_only() {
         let source = "// similarity-ignore\nfunction first() {}\nfunction second() {}\n";
-        assert!(directive_above(source, 2));
-        assert!(!directive_above(source, 3));
-        // The first line has nothing above it, and lines past the end have
-        // no declaration on them.
-        assert!(!directive_above(source, 1));
-        assert!(!directive_above(source, 40));
+        assert!(directive_above(source, "function first"));
+        assert!(!directive_above(source, "function second"));
+        // At the end of a line of code it is above nothing.
+        let source = "const marker = 1; // similarity-ignore\nfunction next() {}\n";
+        assert!(!directive_above(source, "function"));
+        // Nor does code in between let it through, whatever it looks like.
+        let source =
+            "class A {\n  // similarity-ignore\n  *first() { yield 1; }\n  second() {}\n}\n";
+        assert!(directive_above(source, "*first"));
+        assert!(!directive_above(source, "second"));
     }
 
     #[test]
     fn other_comments_between_the_directive_and_the_declaration_are_skipped() {
         let source =
             "// similarity-ignore\n/**\n * Docs.\n */\n// note\nfunction documented() {}\n";
-        assert!(directive_above(source, 6));
-        let source = "/* similarity-ignore */\r\nfunction windows() {}\r\n";
-        assert!(directive_above(source, 2));
+        assert!(directive_above(source, "function"));
+    }
+
+    #[test]
+    fn text_that_only_quotes_the_directive_is_none() {
+        let source = "const help = `\n// similarity-ignore\n`;\nfunction next() {}\n";
+        assert!(!directive_above(source, "function"));
     }
 }

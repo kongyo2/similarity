@@ -1,15 +1,15 @@
-use crate::apted::{
-    prepared_edit_distance, prepared_edit_distance_with_cutoff, APTEDOptions, PreparedTree,
-    SymbolTable, DISTANCE_EXCEEDED,
-};
 #[cfg(test)]
 use crate::tree::TreeNode;
+use crate::tree_distance::{
+    prepared_edit_distance, prepared_edit_distance_with_cutoff, EditCosts, PreparedTree,
+    SymbolTable, DISTANCE_EXCEEDED,
+};
 #[cfg(test)]
 use std::rc::Rc;
 
 #[derive(Debug, Clone)]
 pub struct TSEDOptions {
-    pub apted_options: APTEDOptions,
+    pub costs: EditCosts,
     pub min_lines: u32, // Minimum number of lines for a function to be considered
     pub min_tokens: Option<u32>, // Minimum number of tokens (AST nodes) for a function to be considered
     pub size_penalty: bool,      // Apply penalty for short functions
@@ -18,7 +18,7 @@ pub struct TSEDOptions {
 impl Default for TSEDOptions {
     fn default() -> Self {
         TSEDOptions {
-            apted_options: APTEDOptions { rename_cost: 0.3, delete_cost: 1.0, insert_cost: 1.0 },
+            costs: EditCosts { rename_cost: 0.3, delete_cost: 1.0, insert_cost: 1.0 },
             min_lines: 5,       // Increased default to better filter trivial matches
             min_tokens: None,   // No token limit by default
             size_penalty: true, // Enable size penalty by default
@@ -65,7 +65,7 @@ pub fn prepared_tsed(
     table: &SymbolTable,
     options: &TSEDOptions,
 ) -> f64 {
-    let distance = prepared_edit_distance(tree1, tree2, table, &options.apted_options);
+    let distance = prepared_edit_distance(tree1, tree2, table, &options.costs);
     finalize_tsed_similarity(distance, tree1.len() as f64, tree2.len() as f64, options)
 }
 
@@ -98,13 +98,8 @@ pub fn prepared_tsed_with_threshold(
     // borderline case where distance is exactly on the boundary.
     let max_distance = (max_size * (1.0 - threshold) + 1e-9).max(0.0);
 
-    let distance = prepared_edit_distance_with_cutoff(
-        tree1,
-        tree2,
-        table,
-        &options.apted_options,
-        max_distance,
-    );
+    let distance =
+        prepared_edit_distance_with_cutoff(tree1, tree2, table, &options.costs, max_distance);
     if distance >= DISTANCE_EXCEEDED {
         return 0.0;
     }

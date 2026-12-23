@@ -10,6 +10,7 @@
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
+use crate::function_fragment::{FragmentPlace, FragmentPlaces};
 use crate::tree::TreeNode;
 
 #[derive(Debug, Default)]
@@ -25,78 +26,6 @@ pub(crate) struct AtomSets {
     /// which plain set semantics would misread as a one-sided addition
     /// (`at[0]=0` present on both sides, `at[0]=-1` only on one).
     synthetic_atoms: HashMap<String, usize>,
-    /// Every operation whose operands do not commute, with the shape of
-    /// each operand: `a < b`, `total - fee`, `x / y` (see
-    /// [`ordered_operand_substitutions`]).
-    ordered_operations: Vec<OrderedOperation>,
-}
-
-/// One comparison or non-commutative arithmetic operation of a tree.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct OrderedOperation {
-    operator: String,
-    /// Structural hashes of the two operands.
-    left: u64,
-    right: u64,
-}
-
-impl OrderedOperation {
-    fn is_comparison(&self) -> bool {
-        matches!(
-            self.operator.as_str(),
-            "LessThan" | "LessEqualThan" | "GreaterThan" | "GreaterEqualThan"
-        )
-    }
-
-    /// Whether `other` is this operation done differently to the same two
-    /// operands: the operands the other way round, or — between
-    /// comparisons — another comparison.
-    fn rewrites(&self, other: &Self) -> bool {
-        let same_operands = (self.left, self.right) == (other.left, other.right);
-        let swapped_operands = (self.left, self.right) == (other.right, other.left);
-        if self.is_comparison() && other.is_comparison() {
-            same_operands || swapped_operands
-        } else {
-            self.operator == other.operator && swapped_operands
-        }
-    }
-}
-
-/// Operations of `left` that `right` performs on the same two operands,
-/// but differently: `a - b` against `b - a`, `a < b` against `a <= b` or
-/// `b < a`.
-///
-/// The atoms above cannot see these. Renaming gives the operands of two
-/// twins the same names, so swapped operands are a pair of cheap
-/// identifier renames in the tree; and the operator of a comparison is one
-/// label of a set, which a function that compares twice may hold already
-/// (`amount <= 0` next to `amount <= balance` against `amount <= 0` next
-/// to `amount < balance`). Either way the twins compute different things
-/// from the same inputs: each such operation counts as a substituted atom
-/// on both sides.
-fn ordered_operand_substitutions(left: &[OrderedOperation], right: &[OrderedOperation]) -> usize {
-    // What each side does that the other does not do in exactly the same
-    // way.
-    let mut unmatched_right: Vec<&OrderedOperation> = right.iter().collect();
-    let mut unmatched_left: Vec<&OrderedOperation> = Vec::new();
-    for operation in left {
-        match unmatched_right.iter().position(|candidate| *candidate == operation) {
-            Some(position) => {
-                unmatched_right.swap_remove(position);
-            }
-            None => unmatched_left.push(operation),
-        }
-    }
-    let mut substitutions = 0;
-    for operation in unmatched_left {
-        if let Some(position) =
-            unmatched_right.iter().position(|candidate| operation.rewrites(candidate))
-        {
-            unmatched_right.swap_remove(position);
-            substitutions += 1;
-        }
-    }
-    substitutions
 }
 
 impl AtomSets {
@@ -109,9 +38,13 @@ impl AtomSets {
         // `trail = segment + trail`).
         let mut string_literal_locals = HashSet::new();
         collect_string_literal_locals(tree, &mut string_literal_locals);
-        let mut atoms = Self::default();
-        collect_behavioral_atoms(tree, &mut atoms, &string_literal_locals);
-        atoms
+        let mut collector = Collector {
+            places: FragmentPlaces::of(tree),
+            string_literal_locals,
+            atoms: Self::default(),
+        };
+        collector.collect(tree, FragmentPlace::default());
+        collector.atoms
     }
 
     fn add_synthetic(&mut self, atom: String) {
@@ -120,15 +53,11 @@ impl AtomSets {
 
     /// How the two atom sets differ, from `self`'s (the left tree's) side.
     pub(crate) fn difference(&self, right: &AtomSets) -> AtomDifference {
-        let reordered =
-            ordered_operand_substitutions(&self.ordered_operations, &right.ordered_operations);
         AtomDifference {
             missing_in_right: self.value_atoms.difference(&right.value_atoms).count()
-                + synthetic_missing(&self.synthetic_atoms, &right.synthetic_atoms)
-                + reordered,
+                + synthetic_missing(&self.synthetic_atoms, &right.synthetic_atoms),
             missing_in_left: right.value_atoms.difference(&self.value_atoms).count()
-                + synthetic_missing(&right.synthetic_atoms, &self.synthetic_atoms)
-                + reordered,
+                + synthetic_missing(&right.synthetic_atoms, &self.synthetic_atoms),
             control: self.control_atoms.symmetric_difference(&right.control_atoms).count(),
         }
     }
@@ -188,87 +117,63 @@ fn collect_string_literal_locals(node: &TreeNode, locals: &mut HashSet<String>) 
     }
 }
 
-/// Collect behavior-carrying labels: free identifiers (anything
-/// alpha-renaming left intact — call targets, property names, globals),
-/// operator labels, optional-chaining markers, `null`, regex literals,
-/// plus loop kinds and loop jumps as a separate control class.
-///
-/// Destructuring-pattern KEYS are skipped: `function f({ x, y })` vs
-/// `function f({ left, top })` renames the parameter contract the same
-/// way renaming two positional parameters does, and the corpus treats
-/// those as duplicates.
-fn collect_behavioral_atoms(
-    node: &TreeNode,
-    atoms: &mut AtomSets,
-    string_literal_locals: &HashSet<String>,
-) {
-    let is_value_atom = match node.kind {
-        "Identifier" | "BindingIdentifier" | "PrivateIdentifier" => !node.label.starts_with('§'),
-        "BinaryExpression"
-        | "LogicalExpression"
-        | "UnaryExpression"
-        | "UpdateExpression"
-        | "AssignmentExpression"
-        | "RegExpLiteral"
-        | "StaticMemberExpression"
-        | "ComputedMemberExpression"
-        | "PrivateFieldExpression"
-        | "CallExpression"
-        | "NullLiteral" => true,
-        _ => false,
-    };
-    if is_value_atom {
-        atoms.value_atoms.insert(node.label.clone());
-    }
-    match node.kind {
-        "ForOfStatement" | "ForInStatement" | "ForStatement" | "WhileStatement"
-        | "DoWhileStatement" | "BreakStatement" | "ContinueStatement" => {
-            atoms.control_atoms.insert(node.label.clone());
-        }
-        _ => {}
-    }
-    collect_boundary_call_atoms(node, atoms);
-    collect_fold_direction_atoms(node, atoms, string_literal_locals);
-    collect_ordered_operation(node, atoms);
-    let skip_pattern_key = node.kind == "BindingProperty";
-    for (index, child) in node.children.iter().enumerate() {
-        if skip_pattern_key && index == 0 {
-            continue;
-        }
-        collect_behavioral_atoms(child, atoms, string_literal_locals);
-    }
+/// Collects the atoms of one tree.
+struct Collector<'t> {
+    places: FragmentPlaces<'t>,
+    string_literal_locals: HashSet<String>,
+    atoms: AtomSets,
 }
 
-/// Record a comparison or a non-commutative arithmetic operation with the
-/// shapes of its operands (see [`ordered_operand_substitutions`]).
-fn collect_ordered_operation(node: &TreeNode, atoms: &mut AtomSets) {
-    if node.kind != "BinaryExpression" || node.children.len() != 2 {
-        return;
+impl Collector<'_> {
+    /// Collect behavior-carrying labels: free identifiers (anything
+    /// alpha-renaming left intact — call targets, property names, globals),
+    /// operator labels, optional-chaining markers, `null`, regex literals,
+    /// plus loop kinds and loop jumps as a separate control class.
+    ///
+    /// The KEYS of a destructuring pattern are skipped where they are the
+    /// contract of the function: `function f({ x, y })` vs `function f({
+    /// left, top })` renames it the same way renaming two positional
+    /// parameters does, and the corpus treats those as duplicates. Anywhere
+    /// else a key is a property that is read — `const { size } = open(path)`
+    /// is `const size = open(path).size` — and which one is behavior.
+    fn collect(&mut self, node: &TreeNode, place: FragmentPlace) {
+        let is_value_atom = match node.kind {
+            "Identifier" | "BindingIdentifier" | "PrivateIdentifier" => {
+                !node.label.starts_with('§')
+            }
+            "BinaryExpression"
+            | "LogicalExpression"
+            | "UnaryExpression"
+            | "UpdateExpression"
+            | "AssignmentExpression"
+            | "RegExpLiteral"
+            | "StaticMemberExpression"
+            | "ComputedMemberExpression"
+            | "PrivateFieldExpression"
+            | "CallExpression"
+            | "NullLiteral" => true,
+            _ => false,
+        };
+        if is_value_atom {
+            self.atoms.value_atoms.insert(node.label.clone());
+        }
+        match node.kind {
+            "ForOfStatement" | "ForInStatement" | "ForStatement" | "WhileStatement"
+            | "DoWhileStatement" | "BreakStatement" | "ContinueStatement" => {
+                self.atoms.control_atoms.insert(node.label.clone());
+            }
+            _ => {}
+        }
+        collect_boundary_call_atoms(node, &mut self.atoms);
+        collect_fold_direction_atoms(node, &mut self.atoms, &self.string_literal_locals);
+        let skip_pattern_key = node.kind == "BindingProperty" && place == FragmentPlace::Contract;
+        for (index, child) in node.children.iter().enumerate() {
+            if skip_pattern_key && index == 0 {
+                continue;
+            }
+            self.collect(child, self.places.of_child(place, node, child));
+        }
     }
-    let ordered = matches!(
-        node.label.as_str(),
-        "LessThan"
-            | "LessEqualThan"
-            | "GreaterThan"
-            | "GreaterEqualThan"
-            | "Subtraction"
-            | "Division"
-            | "Remainder"
-            | "Exponential"
-            | "ShiftLeft"
-            | "ShiftRight"
-            | "ShiftRightZeroFill"
-    );
-    if !ordered {
-        return;
-    }
-    // An operation on one operand twice (`x < x`) has nothing to swap, but
-    // it has an operator like any other: `x <= x` is another comparison.
-    atoms.ordered_operations.push(OrderedOperation {
-        operator: node.label.clone(),
-        left: node.children[0].structural_hash(),
-        right: node.children[1].structural_hash(),
-    });
 }
 
 /// Positional/slicing builtins whose numeric arguments and arity are
@@ -490,103 +395,4 @@ fn flatten_addition_chain<'a>(node: &'a TreeNode, leaves: &mut Vec<&'a TreeNode>
     } else {
         leaves.push(node);
     }
-}
-
-/// The top-level statements of a comparison fragment's function body,
-/// with the structural hash of each.
-pub(crate) struct BodyStatements {
-    statements: Vec<Rc<TreeNode>>,
-    hashes: Vec<u64>,
-}
-
-impl BodyStatements {
-    /// `None` when the fragment has no function body at its top level (the
-    /// class-wrapped fragments of accessors, static methods and
-    /// constructors).
-    pub(crate) fn of(tree: &TreeNode) -> Option<Self> {
-        let function = tree
-            .children
-            .iter()
-            .find(|child| matches!(child.kind, "FunctionDeclaration" | "ClassDeclaration"))?;
-        let block = function.children.iter().find(|child| child.kind == "BlockStatement")?;
-        Some(Self {
-            statements: block.children.clone(),
-            hashes: block.children.iter().map(|statement| statement.structural_hash()).collect(),
-        })
-    }
-}
-
-/// Whether the two fragments' top-level body statements are the same
-/// multiset in a different order, AND at least one out-of-order pair
-/// touches a shared identifier (a data dependency — reordering those is
-/// behavioral; reordering independent statements is style).
-pub(crate) fn dependent_statements_permuted(
-    left: Option<&BodyStatements>,
-    right: Option<&BodyStatements>,
-) -> bool {
-    fn identifier_labels(node: &TreeNode, labels: &mut HashSet<String>) {
-        if matches!(node.kind, "Identifier" | "BindingIdentifier") {
-            labels.insert(node.label.clone());
-        }
-        for child in &node.children {
-            identifier_labels(child, labels);
-        }
-    }
-
-    let (Some(left), Some(right)) = (left, right) else {
-        return false;
-    };
-    let (hashes1, hashes2) = (&left.hashes, &right.hashes);
-    if hashes1.len() < 2 || hashes1.len() != hashes2.len() {
-        return false;
-    }
-    if hashes1 == hashes2 {
-        return false;
-    }
-    let mut sorted1 = hashes1.clone();
-    let mut sorted2 = hashes2.clone();
-    sorted1.sort_unstable();
-    sorted2.sort_unstable();
-    if sorted1 != sorted2 {
-        return false;
-    }
-
-    // Same multiset, different order: find statement pairs whose relative
-    // order flipped and check whether any such pair shares an identifier.
-    let mut position_in_2: HashMap<u64, Vec<usize>> = HashMap::new();
-    for (position, hash) in hashes2.iter().enumerate() {
-        position_in_2.entry(*hash).or_default().push(position);
-    }
-    // Map each statement of side 1 to a position on side 2 (first unused
-    // occurrence for duplicate hashes).
-    let mut used: HashMap<u64, usize> = HashMap::new();
-    let mapped: Vec<usize> = hashes1
-        .iter()
-        .map(|hash| {
-            let index = used.entry(*hash).or_insert(0);
-            let positions = &position_in_2[hash];
-            let position = positions[(*index).min(positions.len() - 1)];
-            *index += 1;
-            position
-        })
-        .collect();
-
-    let labels: Vec<HashSet<String>> = left
-        .statements
-        .iter()
-        .map(|statement| {
-            let mut set = HashSet::new();
-            identifier_labels(statement, &mut set);
-            set
-        })
-        .collect();
-
-    for a in 0..mapped.len() {
-        for b in (a + 1)..mapped.len() {
-            if mapped[a] > mapped[b] && !labels[a].is_disjoint(&labels[b]) {
-                return true;
-            }
-        }
-    }
-    false
 }
