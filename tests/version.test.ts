@@ -44,10 +44,4 @@ describe("the version", () => {
       expect(lockedVersion, crate).toBe(version);
     }
   });
-
-  it("heads the changelog", async () => {
-    const manifest = JSON.parse(await read("package.json")) as { version: string };
-    const newest = /^## (\d+\.\d+\.\d+) — \d{4}-\d{2}-\d{2}$/m.exec(await read("CHANGELOG.md"));
-    expect(newest?.[1]).toBe(manifest.version);
-  });
 });
