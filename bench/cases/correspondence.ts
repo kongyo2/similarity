@@ -1,39 +1,6 @@
-/**
- * Corpus for what corresponds to what: which declaration there is to
- * compare, which local of a function is which of its copy, and which part
- * of a type stands where in it.
- *
- * Functions. Locals are numbered in the order they are declared in, so one
- * `const` at the top of a copy used to make every variable below it another
- * one. The reverse: a twin that calls `commit` where the other calls
- * `begin`, passes two arguments the other way round or returns the other of
- * two variables used to be a duplicate as long as both functions mentioned
- * all of them somewhere. And a function was only compared when it was
- * declared where the scan looked — not in a block, a callback, an object
- * handed to a call, or a call that wraps it.
- *
- * Types. The type of a member was rendered as text and read back by
- * splitting it at `|`, `&` and `=>`: `(A | B)[]` became `A | B[]`, a method
- * that may find nothing an optional method. `typeof schema` was one type in
- * every file with a `schema`.
- *
- * Classes. A method body was compared with every `this.<field>` alike.
- *
- * The twins that return the old and the new value (XF-N71), the watchers
- * (XF-P97), the messages (XF-P98), the inference helpers (XT-N40) and the
- * two result classes (XC-N20) are shaped after effect, viem, zod and
- * redux-toolkit, where the release was checked.
- *
- * Evaluated with the CLI defaults from the README invocation
- * (threshold 0.8, minLines 3) in the mode each case targets.
- */
-
 import type { BenchCase } from "../cases.js";
 
 export const correspondenceCases: BenchCase[] = [
-  // -------------------------------------------------------------------
-  // functions — copies whose locals are declared after something new
-  // -------------------------------------------------------------------
   {
     id: "XF-P91",
     mode: "functions",
@@ -167,9 +134,6 @@ export function layOutLine(line: Row, _index: number): string[] {
     expectPairs: [["layOutRow", "layOutLine"]],
   },
 
-  // -------------------------------------------------------------------
-  // functions — twins with something in the place of something else
-  // -------------------------------------------------------------------
   {
     id: "XF-N69",
     mode: "functions",
@@ -762,9 +726,6 @@ export function descriviProblema(problema: Issue, dizionario: Dictionary): strin
     expectPairs: [["describeIssue", "descriviProblema"]],
   },
 
-  // -------------------------------------------------------------------
-  // functions — wherever they are declared
-  // -------------------------------------------------------------------
   {
     id: "XF-P94",
     mode: "functions",
@@ -882,9 +843,6 @@ module.exports.loadAll = function (keys: string[]): Row[] {
     expectPairs: [["readMany", "module.exports.loadAll"]],
   },
 
-  // -------------------------------------------------------------------
-  // types — the parentheses of a type are part of it
-  // -------------------------------------------------------------------
   {
     id: "XT-P34",
     mode: "types",
@@ -1020,9 +978,6 @@ export function loadConfig(text: string) {
     ],
   },
 
-  // -------------------------------------------------------------------
-  // types — what a value's type is, and what a condition asks
-  // -------------------------------------------------------------------
   {
     id: "XT-N38",
     mode: "types",
@@ -1178,9 +1133,6 @@ export interface Enclosure {
     expectPairs: [["Attachment", "Enclosure"]],
   },
 
-  // -------------------------------------------------------------------
-  // classes — which member is which
-  // -------------------------------------------------------------------
   {
     id: "XC-N18",
     mode: "classes",

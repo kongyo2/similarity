@@ -1,6 +1,3 @@
-//! Predicates over the AST shared by the value-preserving
-//! canonicalizations.
-
 use oxc_ast::ast::{
     BinaryExpression, BinaryOperator, CallExpression, Class, Expression, Function,
     IdentifierReference, LogicalOperator, MetaProperty, Statement, Super, ThisExpression,
@@ -11,11 +8,6 @@ use oxc_semantic::ScopeFlags;
 
 use super::{strip_parentheses, ConversionContext};
 
-/// Whether a `function` refers to what only a `function` has: its own
-/// `this`, `arguments`, `super` or `new.target`. Such a function is not
-/// the arrow, nor the loop body, it otherwise could be written as. What a
-/// nested `function` or class refers to is its own business; a nested
-/// arrow shares the receiver of the function around it.
 pub(super) fn function_uses_own_receiver(function: &Function) -> bool {
     struct ReceiverProbe {
         found: bool,
@@ -48,11 +40,6 @@ pub(super) fn function_uses_own_receiver(function: &Function) -> bool {
     probe.found
 }
 
-/// Side-effect-free expressions the canonicalizations may duplicate or
-/// merge: literals, identifiers, `this`, and non-optional static member
-/// chains of those. Property getters can technically observe reads — that
-/// caveat is accepted by design, mirroring the common lint rewrites these
-/// canonicalizations model.
 pub(super) fn is_side_effect_free(expr: &Expression) -> bool {
     match strip_parentheses(expr) {
         Expression::Identifier(_)
@@ -69,9 +56,6 @@ pub(super) fn is_side_effect_free(expr: &Expression) -> bool {
     }
 }
 
-/// Structural equality of two side-effect-free expressions: identifiers
-/// by name, literals by value, static member chains memberwise. Used to
-/// recognize `x ? x : y`, `arr[arr.length - 1]`, and the null-test pairs.
 pub(super) fn pure_expressions_equal(a: &Expression, b: &Expression) -> bool {
     use Expression as E;
     match (strip_parentheses(a), strip_parentheses(b)) {
@@ -91,8 +75,6 @@ pub(super) fn pure_expressions_equal(a: &Expression, b: &Expression) -> bool {
     }
 }
 
-/// `undefined` (as the global) or `void <pure>` — the two spellings of
-/// the undefined value.
 pub(super) fn is_undefined_expr(expr: &Expression, cx: &ConversionContext) -> bool {
     match strip_parentheses(expr) {
         Expression::Identifier(ident) => {
@@ -109,8 +91,6 @@ pub(super) fn is_null_expr(expr: &Expression) -> bool {
     matches!(strip_parentheses(expr), Expression::NullLiteral(_))
 }
 
-/// Literals eligible for the Yoda-order flip on symmetric equality
-/// operators (`5 === x` ⇔ `x === 5`).
 pub(super) fn is_literal_operand(expr: &Expression, cx: &ConversionContext) -> bool {
     matches!(
         strip_parentheses(expr),
@@ -122,12 +102,6 @@ pub(super) fn is_literal_operand(expr: &Expression, cx: &ConversionContext) -> b
     ) || is_undefined_expr(expr, cx)
 }
 
-/// The operand of `typeof <operand> === "undefined"` (any equality
-/// operator, either operand order) when the comparison is the same test as
-/// `<operand> === undefined`: always, but for an identifier that might not
-/// be declared — `typeof window === "undefined"` asks whether there is a
-/// `window` at all, and `window === undefined` would throw where there is
-/// none. An identifier the fragment declares is.
 pub(super) fn typeof_undefined_operand<'a, 'b>(
     bin: &'b BinaryExpression<'a>,
     cx: &ConversionContext,
@@ -153,12 +127,6 @@ pub(super) fn typeof_undefined_operand<'a, 'b>(
     }
 }
 
-/// `subject === null` / `subject === undefined` (or the `!==` forms when
-/// `expect_equal` is false), in either operand order, with a
-/// side-effect-free subject. Returns the subject and whether the literal
-/// side was `null` (vs `undefined`). `typeof subject === "undefined"`
-/// counts as the comparison with `undefined` it is (see
-/// [`typeof_undefined_operand`]).
 pub(super) fn strict_null_comparison<'a, 'b>(
     expr: &'b Expression<'a>,
     expect_equal: bool,
@@ -196,11 +164,6 @@ pub(super) fn strict_null_comparison<'a, 'b>(
     Some((subject, is_null_expr(literal)))
 }
 
-/// A boolean expression that tests "subject is (not) null-or-undefined":
-/// the loose forms `x == null` / `x != null` (also spelled against
-/// `undefined` — loose equality makes them interchangeable) and the
-/// strict pairs `x === null || x === undefined` / `x !== null && x !==
-/// undefined`.
 pub(super) enum NullishTest<'a, 'b> {
     IsNullish(&'b Expression<'a>),
     NotNullish(&'b Expression<'a>),
@@ -259,26 +222,16 @@ pub(super) fn classify_nullish_test<'a, 'b>(
     None
 }
 
-/// A comparison that asks a yes/no question some other expression answers
-/// directly.
 pub(super) enum Predicate<'a, 'b> {
-    /// `xs.length === 0`, `xs.length > 0`, `xs.size !== 0`, …: whether a
-    /// length is zero. The length itself answers by its truthiness.
     Length(&'b Expression<'a>),
-    /// `xs.indexOf(x) !== -1`, `xs.indexOf(x) >= 0`, …: whether a search
-    /// finds its value — `xs.includes(x)`.
     Includes { object: &'b Expression<'a>, value: &'b Expression<'a> },
 }
 
-/// How a comparison relates to the question it asks.
 pub(super) struct PredicateTest<'a, 'b> {
     pub(super) predicate: Predicate<'a, 'b>,
-    /// Whether the comparison holds when the answer is *no*:
-    /// `xs.length === 0`, `xs.indexOf(x) === -1`.
     pub(super) negated: bool,
 }
 
-/// A number literal, possibly negated: `0`, `1`, `-1`.
 fn small_integer(expr: &Expression) -> Option<i32> {
     #[allow(clippy::cast_possible_truncation)]
     let integer =
@@ -295,20 +248,6 @@ fn small_integer(expr: &Expression) -> Option<i32> {
     }
 }
 
-/// Recognize the comparisons of [`Predicate`]:
-///
-///   * a `.length` or `.size` — never negative — against zero:
-///     `=== 0`, `== 0`, `< 1`, `<= 0` say it is zero; `!== 0`, `!= 0`,
-///     `> 0`, `>= 1` say it is not. (`explicit-length-check` treats the
-///     comparison and the truthiness test as one.)
-///   * `.indexOf(value)` against "not found": `=== -1`, `== -1`, `< 0`
-///     say the value is absent; `!== -1`, `!= -1`, `>= 0`, `> -1` say it
-///     is there. (`prefer-includes`. The two disagree on `NaN`, which
-///     `indexOf` never finds, and on `undefined` in an array with holes,
-///     which `indexOf` skips: what the lint rule accepts is accepted
-///     here, since neither the value nor the array is known.)
-///
-/// The literal may stand on either side.
 pub(super) fn classify_predicate<'a, 'b>(
     expr: &'b Expression<'a>,
 ) -> Option<PredicateTest<'a, 'b>> {
@@ -316,7 +255,6 @@ pub(super) fn classify_predicate<'a, 'b>(
     let Expression::BinaryExpression(bin) = strip_parentheses(expr) else {
         return None;
     };
-    // Read the comparison as `subject <operator> literal`.
     let (subject, operator, literal) = if let Some(literal) = small_integer(&bin.right) {
         (strip_parentheses(&bin.left), bin.operator, literal)
     } else {
@@ -368,8 +306,6 @@ pub(super) fn classify_predicate<'a, 'b>(
     }
 }
 
-/// The argument of a call to the `Boolean` global with a single plain
-/// argument, looking through parentheses.
 pub(super) fn match_boolean_call<'a, 'b>(
     expr: &'b Expression<'a>,
     cx: &ConversionContext,
@@ -380,7 +316,6 @@ pub(super) fn match_boolean_call<'a, 'b>(
     boolean_call_argument(call, cx)
 }
 
-/// [`match_boolean_call`] for a call expression.
 pub(super) fn boolean_call_argument<'a, 'b>(
     call: &'b CallExpression<'a>,
     cx: &ConversionContext,
@@ -397,10 +332,6 @@ pub(super) fn boolean_call_argument<'a, 'b>(
     call.arguments[0].as_expression()
 }
 
-/// Whether control flow can never continue past `stmt` (it returns,
-/// throws, breaks, continues, or is a block/if that always does). Used to
-/// decide when `if (c) { …jump } else { B }` can flatten to
-/// `if (c) { …jump } B`.
 pub(super) fn statement_always_terminates(stmt: &Statement) -> bool {
     match stmt {
         Statement::ReturnStatement(_)

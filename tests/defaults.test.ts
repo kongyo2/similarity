@@ -17,7 +17,6 @@ describe("defaults", () => {
   it("keeps the README-oriented zero-config TypeScript scan defaults stable", () => {
     expect(DEFAULT_MODES).toEqual(["functions", "types", "classes", "overlap"]);
     expect(DEFAULT_EXTENSIONS).toEqual(["ts", "tsx", "mts", "cts"]);
-    // Directory patterns without a leading path: they apply at any depth.
     expect(DEFAULT_EXCLUDES).toEqual(["node_modules/", "dist/", "coverage/"]);
     expect(DEFAULT_THRESHOLD).toBe(0.8);
     expect(DEFAULT_MIN_LINES).toBe(3);

@@ -1,30 +1,3 @@
-//! JSX elements and fragments.
-//!
-//! An element converts to a node whose children are its name, its
-//! attributes and its content, in that order:
-//!
-//! ```text
-//! <Card title="Hi" {...rest}>{user.name}<b>!</b></Card>
-//!
-//! JSXElement
-//!   Identifier Card                  (a component: a reference like any other)
-//!   JSXAttribute  [Identifier title, StringLiteral "Hi"]
-//!   JSXSpreadAttribute [Identifier rest]
-//!   . [Identifier user, Identifier name]
-//!   JSXElement [JSXIdentifier b, StringLiteral "!"]
-//! ```
-//!
-//! Component names and attribute names are `Identifier` leaves, so they
-//! take part in comparison the way callees and object keys do: rendering
-//! `<UserCard>` instead of `<ProductCard>`, or passing `onClick` instead
-//! of `onChange`, is a difference in what the code does. Intrinsic tags
-//! (`div`, `span`) are markup and get a kind of their own. Text content and
-//! string attribute values are string literals: `<p>Hi</p>` and
-//! `<p>{"Hi"}</p>`, or `id="x"` and `id={"x"}`, are the same element.
-//!
-//! JSX used to convert to a single placeholder leaf, so two components
-//! with the same hooks and entirely different markup were the same tree.
-
 use oxc_ast::ast::{
     JSXAttributeItem, JSXAttributeName, JSXAttributeValue, JSXChild, JSXElement, JSXElementName,
     JSXExpression, JSXFragment, JSXMemberExpression, JSXMemberExpressionObject,
@@ -72,7 +45,6 @@ fn element_name(name: &JSXElementName, cx: &ConversionContext) -> Rc<TreeNode> {
     }
 }
 
-/// `<Menu.Item>`: the member access it is.
 fn member_name(member: &JSXMemberExpression, cx: &ConversionContext) -> Rc<TreeNode> {
     let mut node = make_node(".", "StaticMemberExpression");
     node.add_child(match &member.object {
@@ -97,7 +69,6 @@ fn attribute_node(attribute: &JSXAttributeItem, cx: &ConversionContext) -> Rc<Tr
                 }
             };
             node.add_child(leaf(&name, "Identifier"));
-            // A bare attribute (`<input disabled />`) has no value node.
             let value = attribute.value.as_ref().and_then(|value| match value {
                 JSXAttributeValue::StringLiteral(literal) => {
                     Some(leaf(&format!("\"{}\"", literal.value.as_str()), "StringLiteral"))
@@ -125,8 +96,6 @@ fn attribute_node(attribute: &JSXAttributeItem, cx: &ConversionContext) -> Rc<Tr
     }
 }
 
-/// The expression inside `{…}`; `None` for an empty container (`{}` or a
-/// comment).
 fn container_expression(
     expression: &JSXExpression,
     cx: &ConversionContext,
@@ -162,11 +131,6 @@ fn append_children(
     }
 }
 
-/// The string JSX text stands for, by the rule JSX compilers apply: every
-/// line is trimmed (the first only at its end, the last only at its
-/// start), blank lines are dropped, and what remains is joined by single
-/// spaces. `None` when nothing remains — the whitespace between two tags
-/// on separate lines is formatting, not content.
 fn jsx_text_value(text: &str) -> Option<String> {
     let lines: Vec<&str> = text.split('\n').collect();
     let last = lines.len() - 1;
@@ -194,10 +158,8 @@ mod tests {
     #[test]
     fn jsx_text_follows_the_compiler_whitespace_rule() {
         assert_eq!(jsx_text_value("Hello"), Some("Hello".to_string()));
-        // Whitespace on a single line is content.
         assert_eq!(jsx_text_value(" Hello, "), Some(" Hello, ".to_string()));
         assert_eq!(jsx_text_value(" "), Some(" ".to_string()));
-        // Line breaks and the indentation around them are not.
         assert_eq!(jsx_text_value("\n      "), None);
         assert_eq!(jsx_text_value("\n    Hello\n    world\n  "), Some("Hello world".to_string()));
         assert_eq!(jsx_text_value("Hello \r\n   world"), Some("Hello world".to_string()));

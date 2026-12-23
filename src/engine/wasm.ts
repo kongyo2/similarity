@@ -11,15 +11,10 @@ import type {
 } from "../types.js";
 import { errorMessage } from "../utils/errors.js";
 
-/**
- * The report the engine returns: everything in {@link AnalyzeReport}
- * except what the JavaScript layer derives (duplicate clusters, timing).
- */
 export type EngineReport = Omit<AnalyzeReport, "clusters" | "stats"> & {
   stats: Omit<AnalyzeReport["stats"], "clusterCount" | "elapsedMs">;
 };
 
-/** What the engine analyzes and how. */
 export interface EngineInput {
   files: LoadedFile[];
   modes: AnalyzerMode[];
@@ -37,7 +32,6 @@ export interface EngineInput {
   overlapSizeTolerance: number;
 }
 
-/** What the generated WebAssembly glue module exports. */
 interface EngineModule {
   analyze_project(inputJson: string): string;
   check_source(filePath: string, content: string): string | undefined;
@@ -45,15 +39,8 @@ interface EngineModule {
 
 const REBUILD_HINT = "rebuild with `npm run build:wasm`";
 
-// The glue module is CommonJS and instantiates the WebAssembly module when
-// it is evaluated, so one evaluation is one engine instance.
 const require = createRequire(import.meta.url);
 
-/**
- * Where the glue module is: next to the bundle when packaged
- * (`dist/index.js` ↔ `dist/wasm/`), in `dist/` when running from source
- * (`src/engine/wasm.ts` ↔ `dist/wasm/`, built by `npm run build:wasm`).
- */
 function engineModulePath(): string {
   const candidates = ["./wasm/similarity_wasm.js", "../../dist/wasm/similarity_wasm.js"].map(
     (relative) => fileURLToPath(new URL(relative, import.meta.url)),
@@ -80,31 +67,15 @@ function loadEngine(): EngineModule {
   return engine;
 }
 
-/**
- * Drop the engine instance, so the next call starts a fresh one. After a
- * trap the instance is in no known state: its stack pointer and allocator
- * are wherever the trap left them.
- */
 function discardEngine(): void {
   delete require.cache[require.resolve(engineModulePath())];
   engine = undefined;
 }
 
-/**
- * Whether `error` is the engine failing rather than the engine refusing its
- * input. Running out of stack inside the module surfaces as a
- * `RangeError`, every other trap (out-of-bounds access, `unreachable`) as
- * a `WebAssembly.RuntimeError`; what the engine itself throws is a plain
- * `Error`.
- */
 function isEngineCrash(error: unknown): boolean {
   return error instanceof RangeError || error instanceof WebAssembly.RuntimeError;
 }
 
-/**
- * After a call that threw: pass on what is no crash, and drop the instance
- * a crash leaves behind.
- */
 function recoverFromCrash(error: unknown): void {
   if (!isEngineCrash(error)) {
     throw error;
@@ -116,12 +87,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
 }
 
-/**
- * Structural check on the WebAssembly boundary. The engine and this
- * wrapper ship together, but in a working tree `dist/wasm` can be older
- * than the sources; without the check that surfaces as `undefined`
- * accesses far from the cause.
- */
 function assertEngineReport(report: unknown): asserts report is EngineReport {
   const problem = ((): string | undefined => {
     if (!isRecord(report)) {
@@ -159,20 +124,10 @@ function runEngine(input: EngineInput): EngineReport {
   return report;
 }
 
-/**
- * The files whose parse alone brings the engine down, with the warning for
- * each. The engine skips what it can tell is nested too deeply before it
- * parses it, but it parses with a recursive-descent parser on a fixed
- * stack, and some nesting has no bracket to count: a conditional or
- * `else if` chain thousands of arms long, say. Such a file cannot report
- * itself; it is found by trying the files one at a time.
- */
 function findUnparsableFiles(files: LoadedFile[]): Map<string, AnalyzerWarning> {
   const unparsable = new Map<string, AnalyzerWarning>();
   for (const file of files) {
     try {
-      // What the check returns — a syntax error, say — the analysis
-      // reports itself; only whether it survives matters here.
       loadEngine().check_source(file.filePath, file.content);
     } catch (error) {
       recoverFromCrash(error);
@@ -185,12 +140,6 @@ function findUnparsableFiles(files: LoadedFile[]): Map<string, AnalyzerWarning> 
   return unparsable;
 }
 
-/**
- * Run the engine on `input`.
- *
- * A file the engine cannot survive parsing is left out and reported as
- * skipped, like the files the engine skips itself.
- */
 export function analyzeWithWasm(input: EngineInput): EngineReport {
   try {
     return runEngine(input);
@@ -220,7 +169,6 @@ export function analyzeWithWasm(input: EngineInput): EngineReport {
       throw bug(retryError);
     }
 
-    // Skipped files and their warnings keep the order of the input.
     const skipped = new Set(report.skippedFiles);
     const warningOf = new Map(report.warnings.map((warning) => [warning.filePath, warning]));
     const notAnalyzed = input.files.filter(

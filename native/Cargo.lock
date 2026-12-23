@@ -608,7 +608,7 @@ dependencies = [
 
 [[package]]
 name = "similarity-core"
-version = "0.10.1"
+version = "0.11.0"
 dependencies = [
  "apted",
  "oxc_allocator",
@@ -624,7 +624,7 @@ dependencies = [
 
 [[package]]
 name = "similarity-core-ts"
-version = "0.10.1"
+version = "0.11.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -633,7 +633,7 @@ dependencies = [
 
 [[package]]
 name = "similarity-wasm"
-version = "0.10.1"
+version = "0.11.0"
 dependencies = [
  "similarity-core-ts",
  "wasm-bindgen",

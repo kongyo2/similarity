@@ -178,8 +178,6 @@ describe("analyzeProject", () => {
 
       const report = await analyzeProject({ cwd: projectDir, paths: ["."], modes: ["overlap"] });
 
-      // The guard in each pair of the three functions, and the lookup
-      // before it where it reads the same parameter.
       expect(report.byMode.overlap).toHaveLength(4);
       expect(report.stats.clusterCount).toBe(1);
       expect(report.clusters).toEqual([
@@ -281,8 +279,6 @@ describe("analyzeProject", () => {
   });
 
   it("rejects modes and type filters it does not know", () => {
-    // Values that reach the library untyped — from a configuration file,
-    // say — used to travel to the engine and come back as a parse error.
     const untyped = (options: Record<string, unknown>) =>
       resolveAnalyzeOptions({ paths: ["."], ...options } as AnalyzeProjectOptions);
     expect(() => untyped({ modes: ["functions", "everything"] })).toThrow(
@@ -313,8 +309,6 @@ describe("analyzeProject", () => {
       overlapMaxWindow: 30,
       overlapSizeTolerance: 0.2,
     });
-    // Repeats are dropped, an empty list means every mode, and extensions
-    // lose their dot and their case.
     const resolved = resolveAnalyzeOptions({
       paths: ["."],
       modes: ["types", "functions", "types"],
@@ -326,7 +320,6 @@ describe("analyzeProject", () => {
       modes: ["functions", "types", "classes", "overlap"],
       extensions: ["ts", "tsx", "mts", "cts"],
     });
-    // A list that names no extension is no list, and a repeat is one entry.
     expect(resolveAnalyzeOptions({ paths: ["."], extensions: ["", "."] }).extensions).toEqual([
       "ts",
       "tsx",
@@ -412,8 +405,6 @@ describe("analyzeProject", () => {
 
   it("honors an ancestor .gitignore above the scan target", async () => {
     await withTempProject(async (projectDir) => {
-      // Simulates pointing at `app/src` while the rule lives in
-      // `app/.gitignore`. Git would apply the ancestor rule — so should we.
       await fs.mkdir(path.join(projectDir, "app", "src"), { recursive: true });
       await fs.writeFile(
         path.join(projectDir, "app", ".gitignore"),
@@ -443,8 +434,6 @@ describe("analyzeProject", () => {
 
   it("honors a nested .gitignore discovered under the scan target", async () => {
     await withTempProject(async (projectDir) => {
-      // `.gitignore` lives inside a subdirectory of the scan target and must
-      // still be applied to files that live beneath it.
       await fs.mkdir(path.join(projectDir, "app", "sub"), { recursive: true });
       await fs.writeFile(
         path.join(projectDir, "app", "sub", ".gitignore"),
@@ -483,7 +472,6 @@ describe("analyzeProject", () => {
     await withTempProject(async (projectDir) => {
       await createFixtureProject(projectDir);
       const unreadablePath = path.join(projectDir, "src", "types.ts");
-      // Fails for every user, the superuser included, unlike a file mode.
       const readFile = fs.readFile.bind(fs);
       vi.spyOn(fs, "readFile").mockImplementation(((file: unknown, ...rest: unknown[]) =>
         file === unreadablePath

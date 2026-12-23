@@ -1,6 +1,6 @@
 {
   "name": "@kongyo2/similarity-ts",
-  "version": "0.10.1",
+  "version": "0.11.0",
   "description": "CLI and library for TypeScript code similarity analysis",
   "type": "module",
   "bin": {
@@ -36,8 +36,6 @@
     "typecheck": "tsc --noEmit",
     "prepack": "npm run clean && npm run build && npm run build:wasm && npm run typecheck",
     "bench:accuracy": "tsx scripts/accuracy-benchmark.ts",
-    "bench:accuracy:report": "tsx scripts/accuracy-benchmark.ts > docs/accuracy-benchmark.md",
-    "bench:mutation": "tsx scripts/mutation-benchmark.ts",
     "build:wasm": "node scripts/build-wasm.mjs"
   },
   "keywords": [

@@ -1,13 +1,3 @@
-//! Overlap mode: duplicated fragments *inside* functions.
-//!
-//! [`detect_partial_overlaps`](crate::subtree_fingerprint::detect_partial_overlaps)
-//! defines what two functions share. Running it on every pair of functions
-//! of a project is quadratic in the project and was by far the slowest
-//! part of a default run, so the scan here answers the same questions from
-//! two indexes over all functions at once — which functions hold a given
-//! subtree, and which subtrees have a given child — and only ever looks at
-//! functions that have something in common.
-
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -26,7 +16,6 @@ use crate::subtree_fingerprint::{
 };
 use crate::tree::TreeNode;
 
-/// Overlap result with file information
 #[derive(Debug, Clone)]
 pub struct PartialOverlapWithFiles {
     pub source_file: String,
@@ -34,8 +23,6 @@ pub struct PartialOverlapWithFiles {
     pub overlap: PartialOverlap,
 }
 
-/// Detect overlapping fragments between the functions of two source texts.
-/// A text that cannot be analyzed contributes no functions.
 #[cfg(test)]
 #[must_use]
 pub fn find_function_overlaps(
@@ -53,8 +40,6 @@ pub fn find_function_overlaps(
         .collect()
 }
 
-/// [`find_overlaps`] over `(path, source text)` pairs: the functions are
-/// extracted first, and a file that cannot be analyzed contributes none.
 #[cfg(test)]
 #[must_use]
 pub fn find_overlaps_across_files(
@@ -74,21 +59,6 @@ pub fn find_overlaps_across_files(
     find_overlaps(&sources, options, scope)
 }
 
-/// Detect overlaps between the functions of a set of files: for every pair
-/// of functions `scope` admits, except a function and one nested in it,
-/// what [`detect_partial_overlaps`] finds with the earlier function as the
-/// source.
-///
-/// Files are visited in path order — whatever order they are passed in —
-/// and functions in the order they are declared, so the result does not
-/// depend on how the files were listed: the pairs of a file with itself
-/// come first, then its pairs with each later file in turn.
-///
-/// A fragment inside a nested function belongs to that function and to
-/// every function around it, and is found for each of them. It is reported
-/// once, for the innermost functions.
-///
-/// [`detect_partial_overlaps`]: crate::subtree_fingerprint::detect_partial_overlaps
 #[must_use]
 pub fn find_overlaps(
     sources: &[FunctionSource],
@@ -106,45 +76,31 @@ pub fn find_overlaps(
         .collect()
 }
 
-/// An overlap between the functions at `source` and `target` of the scan.
 struct Found {
     source: usize,
     target: usize,
     overlap: PartialOverlap,
 }
 
-/// One function of the scan.
 struct ScannedFunction<'a> {
     definition: &'a FunctionDefinition,
     indexed: IndexedFunction,
-    /// Position of the function's file in path order.
     file: usize,
 }
 
-/// One subtree of one scanned function: the function's position in the
-/// scan and the subtree's among the function's subtrees by position.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Posting {
     function: usize,
     rank: usize,
 }
 
-/// The postings of functions that come after `function`. Posting lists
-/// are ordered by function.
 fn after(postings: &[Posting], function: usize) -> &[Posting] {
     &postings[postings.partition_point(|posting| posting.function <= function)..]
 }
 
-/// Where every function of the scan holds what.
 struct ScanIndex {
-    /// The subtrees of a size overlap mode reports, by their hash.
     by_hash: HashMap<u64, Vec<Posting>>,
-    /// The subtrees of a size a window can be compared with, by the hash
-    /// of each of their children and then by their own weight (ascending).
-    /// A window only ever matches subtrees of about its own weight, and a
-    /// child as common as a loop variable has parents of every weight.
     by_child_hash: HashMap<u64, Vec<(u32, Vec<Posting>)>>,
-    /// The candidate sizes of each window size, the smallest window first.
     candidate_sizes: Vec<(u32, u32)>,
 }
 
@@ -189,31 +145,22 @@ impl ScanIndex {
     }
 }
 
-/// What was found between a source function and one target.
 #[derive(Default)]
 struct PairFindings {
-    /// Equal subtrees, in the order the pairwise comparison finds them.
     exact: Vec<PartialOverlap>,
-    /// Window matches.
     windowed: Vec<WindowMatch>,
 }
 
-/// A run of a function's subtrees in source order: the window of every
-/// size in `sizes`.
 struct Run<'a> {
-    /// Position of the first subtree in source order.
     start: usize,
     weight: u32,
     member_hashes: &'a [u64],
     lines: (u32, u32),
-    /// The smallest and the largest window size the run is the window of.
     sizes: (u32, u32),
 }
 
 struct Scan<'a> {
-    /// The files in path order.
     files: Vec<&'a FunctionSource<'a>>,
-    /// The functions of all files, file by file, in declaration order.
     functions: Vec<ScannedFunction<'a>>,
     index: ScanIndex,
     options: &'a OverlapOptions,
@@ -236,16 +183,12 @@ impl<'a> Scan<'a> {
         Self { index: ScanIndex::new(&functions, options), files, functions, options, scope }
     }
 
-    /// Path of the file the function at `function` is declared in.
     fn path_of(&self, function: usize) -> &str {
         self.files[self.functions[function].file].path
     }
 
-    /// Every overlap of every pair of functions the scan compares.
     fn overlaps(&self) -> Vec<Found> {
         let mut found: Vec<Found> = Vec::new();
-        // The pairs of one file's functions, keyed by where they come in
-        // the result: by the target's file, then source-major.
         let mut file_pairs: Vec<((usize, usize, usize), Vec<PartialOverlap>)> = Vec::new();
         for (source_id, source) in self.functions.iter().enumerate() {
             for (target_id, overlaps) in self.overlaps_from(source_id) {
@@ -267,14 +210,6 @@ impl<'a> Scan<'a> {
         found
     }
 
-    /// Whether the scan compares `source` with the later function
-    /// `target`.
-    ///
-    /// A nested function lives entirely inside its parent, so the
-    /// parent's subtrees trivially include the child's and every
-    /// parent/child pair would "overlap" at 1.0 — a containment artifact,
-    /// not duplication. Only these PAIRS are skipped; the nested function
-    /// takes part in every other comparison.
     fn compares(&self, source: &ScannedFunction, target: &ScannedFunction) -> bool {
         if source.file == target.file {
             self.scope.includes(true)
@@ -284,18 +219,7 @@ impl<'a> Scan<'a> {
         }
     }
 
-    /// Drop the overlaps that repeat another for functions around it.
-    ///
-    /// The subtrees of a nested function are subtrees of its parent too, so
-    /// a fragment of `inner`, declared in `outer`, that also sits in `other`
-    /// is found twice: for `inner` and `other`, and for `outer` and `other`
-    /// — on the same lines. With nesting on both sides that makes four
-    /// reports of one fragment. Of the overlaps that report the same lines
-    /// between functions nested in one another, only the one between the
-    /// innermost functions is kept (the most similar one, should they
-    /// differ).
     fn innermost_only(&self, found: Vec<Found>) -> Vec<Found> {
-        // Where an overlap is: the lines it reports in each file.
         let place = |found: &Found| {
             (
                 self.functions[found.source].file,
@@ -311,8 +235,6 @@ impl<'a> Scan<'a> {
                 || (candidate.overlap.similarity == best.overlap.similarity
                     && extent(candidate) < extent(best))
         };
-        // Two functions of one file are nested when the span of one holds
-        // the other's.
         let nested = |left: usize, right: usize| {
             let (left, right) = (span_of(left), span_of(right));
             (left.start <= right.start && right.end <= left.end)
@@ -335,8 +257,6 @@ impl<'a> Scan<'a> {
             .enumerate()
             .map(|(index, entry)| {
                 let best = best_at[&place(entry)];
-                // Functions that merely share a line report different
-                // fragments on the same lines.
                 best != index
                     && nested(entry.source, found[best].source)
                     && nested(entry.target, found[best].target)
@@ -349,8 +269,6 @@ impl<'a> Scan<'a> {
             .collect()
     }
 
-    /// The overlaps of the function at `source_id` with each later
-    /// function it shares something with, in the order of the functions.
     fn overlaps_from(&self, source_id: usize) -> Vec<(usize, Vec<PartialOverlap>)> {
         let mut findings: HashMap<usize, PairFindings> = HashMap::new();
         self.equal_subtrees(source_id, &mut findings);
@@ -390,18 +308,12 @@ impl<'a> Scan<'a> {
         }
     }
 
-    /// The first pass of the pairwise comparison, against every later
-    /// function at once: the subtrees of the source that other functions
-    /// hold too.
     fn equal_subtrees(&self, source_id: usize, findings: &mut HashMap<usize, PairFindings>) {
         let source = &self.functions[source_id];
         let subtrees = source
             .indexed
             .subtrees_in_size_range(self.options.min_window_size, self.options.max_window_size);
 
-        // Matches of fewer nodes than this are subject to the incidental
-        // rule, which the number of distinct shapes two functions share
-        // lifts; larger windows never ask.
         let mut shared_shapes: HashMap<usize, usize> = HashMap::new();
         if self.options.min_window_size < INCIDENTAL_MATCH_NODES {
             let distinct: HashSet<u64> = subtrees.iter().map(|subtree| subtree.hash).collect();
@@ -416,8 +328,6 @@ impl<'a> Scan<'a> {
             }
         }
 
-        // How often each shape occurs in the source, and how many of them
-        // have been met.
         let mut occurrences: HashMap<u64, usize> = HashMap::new();
         for subtree in &subtrees {
             *occurrences.entry(subtree.hash).or_default() += 1;
@@ -430,7 +340,6 @@ impl<'a> Scan<'a> {
                 *met += 1;
                 *met - 1
             };
-            // The postings of one function follow each other.
             let postings = self.postings_after(&self.index.by_hash, subtree.hash, source_id);
             for in_target in postings.chunk_by(|left, right| left.function == right.function) {
                 let target_id = in_target[0].function;
@@ -474,17 +383,11 @@ impl<'a> Scan<'a> {
         postings.get(&hash).map_or(&[], |postings| after(postings, function))
     }
 
-    /// The second pass of the pairwise comparison, against every later
-    /// function at once: the windows of the source and the subtrees whose
-    /// children they resemble.
     fn window_matches(&self, source_id: usize, findings: &mut HashMap<usize, PairFindings>) {
         let (min_size, max_size) = (self.options.min_window_size, self.options.max_window_size);
         let in_source_order: Vec<&SubtreeFingerprint> =
             self.functions[source_id].indexed.subtrees_in_source_order().collect();
 
-        // The window of size `n` that starts at a subtree is the shortest
-        // run from it weighing `n` or more, so one run is the window of
-        // every size above the weight of the run before it, up to its own.
         let mut member_hashes: Vec<u64> = Vec::new();
         for (start, first) in in_source_order.iter().enumerate() {
             member_hashes.clear();
@@ -516,7 +419,6 @@ impl<'a> Scan<'a> {
         }
     }
 
-    /// The subtrees of later functions the windows of `run` match.
     fn run_matches(
         &self,
         source_id: usize,
@@ -567,10 +469,6 @@ impl<'a> Scan<'a> {
         }
     }
 
-    /// The smallest window size `run` stands for whose candidates include
-    /// subtrees of `weight` nodes — where the pairwise comparison first
-    /// meets the pair — if the run can match a subtree of that weight at
-    /// all.
     fn window_size_for(&self, run: &Run, weight: u32) -> Option<u32> {
         if !sizes_are_close(run.weight, weight, self.options.size_tolerance) {
             return None;
@@ -582,18 +480,6 @@ impl<'a> Scan<'a> {
         })
     }
 
-    /// Every subtree of a later function that may match a window of `run`,
-    /// ordered by function and rank, each with the window size the
-    /// pairwise comparison meets it at.
-    ///
-    /// A match shares enough members with the subtree's children for
-    /// their Jaccard similarity to reach the threshold. The similarity is
-    /// at most the share of the window's distinct members the subtree
-    /// holds, so it holds at least `required` of them — and with that at
-    /// least one of any `distinct - required + 1`. Looking up only that
-    /// many, the rarest ones, and only among subtrees of a fitting weight,
-    /// leaves most windows a handful of subtrees to compare with instead
-    /// of every subtree of every function.
     fn candidates(&self, source_id: usize, run: &Run) -> Vec<(Posting, u32)> {
         let mut distinct: Vec<u64> = run.member_hashes.to_vec();
         distinct.sort_unstable();
@@ -603,12 +489,9 @@ impl<'a> Scan<'a> {
         let Some(required) =
             (1..=distinct.len()).find(|&shared| share(shared) >= self.options.threshold)
         else {
-            // A threshold no similarity reaches.
             return Vec::new();
         };
 
-        // Per member, the posting lists of the parents it has at a weight
-        // the run can match, with the window size for that weight.
         let mut by_rarity: Vec<Vec<(&[Posting], u32)>> = distinct
             .iter()
             .map(|hash| {
@@ -636,19 +519,12 @@ impl<'a> Scan<'a> {
                 postings.iter().map(move |&posting| (posting, window_size))
             })
             .collect();
-        // A subtree found through several of its children is one
-        // candidate; its weight, and so its window size, is the same each
-        // time.
         candidates.sort_unstable();
         candidates.dedup();
         candidates
     }
 }
 
-/// Index every function of one file — including nested helpers, so a
-/// duplicated inner function copied into another module still participates
-/// in cross-file comparisons. Functions under a `similarity-ignore`
-/// directive are left out, as they are in function mode.
 fn index_file_functions<'a>(
     source: &'a FunctionSource<'a>,
     file: usize,
@@ -665,16 +541,6 @@ fn index_file_functions<'a>(
         .collect()
 }
 
-/// Index a function for overlap detection: parse its own source text —
-/// exactly the declaration's span, wrapped in whatever makes that parse by
-/// itself — and fingerprint the declaration's subtrees. `file_lines` is
-/// the line index of the whole file. `None` when the text does not parse
-/// on its own.
-///
-/// The function used to be cut out of the file by whole lines, which only
-/// parses when the declaration starts and ends on lines of its own and is
-/// a statement as it stands: every class method, every object member and
-/// every function sharing a line with other code was left out.
 fn index_function(
     func: &FunctionDefinition,
     source: &FunctionSource,
@@ -683,13 +549,9 @@ fn index_function(
     let fragment = standalone_source(func, source.source_text)?;
     let tree = parse_and_convert_to_tree(source.path, &fragment.text).ok()?;
 
-    // The fragment's tree holds the wrapper too; the declaration is the
-    // node converted from exactly its text.
     let declaration_span = (fragment.offset, fragment.offset + func.span.size());
     let declaration = node_converted_from(&tree, declaration_span).unwrap_or(&tree);
 
-    // A span of the fragment is a span of the file, shifted by where the
-    // declaration starts in each.
     let last_offset = func.span.end.saturating_sub(1);
     let file_line = |offset: u32| {
         let in_file = func.span.start + offset.saturating_sub(fragment.offset);
@@ -705,14 +567,12 @@ fn index_function(
     ))
 }
 
-/// The outermost node of `tree` converted from exactly `span`.
 fn node_converted_from(tree: &Rc<TreeNode>, span: (u32, u32)) -> Option<&Rc<TreeNode>> {
     if tree.source_span == span {
         return Some(tree);
     }
     tree.children
         .iter()
-        // A node's descendants lie inside its span.
         .filter(|child| {
             !child.has_source_span()
                 || (child.source_span.0 <= span.0 && span.1 <= child.source_span.1)
@@ -733,8 +593,6 @@ mod tests {
             .collect()
     }
 
-    /// The scan's overlaps before repeated fragments are attributed to the
-    /// innermost functions.
     fn scan_every_pair(
         files: &[(String, String)],
         options: &OverlapOptions,
@@ -760,9 +618,6 @@ mod tests {
             .collect()
     }
 
-    /// What the scan is defined to find before it attributes repeated
-    /// fragments to the innermost functions: the pairwise comparison of
-    /// every pair it compares, in its order.
     fn compare_every_pair(
         files: &[(String, String)],
         options: &OverlapOptions,
@@ -827,7 +682,6 @@ mod tests {
         size_tolerance: 0.2,
     };
 
-    /// `(source function, source lines, target function, target lines)`.
     type Located<'a> = (&'a str, (u32, u32), &'a str, (u32, u32));
 
     fn located(overlaps: &[PartialOverlap]) -> Vec<Located<'_>> {
@@ -889,8 +743,6 @@ const table = {
 
     #[test]
     fn class_methods_and_object_members_take_part() {
-        // Cut out of the file by whole lines, a method is no statement and
-        // never parsed: overlap mode saw functions and nothing else.
         let source = r#"
 class Importer {
     load(rows: Row[]) {
@@ -917,9 +769,6 @@ const exporter = {
 };
 "#;
         let overlaps = overlaps_within(source, &OPTIONS);
-        // The shared `if` block, at its own lines on both sides — and only
-        // it: the condition and the `push` inside it are the same code
-        // again, not further overlaps.
         assert_eq!(
             located(&overlaps),
             [("Importer.load", (6, 8), "exporter.dump", (18, 20))],
@@ -955,8 +804,6 @@ function gather(entries: Row[]) {
 
     #[test]
     fn a_function_and_one_nested_on_the_same_lines_are_not_compared() {
-        // The pair shares its line range, so line containment alone cannot
-        // tell that one is inside the other.
         let source = "const outer = (rows: Row[]) => { const inner = (row: Row) => { return row.id > 0 && row.name.length > 0 ? row.name.trim() : String(row.id); }; return rows.map(inner); };\n";
         assert_eq!(index_source("a.ts", source).len(), 2);
         let overlaps = overlaps_within(source, &OPTIONS);
@@ -965,8 +812,6 @@ function gather(entries: Row[]) {
 
     #[test]
     fn functions_that_only_share_a_line_are_compared() {
-        // `second` starts on the line `first` ends on; neither contains
-        // the other.
         let source = r#"
 const first = (row: Row) => {
     return row.id > 0 && row.name.length > 0 ? row.name.trim() : String(row.id);
@@ -1084,8 +929,8 @@ function utilityFunction() {
         let options = OverlapOptions {
             min_window_size: 3,
             max_window_size: 20,
-            threshold: 0.5,      // Lower threshold
-            size_tolerance: 0.5, // Higher tolerance
+            threshold: 0.5,
+            size_tolerance: 0.5,
         };
 
         let overlaps = find_function_overlaps(source_code, target_code, &options);
@@ -1094,10 +939,6 @@ function utilityFunction() {
 
     #[test]
     fn multiple_distinct_shared_blocks_survive_dedup() {
-        // Two functions sharing TWO different duplicated regions must
-        // report at least two overlaps — the old dedup collapsed every
-        // overlap for a pair into one because all line ranges were the
-        // whole function.
         let source_code = r#"
 function alpha(items: number[]) {
     const evens = [];
@@ -1141,7 +982,6 @@ function beta(values: number[]) {
             overlaps.len(),
             overlaps
         );
-        // And the reported ranges must be sub-ranges, not the whole functions.
         assert!(
             overlaps.iter().any(|o| o.source_lines.1 - o.source_lines.0 < 10),
             "expected a narrow overlap range, got {:?}",
@@ -1151,10 +991,6 @@ function beta(values: number[]) {
 
     #[test]
     fn nested_helpers_participate_in_cross_file_overlaps() {
-        // The inner helper of `outer` is duplicated as a top-level
-        // function in another file: it must stay indexed (only
-        // parent/child PAIRS are skipped) so the cross-file overlap is
-        // found.
         let file_a = r"
 function outer(rows: number[][]) {
     function normalizeRow(row: number[]): number[] {
@@ -1203,9 +1039,6 @@ export function normalizeVector(row: number[]): number[] {
 
     #[test]
     fn sliding_windows_do_not_depend_on_hash_map_order() {
-        // Every index gets its own randomly seeded hash maps; windows used
-        // to inherit their tie order (subtrees starting on the same line),
-        // so two indexes of one function produced different windows.
         let source = r#"
 function settle(items: Item[], limit: number): number {
     let total = 0; let seen = 0; const skipped: string[] = [];
@@ -1227,9 +1060,6 @@ function settle(items: Item[], limit: number): number {
 
     #[test]
     fn a_fragment_of_a_nested_function_is_reported_once() {
-        // `collect` is declared inside `build` on both sides, so the loop
-        // is a fragment of four pairs of functions: build/build,
-        // build/collect, collect/build and collect/collect.
         let file = |outer: &str| {
             format!(
                 r#"
@@ -1265,8 +1095,6 @@ export function {outer}(rows: Row[]) {{
         };
         assert_eq!(pairs_of(&every_pair).len(), 4, "{every_pair:#?}");
 
-        // The body of the loop inside `collect` is reported for `collect`
-        // alone.
         let reported: Vec<PartialOverlap> =
             find_overlaps_across_files(&files, &OPTIONS, PairScope::All)
                 .into_iter()
@@ -1277,9 +1105,6 @@ export function {outer}(rows: Row[]) {{
 
     #[test]
     fn the_scan_finds_what_comparing_every_pair_finds() {
-        // Functions, methods, object members and nested helpers that share
-        // whole blocks, parts of blocks, runs of small statements and
-        // nothing at all, over three files.
         let orders = r#"
 export class OrderService {
     constructor(private readonly store: Store, private readonly log: Logger) {}
@@ -1404,7 +1229,6 @@ export function ignored(orders: Order[]): number {
     return sum;
 }
 "#;
-        // Listed out of path order: the scan sorts them.
         let files = [
             ("src/orders.ts".to_string(), orders.to_string()),
             ("src/misc.ts".to_string(), misc.to_string()),
@@ -1412,22 +1236,15 @@ export function ignored(orders: Order[]): number {
         ];
         let option_sets = [
             OPTIONS,
-            // Small windows: the incidental rule and the multiplicity
-            // signal apply.
             OverlapOptions { min_window_size: 3, max_window_size: 12, ..OPTIONS },
             OverlapOptions { min_window_size: 1, max_window_size: 6, threshold: 0.5, ..OPTIONS },
-            // Windows that stand for a single size, and sizes without
-            // tolerance.
             OverlapOptions { min_window_size: 10, max_window_size: 10, ..OPTIONS },
             OverlapOptions { size_tolerance: 0.0, ..OPTIONS },
-            // Low and unreachable thresholds, a wide tolerance, large
-            // windows.
             OverlapOptions { threshold: 0.3, size_tolerance: 0.5, ..OPTIONS },
             OverlapOptions { threshold: 0.0, max_window_size: 12, ..OPTIONS },
             OverlapOptions { threshold: 1.0, ..OPTIONS },
             OverlapOptions { threshold: 1.5, ..OPTIONS },
             OverlapOptions { min_window_size: 20, max_window_size: 80, ..OPTIONS },
-            // No window at all.
             OverlapOptions { min_window_size: 9, max_window_size: 8, ..OPTIONS },
         ];
         let mut compared = 0;
@@ -1439,7 +1256,6 @@ export function ignored(orders: Order[]): number {
                 compared += expected.len();
             }
         }
-        // The fixtures do overlap: the comparison is not of empty lists.
         assert!(compared > 100, "{compared}");
         assert!(!compare_every_pair(&files, &OPTIONS, PairScope::All).is_empty());
         assert!(compare_every_pair(&files, &option_sets[8], PairScope::All)

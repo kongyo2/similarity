@@ -16,7 +16,6 @@ describe("path utilities", () => {
 
   it("returns a POSIX relative path for files inside cwd", () => {
     expect(toRelativePath(path.join("/repo", "src", "file.ts"), "/repo")).toBe("src/file.ts");
-    // A name that merely starts with two dots is inside.
     expect(toRelativePath(path.join("/repo", "..cache", "file.ts"), "/repo")).toBe(
       "..cache/file.ts",
     );
@@ -27,7 +26,6 @@ describe("path utilities", () => {
     expect(toRelativePath(path.join("/repository", "file.ts"), "/repo")).toBe(
       "/repository/file.ts",
     );
-    // The directory itself has no relative name.
     expect(toRelativePath("/repo", "/repo")).toBe("/repo");
   });
 
@@ -42,10 +40,7 @@ describe("path utilities", () => {
 
   it("spells extensions one way", () => {
     expect(normalizeExtensions([".TS", "tsx", " mts ", "ts", ".Tsx"])).toEqual(["ts", "tsx", "mts"]);
-    // Nothing behind the dot is no extension.
     expect(normalizeExtensions(["", ".", " "])).toEqual([]);
-    // Only the leading dot goes: `d.ts` is not an extension a file name
-    // ends with, and is left for the caller to see.
     expect(normalizeExtensions([".d.ts"])).toEqual(["d.ts"]);
   });
 

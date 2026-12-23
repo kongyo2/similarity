@@ -1,34 +1,6 @@
-/**
- * Extended labeled corpus: class-mode equivalence cases plus realistic
- * copy-paste "scenario" cases for functions mode.
- *
- * Part 1 (XC-*) targets `--mode classes`: accepted equivalences a class
- * comparator must see through (member reordering, member/local renames,
- * constructor parameter-property shorthand, method style spellings) and
- * contract differences it must not collapse (static vs instance, accessor
- * vs method, heritage / super calls, empty marker classes).
- *
- * Part 2 (XS-*) targets `--mode functions` and models what an AI assistant
- * meets when it scans a real repo: copy-paste-then-rename duplicates spread
- * across two files (repositories, validators, mappers) that a refactoring
- * plan must catch, and the classic false-positive traps (twins that differ
- * only in a SQL table / endpoint / locale literal, create vs update
- * semantics, paginated vs unpaginated fetchers).
- *
- * Positives are behavior-identical: every string/number literal is the same
- * in both pair members; only identifiers and accepted style spellings vary.
- * Negatives are genuinely different in behavior or contract.
- *
- * Evaluated with the CLI defaults from the README invocation
- * (threshold 0.8, minLines 3) in the mode each case targets.
- */
-
 import type { BenchCase } from "../cases.js";
 
 export const classAndScenarioCases: BenchCase[] = [
-  // -------------------------------------------------------------------
-  // Part 1: classes — positives
-  // -------------------------------------------------------------------
   {
     id: "XC-P01",
     mode: "classes",
@@ -407,9 +379,6 @@ export class TapRelay {
     expectPairs: [["ClickRelay", "TapRelay"]],
   },
 
-  // -------------------------------------------------------------------
-  // Part 1: classes — negatives
-  // -------------------------------------------------------------------
   {
     id: "XC-N01",
     mode: "classes",
@@ -601,10 +570,6 @@ export class ThrottleExceededError extends BrokerTransportFault {}
     forbidPairs: [["MissingResourceError", "ThrottleExceededError"]],
   },
 
-  // -------------------------------------------------------------------
-  // Part 2: functions scenarios — positives
-  // (copy-paste-then-rename duplicates across two files)
-  // -------------------------------------------------------------------
   {
     id: "XS-P01",
     mode: "functions",
@@ -1194,10 +1159,6 @@ export function mapDeviceSessionList(records: RawDeviceSessionDto[]): { id: stri
     expectPairs: [["mapSessionList", "mapDeviceSessionList"]],
   },
 
-  // -------------------------------------------------------------------
-  // Part 2: functions scenarios — negatives
-  // (the classic false-positive traps in real code)
-  // -------------------------------------------------------------------
   {
     id: "XS-N01",
     mode: "functions",
@@ -1567,13 +1528,6 @@ export function stampReportDateEu(date: Date): string {
     expectPairs: [["stampReportDateIso", "stampReportDateEu"]],
   },
 
-  // -------------------------------------------------------------------
-  // Part 3: classes — real-world lookalikes from the TypeScript
-  // conformance suite and compiler sources that v0.6.0 reported as
-  // duplicates (constructors and heritage were invisible to the
-  // comparator, and a single shared field scored as a full match), plus
-  // the positive controls those rules must keep.
-  // -------------------------------------------------------------------
   {
     id: "XC-N07",
     mode: "classes",
@@ -1819,11 +1773,6 @@ export class CursorPager {
     expectPairs: [["Legacy.TokenPager", "CursorPager"]],
   },
 
-  // -------------------------------------------------------------------
-  // heritage values — the base class is the contract, not its presence:
-  // two classes with the same own members but different (or qualified
-  // vs. absent) bases inherit different things.
-  // -------------------------------------------------------------------
   {
     id: "XC-N10",
     mode: "classes",
@@ -1944,11 +1893,6 @@ export class ReceiptLookup extends BaseLookup {
     expectPairs: [["InvoiceLookup", "ReceiptLookup"]],
   },
 
-  // -------------------------------------------------------------------
-  // 0.8.0 — class-mode findings: member annotations rendered by type
-  // mode's renderer, positional class generics, constructor wiring, and
-  // members that share a name across the static/instance surfaces
-  // -------------------------------------------------------------------
   {
     id: "XC-N12",
     mode: "classes",
@@ -2157,10 +2101,6 @@ export declare class PartialStore {
     forbidPairs: [["DraftStore", "PartialStore"]],
   },
 
-  // -------------------------------------------------------------------
-  // 0.8.1 — type parameters declared in another order, constructors that
-  // narrow a parameter before storing it
-  // -------------------------------------------------------------------
   {
     id: "XC-P17",
     mode: "classes",

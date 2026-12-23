@@ -1,6 +1,6 @@
 [package]
 name = "similarity-wasm"
-version = "0.10.1"
+version = "0.11.0"
 edition = "2021"
 
 [lib]
@@ -11,6 +11,4 @@ wasm-bindgen = "0.2"
 similarity-core-ts = { path = "../similarity-core-ts" }
 
 [package.metadata.wasm-pack.profile.release]
-# Skip wasm-opt to keep the publish pipeline self-contained and avoid
-# depending on downloading binaryen at build time.
 wasm-opt = false

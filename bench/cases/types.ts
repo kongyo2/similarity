@@ -1,26 +1,6 @@
-/**
- * TYPE-mode benchmark corpus.
- *
- * Positives (XT-P*) are pairs of type declarations that are structurally the
- * same type — a reviewer would merge them. They differ only in declaration
- * order, identifier names, or standard TypeScript spelling alternatives
- * (`Array<T>` vs `T[]`, `x?: T` vs `x: T | undefined`, interface vs type
- * alias, generic parameter names, union member order).
- *
- * Negatives (XT-N*) are pairs that look similar (same property names or
- * similar shapes) but are genuinely different contracts: differing property
- * types, optionality flips, different generic arguments, different union
- * members, different index-signature value types, distinct discriminants,
- * different heritage, brand markers, tiny renamed shapes, and `typeof` /
- * predicate members naming different things.
- */
-
 import type { BenchCase } from "../cases.js";
 
 export const typeCases: BenchCase[] = [
-  // -------------------------------------------------------------------
-  // positives — member-order
-  // -------------------------------------------------------------------
   {
     id: "XT-P01",
     mode: "types",
@@ -107,9 +87,6 @@ export interface AccountForm {
     expectPairs: [["ProfileForm", "AccountForm"]],
   },
 
-  // -------------------------------------------------------------------
-  // positives — rename-props
-  // -------------------------------------------------------------------
   {
     id: "XT-P04",
     mode: "types",
@@ -189,9 +166,6 @@ export interface ContractorEntry {
     expectPairs: [["EmployeeRecord", "ContractorEntry"]],
   },
 
-  // -------------------------------------------------------------------
-  // positives — array-spelling
-  // -------------------------------------------------------------------
   {
     id: "XT-P07",
     mode: "types",
@@ -266,9 +240,6 @@ export interface ContourModel {
     expectPairs: [["HeatmapModel", "ContourModel"]],
   },
 
-  // -------------------------------------------------------------------
-  // positives — optional-spelling
-  // -------------------------------------------------------------------
   {
     id: "XT-P10",
     mode: "types",
@@ -344,9 +315,6 @@ export type BasketDraft = {
     expectPairs: [["CheckoutDraft", "BasketDraft"]],
   },
 
-  // -------------------------------------------------------------------
-  // positives — union-order
-  // -------------------------------------------------------------------
   {
     id: "XT-P13",
     mode: "types",
@@ -405,9 +373,6 @@ export type FieldValue = number | null | string;
     expectPairs: [["CellValue", "FieldValue"]],
   },
 
-  // -------------------------------------------------------------------
-  // positives — cross-kind
-  // -------------------------------------------------------------------
   {
     id: "XT-P16",
     mode: "types",
@@ -459,9 +424,6 @@ export type Broadcaster = {
     expectPairs: [["Publisher", "Broadcaster"]],
   },
 
-  // -------------------------------------------------------------------
-  // positives — generics
-  // -------------------------------------------------------------------
   {
     id: "XT-P18",
     mode: "types",
@@ -532,9 +494,6 @@ export interface ItemBundle {
     expectPairs: [["ItemWrapper", "ItemBundle"]],
   },
 
-  // -------------------------------------------------------------------
-  // negatives — same-names-diff-types
-  // -------------------------------------------------------------------
   {
     id: "XT-N01",
     mode: "types",
@@ -608,9 +567,6 @@ export interface CheckoutFieldErrors {
     forbidPairs: [["CheckoutFields", "CheckoutFieldErrors"]],
   },
 
-  // -------------------------------------------------------------------
-  // negatives — optional-required
-  // -------------------------------------------------------------------
   {
     id: "XT-N04",
     mode: "types",
@@ -664,9 +620,6 @@ export interface ResolvedRenderSettings {
     forbidPairs: [["RenderOptions", "ResolvedRenderSettings"]],
   },
 
-  // -------------------------------------------------------------------
-  // negatives — generic-arg
-  // -------------------------------------------------------------------
   {
     id: "XT-N06",
     mode: "types",
@@ -747,9 +700,6 @@ export interface SkuLookup {
     forbidPairs: [["PriceLookup", "SkuLookup"]],
   },
 
-  // -------------------------------------------------------------------
-  // negatives — union-members
-  // -------------------------------------------------------------------
   {
     id: "XT-N09",
     mode: "types",
@@ -798,9 +748,6 @@ export type DialogEvent = ClickEvt | KeyEvt | FocusEvt;
     forbidPairs: [["EditorEvent", "DialogEvent"]],
   },
 
-  // -------------------------------------------------------------------
-  // negatives — index-signature
-  // -------------------------------------------------------------------
   {
     id: "XT-N11",
     mode: "types",
@@ -838,11 +785,6 @@ export interface FeatureToggle {
     forbidPairs: [["FeatureFlags", "FeatureToggle"]],
   },
 
-  // -------------------------------------------------------------------
-  // Real-world lookalikes from the TypeScript compiler's own AST and
-  // protocol declarations (`ast.generated.ts`, `proto.generated.ts`,
-  // `types.ts`), every one reported as a duplicate by v0.6.0.
-  // -------------------------------------------------------------------
   {
     id: "XT-N13",
     mode: "types",
@@ -1152,10 +1094,6 @@ export interface ConnectionOptions {
     expectPairs: [["Legacy.Options", "ConnectionOptions"]],
   },
 
-  // -------------------------------------------------------------------
-  // heritage arguments — `extends Box<string>` and `extends Box<number>`
-  // inherit different members; the bare base name is not the contract.
-  // -------------------------------------------------------------------
   {
     id: "XT-N18",
     mode: "types",
@@ -1192,10 +1130,6 @@ export interface TextBox extends Box<string> {
     ],
   },
 
-  // -------------------------------------------------------------------
-  // literal discriminants — signed numbers and bigints are literal types
-  // like any other: `-1` vs `-2` is a disjoint pair, not a near-match.
-  // -------------------------------------------------------------------
   {
     id: "XT-N19",
     mode: "types",
@@ -1245,11 +1179,6 @@ export interface AccountDebit {
     forbidPairs: [["AccountCredit", "AccountDebit"]],
   },
 
-  // -------------------------------------------------------------------
-  // 0.8.0 — atomic aliases from fallow's generated output contract and
-  // the DOM/WebWorker libraries tsrs ships, and the qualified-generic
-  // review finding on PR #30
-  // -------------------------------------------------------------------
   {
     id: "XT-N21",
     mode: "types",
@@ -1336,9 +1265,6 @@ export interface PreactCardProps {
     forbidPairs: [["ReactCardProps", "PreactCardProps"]],
   },
 
-  // -------------------------------------------------------------------
-  // 0.8.1 — string literals that contain quotes or use single quotes
-  // -------------------------------------------------------------------
   {
     id: "XT-N24",
     mode: "types",

@@ -1,27 +1,6 @@
-/**
- * Positive-only accuracy corpus for `functions` mode.
- *
- * Every case bundles two or three spellings of THE SAME routine — code a
- * senior reviewer would call "the same function written differently".
- * Behavior is identical including edge cases and side-effect order, modulo
- * the accepted caveats (template literal vs string concat, coercion-hint
- * nuances, array iteration-protocol equivalence).
- *
- * All `expectPairs` are duplicates the analyzer must report at the README
- * defaults (threshold 0.8, minLines 3); missing any pair is a false
- * negative. This file measures recall only — no `forbidPairs`.
- *
- * IDs XF-P01..XF-P54 across categories: rename-alpha, guard-style,
- * negation-swap, logic-sugar, destructure, loop-form, micro-idiom, combo,
- * declaration-scope.
- */
-
 import type { BenchCase } from "../cases.js";
 
 export const functionPositiveCases: BenchCase[] = [
-  // -------------------------------------------------------------------
-  // rename-alpha — consistent renaming of function, params, and locals
-  // -------------------------------------------------------------------
   {
     id: "XF-P01",
     mode: "functions",
@@ -576,9 +555,6 @@ export function checkTcpPort(candidate: number): boolean {
     ],
   },
 
-  // -------------------------------------------------------------------
-  // guard-style — else-return vs early-return vs ternary-return
-  // -------------------------------------------------------------------
   {
     id: "XF-P13",
     mode: "functions",
@@ -727,9 +703,6 @@ export function httpStatusTextGuards(code: number): string {
     expectPairs: [["httpStatusTextSwitch", "httpStatusTextGuards"]],
   },
 
-  // -------------------------------------------------------------------
-  // negation-swap — inverted tests with swapped branches, De Morgan
-  // -------------------------------------------------------------------
   {
     id: "XF-P18",
     mode: "functions",
@@ -836,9 +809,6 @@ export function isQuietHourDistributed(hour: number, muted: boolean): boolean {
     expectPairs: [["isQuietHourWrapped", "isQuietHourDistributed"]],
   },
 
-  // -------------------------------------------------------------------
-  // logic-sugar — ||/&&/?? vs ternary, null-check spellings
-  // -------------------------------------------------------------------
   {
     id: "XF-P22",
     mode: "functions",
@@ -968,9 +938,6 @@ export function summarizeFlagsDoubleNot(flags: string[]): string {
     expectPairs: [["summarizeFlagsBooleanCall", "summarizeFlagsDoubleNot"]],
   },
 
-  // -------------------------------------------------------------------
-  // destructure — object destructuring vs member-access declarations
-  // -------------------------------------------------------------------
   {
     id: "XF-P27",
     mode: "functions",
@@ -1054,9 +1021,6 @@ export function toContactMembers(raw: RawUser): { id: string; email: string } {
     expectPairs: [["toContactDestructured", "toContactMembers"]],
   },
 
-  // -------------------------------------------------------------------
-  // loop-form — index loops, for-of, forEach, push loops vs map/filter
-  // -------------------------------------------------------------------
   {
     id: "XF-P30",
     mode: "functions",
@@ -1199,9 +1163,6 @@ export function drainQueueWhile(queue: string[]): number {
     expectPairs: [["drainQueueFor", "drainQueueWhile"]],
   },
 
-  // -------------------------------------------------------------------
-  // micro-idiom — temp-return, at(-1), callback body form, yoda
-  // -------------------------------------------------------------------
   {
     id: "XF-P35",
     mode: "functions",
@@ -1306,9 +1267,6 @@ export function classifyInputNatural(text: string): string {
     expectPairs: [["classifyInputYoda", "classifyInputNatural"]],
   },
 
-  // -------------------------------------------------------------------
-  // combo — several transforms stacked plus full renaming
-  // -------------------------------------------------------------------
   {
     id: "XF-P39",
     mode: "functions",
@@ -1435,13 +1393,6 @@ export function meanResponseTime(readings: number[]): number {
     expectPairs: [["averageLatency", "meanResponseTime"]],
   },
 
-  // -------------------------------------------------------------------
-  // declaration-scope — duplicates that v0.6.0 never extracted at all:
-  // function expressions bound to a `const`, functions declared inside a
-  // `namespace` block (the TypeScript compiler's own house style), arrow
-  // function class fields, and constructors whose parameter properties
-  // are the shorthand for explicit field assignments.
-  // -------------------------------------------------------------------
   {
     id: "XF-P43",
     mode: "functions",
@@ -1637,10 +1588,6 @@ export class TapRelay {
     expectPairs: [["Relay.handle", "TapRelay.handle"]],
   },
 
-  // -------------------------------------------------------------------
-  // 0.8.0 — declaration forms found missing on the fallow, tsrs and
-  // TypeScript repositories, and the open PR #30 review findings
-  // -------------------------------------------------------------------
   {
     id: "XF-P49",
     mode: "functions",
@@ -1776,9 +1723,6 @@ export default {
     expectPairs: [["pipeline.hooks.transform", "default.transform"]],
   },
 
-  // -------------------------------------------------------------------
-  // 0.8.1 — object members that recurse through their own name
-  // -------------------------------------------------------------------
   {
     id: "XF-P53",
     mode: "functions",

@@ -1,29 +1,3 @@
-/**
- * Labeled accuracy corpus for the README refactoring flow.
- *
- * Every case represents a realistic situation an AI coding assistant hits
- * when it runs `npx @kongyo2/similarity-ts .` over a project and builds a
- * refactoring plan from the report:
- *
- * - `expectPairs` are semantic duplicates that a refactoring plan must see.
- *   Missing one is a false negative.
- * - `forbidPairs` are similarly-shaped but semantically different symbols.
- *   Reporting one is a false positive that pollutes the plan.
- * - `unscoredPairs` are symbols the mode does not compare at all: too
- *   short for the line gate, or declared without a body. Reporting one is
- *   a false positive like any other.
- *
- * Pairs are labeled by the names the report gives them: a member under
- * its class or object (`Repo.save`, `handlers.onSave`), a declaration in
- * a namespace under the namespace (`Legacy.parse`). A label that names
- * nothing would pass as "not reported" forever, so the benchmark checks
- * that every label resolves: an expected or forbidden pair has a score,
- * an unscored pair has none.
- *
- * All cases are evaluated with the CLI defaults from the README invocation
- * (threshold 0.8, minLines 3) in the mode the case targets.
- */
-
 import { classAndScenarioCases } from "./cases/classes-and-scenarios.js";
 import { correspondenceCases } from "./cases/correspondence.js";
 import { functionNegativeCases } from "./cases/functions-negative.js";
@@ -45,19 +19,7 @@ export interface BenchCase {
   unscoredPairs?: [string, string][];
 }
 
-/**
- * Core corpus (F-/T-/C- ids): the original 71 labeled pairs that gated
- * v0.4.0. The extended corpora in `bench/cases/` (XF-/XT-/XC-/XS- ids)
- * push into much harder territory — consistent whole-function renames,
- * guard/negation/ternary spellings, loop-form rewrites, destructuring,
- * nullish sugar, and realistic cross-file copy-paste — plus matching
- * negative traps for each equivalence family. `benchCases` (exported at
- * the bottom) is the concatenation; the accuracy benchmark runs it all.
- */
 const coreCases: BenchCase[] = [
-  // -------------------------------------------------------------------
-  // functions — positives: semantic duplicates a refactor plan must see
-  // -------------------------------------------------------------------
   {
     id: "F-P01",
     mode: "functions",
@@ -869,9 +831,6 @@ export function formatCsvLine(cells: string[]): string {
     expectPairs: [["renderCsvRow", "formatCsvLine"]],
   },
 
-  // -------------------------------------------------------------------
-  // functions — negatives: lookalikes a refactor plan must not contain
-  // -------------------------------------------------------------------
   {
     id: "F-N01",
     mode: "functions",
@@ -1221,9 +1180,6 @@ export function decodeRunLength(encoded: string): string {
     forbidPairs: [["encodeRunLength", "decodeRunLength"]],
   },
 
-  // -------------------------------------------------------------------
-  // types — positives
-  // -------------------------------------------------------------------
   {
     id: "T-P01",
     mode: "types",
@@ -1430,9 +1386,6 @@ export interface CallbackConfig {
     expectPairs: [["WebhookConfig", "CallbackConfig"]],
   },
 
-  // -------------------------------------------------------------------
-  // types — negatives
-  // -------------------------------------------------------------------
   {
     id: "T-N01",
     mode: "types",
@@ -1459,11 +1412,6 @@ export interface ServerResponse<T> {
 }
 `,
     },
-    // Response↔ApiResult are full skeleton twins (same member types,
-    // every name changed) — exactly the consistently-renamed shape the
-    // rename-tolerant matcher exists to surface, so it is expected.
-    // ServerResponse differs in contract (`error?` optional vs required
-    // message) and stays forbidden.
     expectPairs: [["Response", "ApiResult"]],
     forbidPairs: [
       ["ApiResult", "ServerResponse"],
@@ -1567,9 +1515,6 @@ export type BackoffSchedule = (attempt: number) => Promise<number>;
     forbidPairs: [["RetryPolicy", "BackoffSchedule"]],
   },
 
-  // -------------------------------------------------------------------
-  // classes — positives
-  // -------------------------------------------------------------------
   {
     id: "C-P01",
     mode: "classes",
@@ -1681,9 +1626,6 @@ export class PressureReading {
     expectPairs: [["TemperatureReading", "PressureReading"]],
   },
 
-  // -------------------------------------------------------------------
-  // classes — negatives
-  // -------------------------------------------------------------------
   {
     id: "C-N01",
     mode: "classes",

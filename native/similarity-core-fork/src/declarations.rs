@@ -1,14 +1,3 @@
-//! One pass over a source file: every kind of declaration the analysis
-//! modes compare, from a single parse and a single walk.
-//!
-//! Where the walk goes is oxc's business: its visitor knows every place of
-//! the grammar a statement or an expression can be in. Functions, types and
-//! classes used to have a walk each, which listed the statements that may
-//! hold a declaration and forgot the rest — a function declared in a block
-//! or in a callback, everything inside an immediately invoked function, the
-//! methods of an object handed to a call, `declare global` — and what the
-//! walk does not find is never compared.
-
 use std::mem;
 
 use oxc_ast::ast::{
@@ -37,7 +26,6 @@ use crate::type_extractor::{
     TypeDefinition, TypeExtractor, TypeLiteralContext, TypeLiteralDefinition,
 };
 
-/// Which declarations [`extract_declarations`] collects.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DeclarationKinds {
     pub functions: bool,
@@ -46,7 +34,6 @@ pub struct DeclarationKinds {
     pub classes: bool,
 }
 
-/// The declarations of one source file.
 #[derive(Debug, Clone, Default)]
 pub struct FileDeclarations {
     pub functions: Vec<FunctionDefinition>,
@@ -55,14 +42,6 @@ pub struct FileDeclarations {
     pub classes: Vec<ClassDefinition>,
 }
 
-/// Parse a source file once and extract the requested declarations.
-///
-/// # Errors
-///
-/// Returns the reason the file cannot be analyzed: syntax errors, or
-/// nesting beyond the limits of [`crate::source`]. The check does not
-/// depend on `kinds`, so a file is either analyzable by every mode or by
-/// none.
 pub fn extract_declarations(
     path: &str,
     source_text: &str,
@@ -87,14 +66,9 @@ pub fn extract_declarations(
     })
 }
 
-/// What the expression being walked is bound to.
 #[derive(Debug, Default)]
 struct Binding {
-    /// The path that leads to it: `slice`, `Legacy.table`,
-    /// `slice.reducers`. Empty when nothing does.
     path: String,
-    /// The name it has inside the expression, where the binding is a
-    /// variable.
     name: String,
 }
 
@@ -105,27 +79,17 @@ struct Walk<'s> {
     directives: IgnoreDirectives,
     types: TypeExtractor<'s>,
     found: FileDeclarations,
-    /// Dotted path of the `namespace`/`module` blocks around (`""` at the
-    /// top level and inside a function body, whose declarations no path
-    /// leads to); see [`crate::module_scope`].
     qualifier: String,
     binding: Binding,
-    /// Name of the function whose body is being walked: one that takes
-    /// part in the comparison. A callback nobody named is none.
     parent_function: Option<String>,
-    /// Whether what is being walked belongs to a declaration under a
-    /// `similarity-ignore` directive.
     ignored: bool,
 }
 
 impl Walk<'_> {
-    /// `name` as it is reported: under the namespaces it is declared in.
     fn qualified(&self, name: &str) -> String {
         qualified_name(&self.qualifier, name)
     }
 
-    /// Run `walk` with everything it finds ignored when `ignored` says so
-    /// (or when it already is).
     fn ignoring(&mut self, ignored: bool, walk: impl FnOnce(&mut Self)) {
         let outer = self.ignored;
         self.ignored = outer || ignored;
@@ -133,15 +97,12 @@ impl Walk<'_> {
         self.ignored = outer;
     }
 
-    /// Run `walk` over an expression bound to `binding`.
     fn bound_to(&mut self, binding: Binding, walk: impl FnOnce(&mut Self)) {
         let outer = mem::replace(&mut self.binding, binding);
         walk(self);
         self.binding = outer;
     }
 
-    /// Walk what a function holds. No path leads to what a function
-    /// declares for itself.
     fn inside_function(&mut self, parameters: &FormalParameters, body: &FunctionBody) {
         let outer_qualifier = mem::take(&mut self.qualifier);
         self.bound_to(Binding::default(), |this| {
@@ -151,34 +112,17 @@ impl Walk<'_> {
         self.qualifier = outer_qualifier;
     }
 
-    /// The binding that names a function which is handed to a call instead
-    /// of being bound itself: `const Card = memo((props) => {…})` declares
-    /// `Card` as much as the bare arrow does. Inside a function that is
-    /// compared there is no need for it — a callback is part of the function
-    /// around it.
     fn wrapper(&self) -> Option<(String, String)> {
         (self.parent_function.is_none() && !self.binding.path.is_empty())
             .then(|| (self.binding.path.clone(), self.binding.name.clone()))
     }
 
-    /// The declarations an expression bound to `name` contributes: the
-    /// function, arrow or class itself (`const Store = class { … }` declares
-    /// a class as much as `class Store { … }` does), the members of an object
-    /// literal, or whatever a call is handed.
-    ///
-    /// Parentheses and TypeScript-only wrappers around the expression are
-    /// transparent at runtime — `const parse = (function (line) {…});`,
-    /// `const handle = ((event) => {…}) as Handler;`, `… satisfies Handler`,
-    /// `<Handler>(…)` and a trailing `!` all bind the inner function — so
-    /// they are looked through instead of hiding the function from the scan.
     fn bound_expression(&mut self, expression: &Expression, name: &str) {
         let path = self.qualified(name);
         match expression.get_inner_expression() {
             Expression::ArrowFunctionExpression(arrow) => self.arrow(arrow, path, name.to_string()),
             Expression::FunctionExpression(function) => self.function(function, path, name),
             Expression::ObjectExpression(object) => self.object_members(object, &path),
-            // Reported under the binding, the name the rest of the module
-            // knows the class by.
             Expression::ClassExpression(class) => self.class(class, Some(path)),
             other => self.bound_to(Binding { path, name: name.to_string() }, |this| {
                 this.visit_expression(other);
@@ -186,8 +130,6 @@ impl Walk<'_> {
         }
     }
 
-    /// A `function` that is reported as `path` and that the scope it is
-    /// declared in knows as `name`.
     fn function(&mut self, function: &Function, path: String, name: &str) {
         self.signature_literals(
             &path,
@@ -199,14 +141,6 @@ impl Walk<'_> {
         let Some(callable) = Callable::of_function(function) else {
             return;
         };
-        // A named function expression (`const factorial = function recur(n)
-        // {…}`) binds its own name inside its body. The comparison fragment
-        // is rebuilt under that binding so `recur(n - 1)` keeps resolving to
-        // the function itself; rebuilding it under the variable name used to
-        // leave `recur` as a free identifier that differed between otherwise
-        // identical copies. The variable binding is the same function, so it
-        // is kept as an alias: a body recursing through `factorial(n - 1)`
-        // resolves to the function too.
         let own_name = function.id.as_ref().map(|id| id.name.to_string());
         let display_name = own_name.clone().unwrap_or_else(|| name.to_string());
         let self_alias =
@@ -221,7 +155,6 @@ impl Walk<'_> {
                 self_alias,
                 class_name: None,
                 span: function.span,
-                // A function without a name of its own is no statement.
                 form: if own_name.is_some() {
                     SourceForm::Statement
                 } else {
@@ -233,8 +166,6 @@ impl Walk<'_> {
         );
     }
 
-    /// An arrow function reported as `path`, and known inside its own body
-    /// as `display_name`.
     fn arrow(&mut self, arrow: &ArrowFunctionExpression, path: String, display_name: String) {
         self.signature_literals(
             &path,
@@ -260,17 +191,9 @@ impl Walk<'_> {
         );
     }
 
-    /// The functions an object literal holds — `const handlers = {
-    /// onSave(doc) {…}, onClose: (doc) => {…} }`, `createSlice({ reducers: {
-    /// added(state) {…} } })`, nested objects included. Dispatch tables,
-    /// plugin and handler objects, stores and test doubles are written this
-    /// way. Members are reported under the `owner`, the path to the object
-    /// (`handlers.onSave`, `slice.reducers.added`, `table[SyntaxKind.Block]`),
-    /// or by their key alone where no path leads to it.
     fn object_members(&mut self, object: &ObjectExpression, owner: &str) {
         for property in &object.properties {
             let ObjectPropertyKind::ObjectProperty(property) = property else {
-                // What is spread into the object is part of it.
                 self.bound_to(
                     Binding { path: owner.to_string(), name: owner.to_string() },
                     |this| {
@@ -283,9 +206,6 @@ impl Walk<'_> {
             let path = member_path(owner, &key);
             let ignored = self.directives.above(property.span.start);
             self.ignoring(ignored, |this| match property.value.get_inner_expression() {
-                // `save(doc) {…}`, `get size() {…}` and `save: function (doc)
-                // {…}` are methods: `this` is the object, exactly as in a
-                // class.
                 Expression::FunctionExpression(function) => {
                     this.object_method(function, property, path);
                 }
@@ -301,7 +221,6 @@ impl Walk<'_> {
         }
     }
 
-    /// A function-valued object member (see [`Self::object_members`]).
     fn object_method(&mut self, function: &Function, property: &ObjectProperty, path: String) {
         let kind = match property.kind {
             PropertyKind::Get => MethodKind::Getter,
@@ -319,15 +238,6 @@ impl Walk<'_> {
                 method_kind: kind,
                 is_static: false,
                 display_name: String::new(),
-                // `visit: function walk(node) {… walk(node.left) …}`: the
-                // function expression's own name is a binding inside the
-                // body, the property key is not. The own name is an alias of
-                // the fragment's declaration, so recursion through `walk`
-                // alpha-renames with the function instead of staying a free
-                // identifier that differs between otherwise identical copies.
-                // The fragment is not declared under the key (see
-                // `METHOD_FRAGMENT_NAME`), so a call to an outer `visit`
-                // stays free.
                 self_alias: function.id.as_ref().map(|id| id.name.to_string()),
                 class_name: None,
                 span: property.span,
@@ -337,8 +247,6 @@ impl Walk<'_> {
         );
     }
 
-    /// A method of an object literal or a class, reported as `path`: `site`
-    /// says the rest.
     fn method(
         &mut self,
         function: &Function,
@@ -356,24 +264,16 @@ impl Walk<'_> {
                 function.return_type.as_deref(),
                 TypeLiteralContext::FunctionReturn,
             );
-            // Abstract methods and overload signatures have no body —
-            // nothing to compare.
             let Some(callable) = Callable::of_function(function) else {
                 return;
             };
-            // The key's source text keeps string, number and computed keys
-            // spelled exactly during comparison, and private `#name` methods
-            // apart from each other.
             let display_name =
                 member_key_text(key, computed, this.source_text).unwrap_or_else(|| path.clone());
             this.record(&DeclarationSite { name: path, display_name, ..site }, &callable);
         });
     }
 
-    /// A class reported as `path`, or one nobody named: the class itself,
-    /// then the functions it holds.
     fn class(&mut self, class: &Class, path: Option<String>) {
-        // Decorators sit above the `class` keyword (and above `export`).
         let ignored = self.directives.above(class.span.start)
             || class
                 .decorators
@@ -390,11 +290,6 @@ impl Walk<'_> {
         });
     }
 
-    /// The methods, accessors, constructor and arrow-valued fields of a
-    /// class. They are reported under the class (`Repo.save`,
-    /// `Sequence[Symbol.iterator]`), like the members of an object literal
-    /// under its binding: a report that lists four functions named
-    /// `constructor` says nothing about which.
     fn class_members(&mut self, class: &Class, class_path: Option<&str>) {
         self.visit_decorators(&class.decorators);
         if let Some(base) = &class.super_class {
@@ -443,10 +338,6 @@ impl Walk<'_> {
         );
     }
 
-    /// `handle = (event) => { … }` class fields are methods in everything
-    /// but declaration syntax (the class comparator treats them that way
-    /// too), so an arrow-field method and its `handle(event) { … }` twin meet
-    /// in the function scan.
     fn class_field(&mut self, field: &PropertyDefinition, class_path: Option<&str>) {
         self.visit_decorators(&field.decorators);
         let Some(value) = &field.value else {
@@ -501,7 +392,6 @@ impl Walk<'_> {
         }
     }
 
-    /// Record one function and walk its body for what is declared in it.
     fn record(&mut self, site: &DeclarationSite, callable: &Callable) {
         let ignored = self.ignored || self.directives.above(site.reported.start);
         if self.kinds.functions {
@@ -518,8 +408,6 @@ impl Walk<'_> {
         self.parent_function = outer_parent;
     }
 
-    /// The anonymous object types in the signature of the function
-    /// reported as `owner`.
     fn signature_literals(
         &mut self,
         owner: &str,
@@ -551,18 +439,11 @@ impl Walk<'_> {
 }
 
 impl<'a> Visit<'a> for Walk<'_> {
-    /// A directive above a statement covers everything it declares:
-    /// `export const handler: Handler<…> = async (event) => {…}` may start
-    /// its arrow lines below the comment.
     fn visit_statement(&mut self, statement: &Statement<'a>) {
         let ignored = self.directives.above(statement.span().start);
         self.ignoring(ignored, |this| walk::walk_statement(this, statement));
     }
 
-    /// `namespace`/`module` blocks are ordinary declaration scopes for what
-    /// they contain (`namespace ts { export function isBlock(node) {…} }` is
-    /// the classic TypeScript-compiler style), reported under the qualified
-    /// name. (`namespace a.b.c { … }` is nested declarations to oxc.)
     fn visit_ts_module_declaration(&mut self, module: &TSModuleDeclaration<'a>) {
         let qualifier = module_qualifier(&module.id, &self.qualifier);
         let outer = mem::replace(&mut self.qualifier, qualifier);
@@ -602,8 +483,6 @@ impl<'a> Visit<'a> for Walk<'_> {
         }
     }
 
-    /// `exports.handler = async (event) => {…}` and `Queue.prototype.take =
-    /// function () {…}` name what they assign.
     fn visit_assignment_expression(&mut self, assignment: &AssignmentExpression<'a>) {
         match assigned_name(&assignment.left) {
             Some(name) if assignment.operator == AssignmentOperator::Assign => {
@@ -613,8 +492,6 @@ impl<'a> Visit<'a> for Walk<'_> {
         }
     }
 
-    /// `export default` takes a declaration or an expression; what has no
-    /// name of its own is reported as `default`.
     fn visit_export_default_declaration(&mut self, export: &ExportDefaultDeclaration<'a>) {
         match &export.declaration {
             ExportDefaultDeclarationKind::FunctionDeclaration(function) => {
@@ -635,10 +512,6 @@ impl<'a> Visit<'a> for Walk<'_> {
         }
     }
 
-    /// A function declaration, or a `function` nothing is bound to: one that
-    /// is handed to a call goes by what the call is bound to, one with a name
-    /// of its own by that. What is left is a callback — part of the function
-    /// around it, but the place other functions may be declared in.
     fn visit_function(&mut self, function: &Function<'a>, _: ScopeFlags) {
         let own_name = function.id.as_ref().map(|id| id.name.as_str());
         match (own_name, self.wrapper()) {
@@ -666,8 +539,6 @@ impl<'a> Visit<'a> for Walk<'_> {
         self.object_members(object, &owner);
     }
 
-    /// A class declaration, or a class expression nothing is bound to:
-    /// `return class extends Base { … }`, `observer(class View { … })`.
     fn visit_class(&mut self, class: &Class<'a>) {
         let path = match self.wrapper() {
             Some((path, _)) if class.is_expression() => Some(path),
@@ -677,10 +548,6 @@ impl<'a> Visit<'a> for Walk<'_> {
     }
 }
 
-/// The name an assignment gives what it assigns: the variable, or the path
-/// to the property (`module.exports`, `Queue.prototype.take`; the receiver
-/// of `this.handle` goes without saying). `None` for a target no name
-/// spells.
 fn assigned_name(target: &AssignmentTarget) -> Option<String> {
     fn path_of(member: &StaticMemberExpression) -> Option<String> {
         let property = member.property.name.as_str();
@@ -722,7 +589,6 @@ export class Path {
         extract_declarations("test.tsx", source, ALL).unwrap()
     }
 
-    /// The names of the functions of `source`, in order.
     fn functions(source: &str) -> Vec<String> {
         declared(source).functions.into_iter().map(|function| function.name).collect()
     }
@@ -760,7 +626,6 @@ export class Path {
 
     #[test]
     fn functions_are_found_wherever_they_are_declared() {
-        // None of these used to be compared with anything.
         for (place, source) in [
             ("a block", "{ function inner() {} }"),
             ("an if", "if (a) { b(); } else { const inner = () => {}; }"),
@@ -775,7 +640,6 @@ export class Path {
         ] {
             assert_eq!(functions(source), ["inner"], "{place}");
         }
-        // Redux Toolkit declares its main function like this.
         assert_eq!(
             functions("export const createThunk = (() => { function createThunk() {} return createThunk; })();"),
             ["createThunk", "createThunk"],
@@ -802,14 +666,11 @@ export class Path {
         );
         assert_eq!(functions("class A { save = debounce(() => {}); }"), ["A.save"]);
         assert_eq!(functions("export default withAuth(async (req) => {});"), ["default"]);
-        // Inside a function that is compared, a callback is part of it.
         assert_eq!(
             functions("function total(xs) { const sum = xs.reduce((a, x) => a + x, 0); }"),
             ["total"]
         );
-        // Nothing names these.
         assert!(functions("app.get('/', (req, res) => { res.end(); });").is_empty());
-        // The function's own name does where nothing else does.
         assert_eq!(functions("on('close', function onClose() {});"), ["onClose"]);
     }
 

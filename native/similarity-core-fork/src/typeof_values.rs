@@ -1,12 +1,3 @@
-//! What `typeof` asks about.
-//!
-//! `type Schema = z.infer<typeof schema>` is written the same in every file
-//! with a `schema` of its own, and is as many types as there are schemas:
-//! each Storybook file has its `type Story = StoryObj<typeof meta>`. So the
-//! type of a value the file declares is spelled by what the value is, and
-//! by its name only when the file does not say what that is — for an
-//! import.
-
 use std::cell::{Cell, RefCell};
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
@@ -30,8 +21,6 @@ use crate::signature::Signature;
 use crate::source::slice;
 use crate::type_syntax::{spell, Names};
 
-/// The `typeof` queries of one source file that ask about a value the file
-/// declares.
 #[derive(Debug, Default)]
 pub(crate) struct TypeofValues {
     queries: Vec<Query>,
@@ -39,19 +28,15 @@ pub(crate) struct TypeofValues {
 
 #[derive(Debug)]
 struct Query {
-    /// Where the query names the value.
     offset: u32,
     name: String,
-    /// Where the value is declared.
     declared: u32,
-    /// The value, spelled as an identifier: equal for equal values.
     value: String,
 }
 
 impl TypeofValues {
     pub(crate) fn of(program: &Program, source_text: &str, file_path: &str) -> Self {
         struct Queries {
-            /// Every value asked about: where, its name, its reference.
             mentions: Vec<(Span, String, Option<oxc_semantic::ReferenceId>)>,
         }
         impl<'a> Visit<'a> for Queries {
@@ -64,7 +49,6 @@ impl TypeofValues {
             }
         }
 
-        // Few files have any; the analysis is for those that do.
         let mut queries = Queries { mentions: Vec::new() };
         queries.visit_program(program);
         if queries.mentions.is_empty() {
@@ -88,9 +72,6 @@ impl TypeofValues {
         Self { queries }
     }
 
-    /// The values asked about inside `span`, by name: those from around it.
-    /// A parameter of a signature may have the name of one of them, and is
-    /// known where the signature is spelled (see [`crate::type_syntax`]).
     pub(crate) fn within(&self, span: Span) -> HashMap<String, String> {
         let is_within = |offset: u32| (span.start..span.end).contains(&offset);
         self.queries
@@ -101,8 +82,6 @@ impl TypeofValues {
     }
 }
 
-/// How `typeof` a value is spelled that is declared with the type spelled
-/// `spelling`, or that is `picked` from such a value (see [`path_to`]).
 pub(crate) fn value_of_type(spelling: &str, picked: &str) -> String {
     if picked.is_empty() {
         spelled(("type", spelling))
@@ -111,33 +90,25 @@ pub(crate) fn value_of_type(spelling: &str, picked: &str) -> String {
     }
 }
 
-/// How many constants a value may be made of one through the other. Past
-/// that they go by their names: a generated file has any number of them.
 const DEEPEST_VALUE: usize = 100;
 
 struct File<'s, 'a> {
     semantic: &'s Semantic<'a>,
     source_text: &'s str,
     file_path: &'s str,
-    /// Every mention of something the file declares, in order.
     mentions: Vec<Mention>,
-    /// What was asked before.
     values: RefCell<HashMap<SymbolId, Option<String>>>,
-    /// How many constants made of each other are being looked into.
     depth: Cell<usize>,
 }
 
 struct Mention {
     span: Span,
     symbol: SymbolId,
-    /// `{ tag }`: a property and what it holds in one.
     is_shorthand: bool,
-    /// `typeof tag`, in a type.
     is_query: bool,
 }
 
 impl<'s, 'a> File<'s, 'a> {
-    /// `asked` is where the `typeof` queries of the file name a value.
     fn new(
         semantic: &'s Semantic<'a>,
         source_text: &'s str,
@@ -164,7 +135,6 @@ impl<'s, 'a> File<'s, 'a> {
         Self { semantic, source_text, file_path, mentions, values, depth }
     }
 
-    /// What the file says `symbol` is; `None` when it does not.
     fn value_of(&self, symbol: SymbolId) -> Option<String> {
         if let Some(known) = self.values.borrow().get(&symbol) {
             return known.clone();
@@ -173,7 +143,6 @@ impl<'s, 'a> File<'s, 'a> {
         if depth == DEEPEST_VALUE {
             return None;
         }
-        // What is made of itself goes by its name in there.
         self.values.borrow_mut().insert(symbol, None);
         self.depth.set(depth + 1);
         let value = self.described(symbol);
@@ -184,8 +153,6 @@ impl<'s, 'a> File<'s, 'a> {
 
     fn described(&self, symbol: SymbolId) -> Option<String> {
         let (scoping, nodes) = (self.semantic.scoping(), self.semantic.nodes());
-        // One declaration, but for overloads, an enum in parts, and a class
-        // or a function with an interface or a namespace of its name.
         let once = (scoping.symbol_span(symbol), scoping.symbol_declaration(symbol));
         let again = scoping.symbol_redeclarations(symbol);
         let declarations: Vec<(Span, AstKind)> = again
@@ -227,7 +194,6 @@ impl<'s, 'a> File<'s, 'a> {
                     let code = self.code(module.span, module.span);
                     spelled(("text", code.split_whitespace().collect::<Vec<_>>()))
                 }
-                // A type of the same name is no part of the value.
                 _ => continue,
             };
             parts.push(part);
@@ -239,8 +205,6 @@ impl<'s, 'a> File<'s, 'a> {
         }
     }
 
-    /// A variable, called `name` where `declarator` declares it. It may be
-    /// picked out of the value that is there: `const { schema } = create()`.
     fn variable(
         &self,
         symbol: SymbolId,
@@ -249,7 +213,6 @@ impl<'s, 'a> File<'s, 'a> {
     ) -> Option<String> {
         let picked = path_to(name, &declarator.id, self.source_text)?;
         match (&declarator.type_annotation, &declarator.init) {
-            // No symbol is another one, however they are declared.
             (Some(annotation), _) if is_unique_symbol(&annotation.type_annotation) => None,
             (None, Some(value)) if creates_symbol(value) => None,
             (Some(annotation), _) => Some(self.annotated(annotation, false, &picked)),
@@ -261,7 +224,6 @@ impl<'s, 'a> File<'s, 'a> {
         }
     }
 
-    /// A parameter, called `name` in `pattern`.
     fn parameter(
         &self,
         symbol: SymbolId,
@@ -279,7 +241,6 @@ impl<'s, 'a> File<'s, 'a> {
 
     fn function(&self, function: &Function) -> String {
         if function.body.is_none() {
-            // An overload, or one that is only declared.
             let text = |span| self.code(span, function.span);
             let signature = Signature::of_function(function).function_type("_", text);
             return value_of_type(&spell(&signature, Names::default()), "");
@@ -290,8 +251,6 @@ impl<'s, 'a> File<'s, 'a> {
         self.computed(function.span, "", &types)
     }
 
-    /// A value declared with its type: that is what `typeof` gives, or what
-    /// is `picked` from it.
     fn annotated(&self, annotation: &TSTypeAnnotation, is_optional: bool, picked: &str) -> String {
         let span = annotation.type_annotation.span();
         let text = self.code(span, span);
@@ -303,7 +262,6 @@ impl<'s, 'a> File<'s, 'a> {
         value_of_type(&spelling, picked)
     }
 
-    /// The types written in what `visit` visits, which is at `value`.
     fn types_in(&self, value: Span, visit: impl FnOnce(&mut WrittenTypes)) -> Vec<WrittenType> {
         let (generics, found) = (Vec::new(), Vec::new());
         let mut types = WrittenTypes { file: self, value, generics, names: 0, found };
@@ -311,23 +269,16 @@ impl<'s, 'a> File<'s, 'a> {
         types.found
     }
 
-    /// A value as it is computed: what the expression at `span` is as code,
-    /// whatever its variables are called, and the types it is written with.
     fn computed(&self, span: Span, picked: &str, types: &[WrittenType]) -> String {
         let text = self.code(span, span);
         let name = unused_synthetic_name(METHOD_FRAGMENT_NAME, &text);
         let fragment = format!("function {name}() {{ return ({text}\n); }}");
         match parse_and_convert_to_tree_canonical(self.file_path, &fragment) {
             Ok(tree) => spelled(("value", picked, tree.structural_hash(), types)),
-            // No expression: the members of an enum.
             Err(_) => spelled(("text", picked, text.split_whitespace().collect::<Vec<_>>())),
         }
     }
 
-    /// The code at `span` in the value at `around`, with the constants that
-    /// takes from elsewhere in the file spelled by what they are, and what
-    /// it asks about with `typeof`: `z.object(fields)` is as many schemas as
-    /// there are `fields`.
     fn code(&self, span: Span, around: Span) -> String {
         let text = |start, end| slice(self.source_text, Span::new(start, end)).unwrap_or_default();
         let mut code = String::new();
@@ -353,8 +304,6 @@ impl<'s, 'a> File<'s, 'a> {
         code
     }
 
-    /// Whether `symbol` is a constant. A function or a class goes by its name
-    /// where it is used: what it is called for is in there.
     fn is_constant(&self, symbol: SymbolId) -> bool {
         let declaration = self.semantic.scoping().symbol_declaration(symbol);
         match self.semantic.nodes().get_node(declaration).kind() {
@@ -372,9 +321,6 @@ impl<'s, 'a> File<'s, 'a> {
         }
     }
 
-    /// A value that nothing describes. One that is only there while a
-    /// function runs — a parameter, a loop variable — is like no other one.
-    /// What is declared for the whole file keeps its name.
     fn local(&self, symbol: SymbolId) -> Option<String> {
         let scoping = self.semantic.scoping();
         let is_local = scoping
@@ -384,20 +330,12 @@ impl<'s, 'a> File<'s, 'a> {
     }
 }
 
-/// A type in a value: how many names are written before it, what it is said
-/// of there, and its spelling.
 type WrittenType = (usize, &'static str, String);
 
-/// Collects the types a value is written with. Its code says nothing of
-/// them, and `typeof` asks for little else: `createContext<User>(null)`,
-/// `load() as Config`.
 struct WrittenTypes<'f, 's, 'a> {
     file: &'f File<'s, 'a>,
-    /// Where the value is.
     value: Span,
-    /// The type parameters around, which the value declares itself.
     generics: Vec<String>,
-    /// How many names there have been.
     names: usize,
     found: Vec<WrittenType>,
 }
@@ -408,16 +346,13 @@ impl WrittenTypes<'_, '_, '_> {
         self.found.push((self.names, said_of, spell(text, names)));
     }
 
-    /// Something that a type says without being written as one.
     fn mark(&mut self, mark: &'static str) {
         self.found.push((self.names, mark, String::new()));
     }
 
-    /// The names of `declared` stand for its type parameters from here on.
     fn declare(&mut self, declared: &TSTypeParameterDeclaration) {
         for generic in &declared.params {
             let name = generic.name.to_string();
-            // Around another one of its name it cannot be meant any more.
             let hidden = self.generics.iter().position(|around| *around == name);
             if let Some(hidden) = hidden {
                 self.generics[hidden] = format!("_{hidden}");
@@ -426,7 +361,6 @@ impl WrittenTypes<'_, '_, '_> {
         }
     }
 
-    /// A signature is one type, that of the function.
     fn visit_signature(&mut self, signature: &Signature) {
         if signature.is_typed() {
             let text = signature.function_type("_", |span| self.file.code(span, self.value));
@@ -446,7 +380,6 @@ impl WrittenTypes<'_, '_, '_> {
         }
     }
 
-    /// The type parameters that `inside` declares end with it.
     fn scoped(&mut self, inside: impl FnOnce(&mut Self)) {
         let around = self.generics.clone();
         inside(self);
@@ -475,7 +408,6 @@ impl<'a> Visit<'a> for WrittenTypes<'_, '_, '_> {
         self.names += 1;
     }
 
-    // What a function or a class is called is no part of what it is.
     fn visit_function(&mut self, function: &Function<'a>, _: ScopeFlags) {
         self.scoped(|types| {
             types.visit_signature(&Signature::of_function(function));
@@ -492,7 +424,6 @@ impl<'a> Visit<'a> for WrittenTypes<'_, '_, '_> {
         });
     }
 
-    // (What a class implements is checked, and changes nothing.)
     fn visit_class(&mut self, class: &Class<'a>) {
         self.scoped(|types| {
             if let Some(generics) = &class.type_parameters {
@@ -536,19 +467,16 @@ impl<'a> Visit<'a> for WrittenTypes<'_, '_, '_> {
         self.mark("non-null");
     }
 
-    // `<Config>load()` is `load() as Config`.
     fn visit_ts_type_assertion(&mut self, value: &TSTypeAssertion<'a>) {
         self.visit_expression(&value.expression);
         self.visit_ts_type(&value.type_annotation);
     }
 
-    // It is checked, and stays what it is.
     fn visit_ts_satisfies_expression(&mut self, value: &TSSatisfiesExpression<'a>) {
         self.visit_expression(&value.expression);
     }
 }
 
-/// The keys that lead to the name at `name` in a pattern: `.schema`, `[0]`.
 pub(crate) fn path_to(name: Span, pattern: &BindingPattern, source_text: &str) -> Option<String> {
     let through = |step: String, inner: &BindingPattern| {
         path_to(name, inner, source_text).map(|path| step + &path)
@@ -570,7 +498,6 @@ pub(crate) fn path_to(name: Span, pattern: &BindingPattern, source_text: &str) -
             properties
                 .find_map(|(property, key)| through(format!(".{key}"), &property.value))
                 .or_else(|| {
-                    // The rest is what no key takes.
                     let mut taken = keys.clone();
                     taken.sort_unstable();
                     through(format!("...{taken:?}"), &object.rest.as_ref()?.argument)
@@ -595,7 +522,6 @@ fn is_unique_symbol(ts_type: &TSType) -> bool {
     )
 }
 
-/// `Symbol("name")`: a new symbol with every call.
 fn creates_symbol(value: &Expression) -> bool {
     matches!(
         value.get_inner_expression(),
@@ -604,7 +530,6 @@ fn creates_symbol(value: &Expression) -> bool {
     )
 }
 
-/// An identifier that stands for `value` and nothing else.
 fn spelled(value: impl Hash) -> String {
     let mut hasher = DefaultHasher::new();
     value.hash(&mut hasher);
@@ -615,7 +540,6 @@ fn spelled(value: impl Hash) -> String {
 mod tests {
     use crate::type_extractor::extract_types_from_code;
 
-    /// The spelled bodies of the aliases of `code`.
     fn bodies(code: &str) -> Vec<String> {
         extract_types_from_code(code, "test.ts")
             .unwrap()
@@ -624,7 +548,6 @@ mod tests {
             .collect()
     }
 
-    /// Whether the alias of two files is one type.
     fn is_same(left: &str, right: &str) -> bool {
         let of = |code: &str| bodies(code).pop().expect("an alias");
         of(left) == of(right)
@@ -671,7 +594,6 @@ mod tests {
             ),
         ] {
             assert!(!is_same(left, right), "{left} / {right}");
-            // The same file twice is the same type twice.
             assert!(is_same(left, left), "{left}");
         }
     }
@@ -695,12 +617,10 @@ mod tests {
         };
         assert!(!is_same(&of("User, Order"), &of("Low, High")));
         assert!(is_same(&of("User, Order"), &of("User, Order")));
-        // Whatever the constants are called.
         assert!(is_same(
             &file("const fields = { id: z.string() };", "const schema = z.object(fields);"),
             &file("const shape = { id: z.string() };", "const schema = z.object(shape);"),
         ));
-        // A key is no mention, and what a function does is its own affair.
         assert!(!is_same(
             &file("const tag = 1;", "const schema = { tag };"),
             &file("const tag = 1;", "const schema = { label: tag };"),
@@ -709,14 +629,12 @@ mod tests {
             &file("const id = () => z.string();", "const schema = z.object({ id: id() });"),
             &file("const id = () => z.string().min(1);", "const schema = z.object({ id: id() });"),
         ));
-        // Any number of constants, one made of the other.
         let chain = |first: &str| {
             let links: Vec<String> =
                 (1..20_000).map(|at| format!("const c{at} = f(c{});", at - 1)).collect();
             file(&format!("const c0 = {first}; {}", links.join(" ")), "const schema = f(c19999);")
         };
         assert!(is_same(&chain("1"), &chain("1")));
-        // Constants that are made of each other.
         let cyclic = "const node = { get next() { return schema; } };";
         let made = "const schema = { get last() { return node; } };";
         assert!(is_same(&file(cyclic, made), &file(cyclic, made)));
@@ -724,7 +642,6 @@ mod tests {
 
     #[test]
     fn the_types_a_value_is_written_with_are_part_of_it() {
-        // Two files, each with a value under a name of its own.
         let are_same = |left: &str, right: &str| {
             let file = |name: &str, declared: &str| {
                 format!("{} type A = Of<typeof {name}>;", declared.replace("VALUE", name))
@@ -764,7 +681,6 @@ mod tests {
             assert!(are_same(left, left), "{left}");
         }
         for (left, right) in [
-            // One spelling for one type, and one form for one function.
             (
                 "const VALUE = <T>(x: T): Array<T> => [x];",
                 "const VALUE = function <U>(y: U): U[] { return [y]; };",
@@ -774,13 +690,11 @@ mod tests {
                 "const VALUE = new Map<string, [from: A, to: A]>();",
                 "const VALUE = new Map<string, [A, A]>();",
             ),
-            // What the parameters are called is up to the function.
             (
                 "const VALUE = (x: A, y: typeof x): x is B => go(x, y);",
                 "const VALUE = (a: A, b: typeof a): a is B => go(a, b);",
             ),
             ("declare function VALUE(a: A): A;", "declare function VALUE(b: A): A;"),
-            // Each `T` is that of its function.
             (
                 "const VALUE = { a: <T>(x: T) => x, b: <T>(y: T) => y };",
                 "const VALUE = { a: <T>(x: T) => x, b: <U>(y: U) => y };",
@@ -789,7 +703,6 @@ mod tests {
                 "const VALUE = <T>(x: T) => <T>(y: T) => y;",
                 "const VALUE = <T>(x: T) => <U>(y: U) => y;",
             ),
-            // These are checked, and change nothing.
             ("const VALUE = { kind: 1 } satisfies A;", "const VALUE = { kind: 1 };"),
             ("class VALUE implements A { x = 1; }", "class VALUE { x = 1; }"),
         ] {
@@ -837,7 +750,6 @@ mod tests {
             is_same(&file(left), &file(right))
         };
         for (left, right) in [
-            // Overloads, an enum in parts, and what else instances have.
             (
                 "function made(x: A): B; function made(x: C): D; function made(x: any) {}",
                 "function made(x: A): B; function made(x: C): E; function made(x: any) {}",
@@ -851,7 +763,6 @@ mod tests {
                 "function made() {} namespace made { export const x = 1; }",
                 "function made() {} namespace made { export const y = 1; }",
             ),
-            // The constants its types ask about.
             (
                 "const first = { a: 1 }; const made = createContext<typeof first | null>(null);",
                 "const first = { b: 1 }; const made = createContext<typeof first | null>(null);",
@@ -869,7 +780,6 @@ mod tests {
                 "const first = { a: 1 }; const made = createContext<typeof first | null>(null);",
                 "const other = { a: 1 }; const made = createContext<typeof other | null>(null);",
             ),
-            // The type of the same name is another thing.
             ("const made = go(); type made = A;", "const made = go(); type made = B;"),
             ("const made = go(); interface made { a: A }", "const made = go();"),
         ] {
@@ -898,7 +808,6 @@ mod tests {
             (("x?: A", "x"), ("x: A", "x")),
             (("{ size }: Options", "size"), ("{ size }: Settings", "size")),
             (("{ size }: Options", "size"), ("{ rows: size }: Options", "size")),
-            // Nothing says what these are.
             (("x", "x"), ("a, x", "x")),
         ] {
             assert!(!are_same(left, right), "{left:?} / {right:?}");
@@ -937,7 +846,6 @@ mod tests {
             "function f(options: Options) { type K = keyof typeof options; }",
             "function g(settings: Options) { type K = keyof typeof settings; }",
         ));
-        // Two mentions of one value are one value.
         let same = bodies("function f(value) { type A = typeof value; type B = typeof value; }");
         assert_eq!(same[0], same[1]);
     }
@@ -948,7 +856,6 @@ mod tests {
             bodies("import { schema } from './schema'; type A = typeof schema; type B = typeof window;"),
             ["typeof schema", "typeof window"]
         );
-        // Every symbol is its own.
         assert_eq!(
             bodies(
                 "const EMPTY = Symbol('empty'); declare const skip: unique symbol;

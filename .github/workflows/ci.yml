@@ -6,7 +6,6 @@ on:
     branches:
       - main
 
-# A new push to a pull request replaces the run of the previous one.
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -75,18 +74,12 @@ jobs:
       - name: Run Rust tests
         run: cargo test --manifest-path native/Cargo.toml --workspace --locked
 
-  # Builds the real WASM engine and runs the full vitest suite against it on
-  # every Node line the toolchain runs on, including the labeled-corpus
-  # accuracy gate (475 pairs): every labeled pair must classify correctly —
-  # any mislabel fails the suite.
   tests-and-accuracy:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         node-version: [22, 24, 26]
-    # The run on the primary Node keeps the plain name, which branch
-    # protection may list as a required check.
     name: ${{ matrix.node-version == 24 && 'tests-and-accuracy' || format('tests-and-accuracy (Node {0})', matrix.node-version) }}
     steps:
       - name: Checkout
@@ -120,7 +113,6 @@ jobs:
       - name: Run tests (includes accuracy benchmark gate)
         run: npm test
 
-  # Packs the package the way `npm publish` does.
   package:
     runs-on: ubuntu-latest
     steps:
@@ -160,9 +152,6 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # Installs the tarball into an empty project and uses it, command and
-  # library, on every Node line the package supports. That includes Node 20,
-  # which the build and test tools no longer run on.
   package-smoke:
     needs: package
     runs-on: ubuntu-latest
